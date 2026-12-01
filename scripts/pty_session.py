@@ -1,0 +1,94 @@
+"""Drive the real Den binary through a controlling PTY on Linux/macOS."""
+import errno
+import fcntl
+import os
+from pathlib import Path
+import select
+import struct
+import subprocess
+import termios
+import time
+
+
+class Session:
+    def __init__(self, path, extra_env=None, *, binary="target/debug/den", rows=12,
+                 columns=60, on_output=None, argument=None):
+        self.master, self.slave = os.openpty()
+        self.original = termios.tcgetattr(self.slave)
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+
+        def controlling_terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        try:
+            self.child = subprocess.Popen(
+                [str(Path(binary).resolve()), str(path) if argument is None else argument],
+                stdin=self.slave, stdout=self.slave,
+                stderr=self.slave, preexec_fn=controlling_terminal,
+                env={**os.environ, "TERM": "xterm-256color",
+                     "XDG_STATE_HOME": str(path.parent / "state"),
+                     "XDG_CONFIG_HOME": str(path.parent / "config"), **(extra_env or {})},
+            )
+        except BaseException:
+            os.close(self.master)
+            os.close(self.slave)
+            raise
+        self.output = b""
+        self.on_output = on_output
+
+    def drain(self, seconds=0.1):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([self.master], [], [], max(0, deadline - time.monotonic()))
+            if not ready:
+                break
+            try:
+                chunk = os.read(self.master, 65536)
+            except OSError as error:
+                if error.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            self.output += chunk
+            if self.on_output is not None:
+                self.on_output(chunk)
+
+    def wait_until(self, predicate, description):
+        deadline = time.monotonic() + 8
+        while not predicate():
+            self.drain(0.05)
+            if time.monotonic() > deadline:
+                raise AssertionError(f"Missing {description}; output: {self.output[-3000:]!r}")
+            if self.child.poll() is not None:
+                raise AssertionError(f"Editor exited early: {self.output[-3000:]!r}")
+
+    def wait_for(self, marker, since=0):
+        self.wait_until(lambda: self.output.find(marker, since) != -1, repr(marker))
+
+    def send(self, data, *, drain=True):
+        # Keep the write bounded; callers drain between longer bursts.
+        assert os.write(self.master, data) == len(data), "short PTY input write"
+        if drain:
+            self.drain()
+
+    def finish(self, expected=0):
+        deadline = time.monotonic() + 8
+        while self.child.poll() is None and time.monotonic() < deadline:
+            self.drain(0.05)
+        assert self.child.poll() is not None, "Editor did not exit"
+        self.drain()
+        assert self.child.returncode == expected, self.output[-3000:]
+        assert termios.tcgetattr(self.slave) == self.original, "Terminal attributes not restored"
+        assert b"\x1b[?1049l" in self.output, "Alternate screen not restored"
+        assert b"\x1b[?2004l" in self.output, "Paste mode not restored"
+        assert b"\x1b[<u" in self.output, "Keyboard flags not restored"
+        assert b"\x1b[0 q" in self.output, "Cursor style not reset"
+
+    def close(self):
+        if self.child.poll() is None:
+            self.child.kill()
+            self.child.wait()
+        os.close(self.master)
+        os.close(self.slave)

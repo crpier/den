@@ -1,0 +1,6 @@
+# Copy to $XDG_CONFIG_HOME/den/config.toml (normally ~/.config/den/config.toml).
+# This file is optional. Den reads it at startup.
+
+# Embedded terminal buffers default to Fish, then Bash. Uncomment to override
+# with an executable name or path (not a command line).
+# shell = "/usr/bin/fish"

@@ -1,0 +1,1012 @@
+//! CommonMark projection for a read-only document. Byte ranges address the
+//! projected UTF-8 text, never the source file.
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{self, Read},
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use std::sync::Arc;
+
+use crate::syntax::FenceLanguage;
+
+const MAX_HIGHLIGHTED_FENCES: usize = 128;
+use rustix::fs::{Mode, OFlags};
+
+use super::Document;
+
+pub(crate) mod motion;
+mod pandoc;
+mod picture;
+mod table;
+pub(crate) use picture::Picture;
+
+const MAX_SOURCE_BYTES: usize = 512 * 1024;
+const MAX_RENDERED_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Mark {
+    Heading = 1,
+    Strong = 2,
+    Emphasis = 4,
+    Code = 8,
+    Link = 16,
+    Quote = 32,
+}
+
+#[derive(Debug, Default)]
+struct Projection {
+    text: String,
+    spans: Vec<(Range<usize>, u8)>,
+    style: u8,
+    images: Vec<(Range<usize>, String, MediaKind)>,
+    paragraph_separators: Vec<usize>,
+    verbatim: Vec<Range<usize>>,
+    fences: Vec<CodeFence>,
+    links: Vec<(Range<usize>, String)>,
+    tables: Vec<MarkdownTable>,
+    anchors: HashMap<String, usize>,
+    headings: Vec<(Range<usize>, MarkdownHeading)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Local(PathBuf),
+    Web(url::Url),
+    Nest,
+}
+
+impl Source {
+    pub(crate) fn matches(&self, document: &Document) -> bool {
+        match self {
+            Self::Local(path) => document.path() == Some(path),
+            Self::Web(url) => document.web_url() == Some(url),
+            Self::Nest => false,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct RenderedMarkdown {
+    pub(crate) source: Source,
+    pub(crate) fences: Arc<[CodeFence]>,
+    spans: Vec<(Range<usize>, u8)>,
+    verbatim: Vec<Range<usize>>,
+    links: Vec<(Range<usize>, String)>,
+    tables: Vec<MarkdownTable>,
+    anchors: HashMap<String, usize>,
+    pub(crate) headings: Vec<MarkdownHeading>,
+    pub(crate) images: Vec<MarkdownImage>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CodeFence {
+    pub(crate) range: Range<usize>,
+    pub(crate) language: FenceLanguage,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct MarkdownTable {
+    pub(crate) range: Range<usize>,
+    pub(crate) widths: Vec<usize>,
+    pub(crate) alignments: Vec<pulldown_cmark::Alignment>,
+    pub(crate) lines: Vec<MarkdownTableLine>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MarkdownTableLine {
+    pub(crate) start: usize,
+    // None is the decorative rule immediately below the header.
+    pub(crate) cells: Option<Vec<MarkdownTableCell>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MarkdownTableCell {
+    pub(crate) area_start: usize,
+    pub(crate) text: Range<usize>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MarkdownHeading {
+    pub(crate) range: Range<usize>,
+    pub(crate) level: u8,
+    pub(crate) title: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MarkdownImage {
+    pub(crate) range: Range<usize>,
+    pub(crate) kind: MediaKind,
+    pub(crate) paused: bool,
+    pub(crate) standalone: bool,
+    pub(crate) picture: Option<Picture>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaKind {
+    Image,
+    Video,
+}
+
+impl RenderedMarkdown {
+    pub(crate) fn toggle_video(&mut self, line_start: usize) -> Option<&'static str> {
+        let index = self
+            .images
+            .partition_point(|image| image.range.start < line_start);
+        let video = self.images.get_mut(index)?;
+        if video.range.start != line_start || video.kind != MediaKind::Video {
+            return None;
+        }
+        if video.picture.is_none() {
+            return Some("Video unavailable (requires a short local clip and compatible ffmpeg)");
+        }
+        video.paused = !video.paused;
+        Some(if video.paused {
+            "Video paused"
+        } else {
+            "Video playing (muted)"
+        })
+    }
+
+    pub(crate) fn link_at(&self, offset: usize) -> Option<&str> {
+        let (range, target) = self
+            .links
+            .get(self.links.partition_point(|(range, _)| range.end <= offset))?;
+        range.contains(&offset).then_some(target)
+    }
+
+    pub(crate) fn image_at_row(&self, offset: usize) -> Option<&MarkdownImage> {
+        let image = self.images.get(
+            self.images
+                .partition_point(|image| image.range.start < offset),
+        )?;
+        (image.standalone && image.range.start == offset).then_some(image)
+    }
+
+    pub(crate) fn anchor(&self, id: &str) -> Option<usize> {
+        self.anchors.get(id).copied()
+    }
+
+    pub(crate) fn table_at(&self, offset: usize) -> Option<&MarkdownTable> {
+        self.tables
+            .get(
+                self.tables
+                    .partition_point(|table| table.range.end <= offset),
+            )
+            .filter(|table| table.range.contains(&offset))
+    }
+
+    pub(crate) fn verbatim_at(&self, offset: usize) -> bool {
+        self.verbatim
+            .get(self.verbatim.partition_point(|range| range.end <= offset))
+            .is_some_and(|range| range.contains(&offset))
+    }
+
+    pub(crate) fn marks_at(&self, offset: usize) -> u8 {
+        self.spans
+            .get(self.spans.partition_point(|(span, _)| span.end <= offset))
+            .filter(|(span, _)| span.contains(&offset))
+            .map_or(0, |(_, style)| *style)
+    }
+}
+
+pub(crate) fn supported(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext, "md" | "markdown"))
+}
+
+pub(crate) fn read(path: PathBuf) -> io::Result<Document> {
+    // An external replacement with a FIFO must not block the reader.
+    let fd = rustix::fs::open(
+        &path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?;
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Markdown source is not a regular file"));
+    }
+    let mut saved = String::new();
+    file.take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_string(&mut saved)?;
+    if saved.len() > MAX_SOURCE_BYTES {
+        return Err(io::Error::other("Markdown source exceeds 512 KiB"));
+    }
+    render(&saved, Source::Local(path))
+}
+
+pub(crate) fn render_web(document: &Document, url: url::Url) -> io::Result<Document> {
+    let source = document.snapshot();
+    if source.byte_len() > MAX_SOURCE_BYTES {
+        return Err(io::Error::other("Markdown source exceeds 512 KiB"));
+    }
+    render(&source.to_string(), Source::Web(url))
+}
+
+/// Use the same headings and labels as the reader, but keep the parser's
+/// source offsets. Projection alone never opens media or reads from disk.
+pub(super) fn source_headings(document: &Document) -> io::Result<Vec<MarkdownHeading>> {
+    let source = document.snapshot();
+    if source.byte_len() > MAX_SOURCE_BYTES {
+        return Err(io::Error::other("Markdown source exceeds 512 KiB"));
+    }
+    Ok(project(&source.to_string())?
+        .headings
+        .into_iter()
+        .map(|(range, heading)| MarkdownHeading { range, ..heading })
+        .collect())
+}
+
+pub(crate) fn render_nest<'a>(sections: impl IntoIterator<Item = &'a str>) -> io::Result<Document> {
+    let mut output = Projection::default();
+    let mut heading_counts = HashMap::new();
+    for section in sections {
+        // Parse each message separately: an unfinished fence or HTML block
+        // must not change the rendering of the next message.
+        output.break_at(true);
+        project_section(section, &mut output, &mut heading_counts)?;
+    }
+    Ok(render_projection(output.finish(), Source::Nest))
+}
+
+fn render(saved: &str, source: Source) -> io::Result<Document> {
+    Ok(render_projection(project(saved)?, source))
+}
+
+fn render_projection(projection: Projection, source: Source) -> Document {
+    let Projection {
+        text,
+        spans,
+        images,
+        verbatim,
+        fences,
+        links,
+        tables,
+        anchors,
+        headings,
+        ..
+    } = projection;
+    let mut remaining = picture::TOTAL_PNG_BYTES;
+    let mut attempts = 0;
+    let mut videos = 0;
+    let images = images
+        .into_iter()
+        .map(|(range, reference, kind)| {
+            let standalone = (range.start == 0 || text.as_bytes()[range.start - 1] == b'\n')
+                && (range.end == text.len() || text.as_bytes().get(range.end) == Some(&b'\n'));
+            let video = kind == MediaKind::Video;
+            let picture = if attempts < picture::MAX_IMAGES
+                && (!video || (standalone && videos < 2))
+                && let Source::Local(path) = &source
+            {
+                picture::local_media(path, &reference, video).and_then(|name| {
+                    attempts += 1;
+                    let pic = if video {
+                        videos += 1;
+                        picture::load_video(&name, remaining)
+                    } else {
+                        picture::load(&name, remaining, standalone)
+                    }?;
+                    remaining -= pic.bytes();
+                    Some(pic)
+                })
+            } else {
+                None
+            };
+            MarkdownImage {
+                range,
+                kind,
+                paused: false,
+                standalone,
+                picture,
+            }
+        })
+        .collect();
+    let mut document = Document::from_text(&text);
+    document.rendered_markdown = Some(RenderedMarkdown {
+        source,
+        fences: fences.into(),
+        spans,
+        verbatim,
+        links,
+        tables,
+        anchors,
+        headings: headings.into_iter().map(|(_, heading)| heading).collect(),
+        images,
+    });
+    document
+}
+
+impl Projection {
+    fn finish(mut self) -> Self {
+        self.text.truncate(self.text.trim_end_matches('\n').len());
+        self.fences.retain_mut(|fence| {
+            fence.range.end = fence.range.end.min(self.text.len());
+            !fence.range.is_empty()
+        });
+        self.tighten_image_rows();
+        self
+    }
+
+    fn tighten_image_rows(&mut self) {
+        // The picture already separates its neighbors visually. Don't turn
+        // Markdown's paragraph separators into extra caret stops around it.
+        let mut remove = Vec::new();
+        for (range, _, _) in &self.images {
+            let bytes = self.text.as_bytes();
+            if (range.start != 0 && bytes[range.start - 1] != b'\n')
+                || (range.end != bytes.len() && bytes[range.end] != b'\n')
+            {
+                continue;
+            }
+            if let Some(before) = range.start.checked_sub(1)
+                && self.paragraph_separators.binary_search(&before).is_ok()
+            {
+                remove.push(before);
+            }
+            let after = range.end + 1;
+            if after < bytes.len() && self.paragraph_separators.binary_search(&after).is_ok() {
+                remove.push(after);
+            }
+        }
+        if remove.is_empty() {
+            return;
+        }
+        remove.sort_unstable();
+        remove.dedup();
+        let mut source = std::mem::take(&mut self.text).into_bytes();
+        let mut removed = remove.iter().copied().peekable();
+        let mut offset = 0;
+        source.retain(|_| {
+            let keep = removed.next_if_eq(&offset).is_none();
+            offset += 1;
+            keep
+        });
+        // Only ASCII newline bytes were dropped; all UTF-8 boundaries survive.
+        self.text = String::from_utf8(source).expect("removing newlines preserves UTF-8");
+        let map = |offset| offset - remove.partition_point(|&removed| removed < offset);
+        for (range, _) in &mut self.spans {
+            *range = map(range.start)..map(range.end);
+        }
+        for (range, _, _) in &mut self.images {
+            *range = map(range.start)..map(range.end);
+        }
+        for range in &mut self.verbatim {
+            *range = map(range.start)..map(range.end);
+        }
+        for fence in &mut self.fences {
+            fence.range = map(fence.range.start)..map(fence.range.end);
+        }
+        for (range, _) in &mut self.links {
+            *range = map(range.start)..map(range.end);
+        }
+        for table in &mut self.tables {
+            table.range = map(table.range.start)..map(table.range.end);
+            for line in &mut table.lines {
+                line.start = map(line.start);
+                for cell in line.cells.iter_mut().flatten() {
+                    cell.area_start = map(cell.area_start);
+                    cell.text = map(cell.text.start)..map(cell.text.end);
+                }
+            }
+        }
+        for (_, heading) in &mut self.headings {
+            heading.range = map(heading.range.start)..map(heading.range.end);
+        }
+        for offset in self.anchors.values_mut() {
+            *offset = map(*offset);
+        }
+    }
+
+    fn write(&mut self, value: &str) {
+        let start = self.text.len();
+        let mut chars = value.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                continue;
+            }
+            self.text
+                .push(if ch.is_control() && !matches!(ch, '\n' | '\t') {
+                    '�'
+                } else {
+                    ch
+                });
+        }
+        let end = self.text.len();
+        if start < end && self.style != 0 {
+            if let Some((prev, style)) = self.spans.last_mut()
+                && *style == self.style
+                && prev.end == start
+            {
+                prev.end = end;
+            } else {
+                self.spans.push((start..end, self.style));
+            }
+        }
+    }
+
+    fn break_at(&mut self, blank: bool) {
+        if !self.text.is_empty() && !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+        if blank && !self.text.is_empty() && !self.text.ends_with("\n\n") {
+            self.paragraph_separators.push(self.text.len());
+            self.text.push('\n');
+        }
+    }
+}
+
+fn image_owns_source_line(source: &str, range: &Range<usize>) -> bool {
+    let is_padding = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r');
+    let bytes = source.as_bytes();
+    bytes[..range.start]
+        .iter()
+        .rev()
+        .find(|byte| !is_padding(byte) && **byte != b'>')
+        .is_none_or(|byte| *byte == b'\n')
+        && bytes[range.end..]
+            .iter()
+            .find(|byte| !is_padding(byte))
+            .is_none_or(|byte| *byte == b'\n')
+}
+
+fn video_source(block: &str) -> Option<&str> {
+    let reference = block
+        .trim()
+        .strip_prefix("<video src=")?
+        .strip_suffix("></video>")?;
+    let quote = reference
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '\'' | '"'))?;
+    let reference = reference.strip_prefix(quote)?.strip_suffix(quote)?;
+    (!reference.is_empty()
+        && !reference.contains([quote, '<', '>'])
+        && !reference.chars().any(char::is_control))
+    .then_some(reference)
+}
+
+fn heading_id(text: &str) -> String {
+    let id: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    let id = id.trim_start_matches(|c: char| !c.is_alphabetic());
+    if id.is_empty() {
+        "section".into()
+    } else {
+        id.to_owned()
+    }
+}
+
+fn project(source: &str) -> io::Result<Projection> {
+    let mut output = Projection::default();
+    project_section(source, &mut output, &mut HashMap::new())?;
+    Ok(output.finish())
+}
+
+fn project_section(
+    source: &str,
+    output: &mut Projection,
+    heading_counts: &mut HashMap<String, usize>,
+) -> io::Result<()> {
+    let mut styles = Vec::new();
+    let mut lists = Vec::new();
+    let mut item_prefixes = Vec::new();
+    let mut image: Option<(usize, String, usize)> = None;
+    let mut verbatim_start = None;
+    let mut fence_language = None;
+    let mut link = None;
+    let mut table = None;
+    let mut heading = None;
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_DEFINITION_LIST
+        | Options::ENABLE_SMART_PUNCTUATION
+        | Options::ENABLE_MATH;
+    let mut events = Parser::new_ext(source, options)
+        .into_offset_iter()
+        .peekable();
+    let mut after_standalone_image = false;
+    let mut video_block = false;
+    while let Some((event, raw_range)) = events.next() {
+        if styles.is_empty()
+            && matches!(
+                event,
+                Event::Start(Tag::Paragraph | Tag::DefinitionList) | Event::Rule
+            )
+            && (raw_range.start == 0 || source.as_bytes()[raw_range.start - 1] == b'\n')
+            && let Some((block, bytes)) = pandoc::Block::read(&source[raw_range.start..])
+        {
+            let end = raw_range.start + bytes;
+            while events.next_if(|(_, range)| range.start < end).is_some() {}
+            block.write(output)?;
+            continue;
+        }
+        let previous_image = std::mem::take(&mut after_standalone_image);
+        match event {
+            Event::Start(tag) => {
+                styles.push(output.style);
+                // A tight list emits its initial prose without a Paragraph
+                // end tag. Start nested block content on another logical row
+                // unless we've only emitted the item's marker so far.
+                if matches!(
+                    tag,
+                    Tag::Heading { .. } | Tag::CodeBlock(_) | Tag::BlockQuote(_) | Tag::HtmlBlock
+                ) && item_prefixes.last().copied() != Some(output.text.len())
+                {
+                    output.break_at(false);
+                }
+                let mark = match tag {
+                    Tag::Heading { .. } => {
+                        heading = Some((raw_range, output.text.len()));
+                        Some(Mark::Heading)
+                    }
+                    Tag::FootnoteDefinition(label) => {
+                        output.break_at(true);
+                        output
+                            .anchors
+                            .insert(format!("^{label}"), output.text.len());
+                        output.write(&format!("[{label}] "));
+                        None
+                    }
+                    Tag::DefinitionListTitle => {
+                        output.break_at(false);
+                        Some(Mark::Strong)
+                    }
+                    Tag::DefinitionListDefinition => {
+                        output.write("  ");
+                        None
+                    }
+                    Tag::Strong => Some(Mark::Strong),
+                    Tag::Emphasis => Some(Mark::Emphasis),
+                    Tag::Paragraph | Tag::HtmlBlock
+                        if source
+                            .get(raw_range.clone())
+                            .and_then(video_source)
+                            .is_some() =>
+                    {
+                        let reference = video_source(&source[raw_range.clone()])
+                            .expect("matched an explicit video block");
+                        output.break_at(false);
+                        let start = output.text.len();
+                        let style = output.style;
+                        output.style |= Mark::Link as u8;
+                        output.write("[Video]");
+                        output.style = style;
+                        output.images.push((
+                            start..output.text.len(),
+                            reference.to_owned(),
+                            MediaKind::Video,
+                        ));
+                        video_block = true;
+                        None
+                    }
+                    Tag::CodeBlock(CodeBlockKind::Fenced(info)) => {
+                        verbatim_start = Some(output.text.len());
+                        fence_language = info
+                            .split_whitespace()
+                            .next()
+                            .and_then(FenceLanguage::parse);
+                        Some(Mark::Code)
+                    }
+                    Tag::CodeBlock(CodeBlockKind::Indented) | Tag::HtmlBlock => {
+                        verbatim_start = Some(output.text.len());
+                        Some(Mark::Code)
+                    }
+                    Tag::Link { dest_url, .. } => {
+                        if image.is_none() {
+                            link = Some((output.text.len(), dest_url.into_string()));
+                        }
+                        Some(Mark::Link)
+                    }
+                    Tag::Image { dest_url, .. } => {
+                        if let Some((_, _, depth)) = &mut image {
+                            *depth += 1;
+                        } else {
+                            let start = output.text.len();
+                            output.write("[");
+                            image = Some((start, dest_url.into_string(), 1));
+                        }
+                        Some(Mark::Link)
+                    }
+                    Tag::BlockQuote(_) => Some(Mark::Quote),
+                    Tag::Table(alignments) => {
+                        output.break_at(true);
+                        table = Some(table::Table::new(alignments));
+                        None
+                    }
+                    Tag::TableHead | Tag::TableRow => {
+                        table.as_mut().expect("row inside table").start_row();
+                        None
+                    }
+                    Tag::TableCell => {
+                        table
+                            .as_mut()
+                            .expect("cell inside table")
+                            .start_cell(output);
+                        None
+                    }
+                    Tag::List(first) => {
+                        lists.push(first);
+                        None
+                    }
+                    Tag::Item => {
+                        output.break_at(false);
+                        for _ in 1..lists.len().min(16) {
+                            output.write("  ");
+                        }
+                        match lists.last_mut() {
+                            Some(Some(number)) => {
+                                output.write(&format!("{number}. "));
+                                *number = number.saturating_add(1);
+                            }
+                            _ => output.write("• "),
+                        }
+                        item_prefixes.push(output.text.len());
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(mark) = mark {
+                    output.style |= mark as u8;
+                }
+            }
+            Event::End(tag) => {
+                output.style = styles.pop().unwrap_or_default();
+                match tag {
+                    TagEnd::Paragraph | TagEnd::HtmlBlock if std::mem::take(&mut video_block) => {
+                        output.break_at(true)
+                    }
+                    TagEnd::Heading(level) => {
+                        if let Some((source, start)) = heading.take() {
+                            let end = output.text.len();
+                            let text = &output.text[start..end];
+                            if !text.is_empty() {
+                                output.headings.push((
+                                    source,
+                                    MarkdownHeading {
+                                        range: start..end,
+                                        level: level as u8,
+                                        title: text
+                                            .split_whitespace()
+                                            .collect::<Vec<_>>()
+                                            .join(" "),
+                                    },
+                                ));
+                            }
+                            let id = heading_id(text);
+                            let next = heading_counts.entry(id.clone()).or_default();
+                            loop {
+                                let key = if *next == 0 {
+                                    id.clone()
+                                } else {
+                                    format!("{id}-{next}")
+                                };
+                                *next += 1;
+                                if let std::collections::hash_map::Entry::Vacant(slot) =
+                                    output.anchors.entry(key)
+                                {
+                                    slot.insert(start);
+                                    break;
+                                }
+                            }
+                        }
+                        output.break_at(true);
+                    }
+                    TagEnd::Paragraph
+                    | TagEnd::BlockQuote(_)
+                    | TagEnd::FootnoteDefinition
+                    | TagEnd::DefinitionList => output.break_at(true),
+                    TagEnd::DefinitionListTitle | TagEnd::DefinitionListDefinition => {
+                        output.break_at(false)
+                    }
+                    TagEnd::CodeBlock | TagEnd::HtmlBlock => {
+                        if let Some(start) = verbatim_start.take()
+                            && start < output.text.len()
+                        {
+                            let range = start..output.text.len();
+                            output.verbatim.push(range.clone());
+                            if let Some(language) = fence_language.take()
+                                && output.fences.len() < MAX_HIGHLIGHTED_FENCES
+                            {
+                                output.fences.push(CodeFence { range, language });
+                            }
+                        }
+                        fence_language = None;
+                        output.break_at(true);
+                    }
+                    TagEnd::Item => {
+                        item_prefixes.pop();
+                        output.break_at(false);
+                    }
+                    TagEnd::List(_) => {
+                        lists.pop();
+                        output.break_at(lists.is_empty());
+                    }
+                    TagEnd::TableCell => {
+                        table.as_mut().expect("cell inside table").end_cell(output)
+                    }
+                    TagEnd::Table => table
+                        .take()
+                        .expect("table already started")
+                        .finish(output)?,
+                    TagEnd::Link if image.is_none() => {
+                        if let Some((start, target)) = link.take()
+                            && start < output.text.len()
+                        {
+                            output.links.push((start..output.text.len(), target));
+                        }
+                    }
+                    TagEnd::Image => {
+                        if let Some((start, reference, depth)) = image.take() {
+                            if depth == 1 {
+                                if output.text.len() == start + 1 {
+                                    output.write("Image");
+                                }
+                                output.write("]");
+                                output.images.push((
+                                    start..output.text.len(),
+                                    reference,
+                                    MediaKind::Image,
+                                ));
+                                after_standalone_image = image_owns_source_line(source, &raw_range);
+                            } else {
+                                image = Some((start, reference, depth - 1));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Keep unsupported block HTML visible as literal text. Inline
+            // tags carry no markup in the projection; their text is separate.
+            Event::Html(_) if video_block => {}
+            Event::Text(value) | Event::Html(value) => output.write(&value),
+            Event::Code(value) => {
+                let style = output.style;
+                output.style |= Mark::Code as u8;
+                output.write(&value);
+                output.style = style;
+            }
+            Event::SoftBreak => {
+                let next_image = events.peek().is_some_and(|(event, range)| {
+                    matches!(event, Event::Start(Tag::Image { .. }))
+                        && image_owns_source_line(source, range)
+                });
+                output.write(if image.is_none() && (previous_image || next_image) {
+                    "\n"
+                } else {
+                    " "
+                });
+            }
+            Event::HardBreak => output.write(if image.is_some() { " " } else { "\n" }),
+            Event::FootnoteReference(label) => {
+                let start = output.text.len();
+                let style = output.style;
+                output.style |= Mark::Link as u8;
+                output.write(&format!("[{label}]"));
+                output.style = style;
+                if link.is_none() && image.is_none() {
+                    output
+                        .links
+                        .push((start..output.text.len(), format!("#^{label}")));
+                }
+            }
+            Event::InlineMath(math) => {
+                output.write("$");
+                output.write(&math);
+                output.write("$");
+            }
+            Event::DisplayMath(math) => {
+                output.break_at(true);
+                let start = output.text.len();
+                output.write("$$");
+                output.write(&math);
+                output.write("$$");
+                output.verbatim.push(start..output.text.len());
+                output.break_at(true);
+            }
+            Event::Rule => {
+                output.break_at(false);
+                output.write("───");
+                output.break_at(true);
+            }
+            _ => {}
+        }
+        if output.text.len() > MAX_RENDERED_BYTES {
+            return Err(io::Error::other("Rendered Markdown exceeds 2 MiB"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_standalone_explicit_video_block_creates_a_video_label() {
+        let source = "[Watch](clip.mp4)\n\n<video src=\"./clip.mp4\"></video>\n\nText <video src=\"./inline.mp4\"></video>\n\n```html\n<video src=\"./literal.mp4\"></video>\n```";
+        let projection = project(source).unwrap();
+        assert_eq!(
+            projection.text,
+            "Watch\n[Video]\nText \n\n<video src=\"./literal.mp4\"></video>"
+        );
+        assert_eq!(
+            projection.images,
+            [(6..13, "./clip.mp4".into(), MediaKind::Video)]
+        );
+        assert_eq!(projection.links, [(0..5, "clip.mp4".into())]);
+    }
+
+    #[test]
+    fn pandoc_sample_structures_survive_the_projection() {
+        let source = r#"An h2 header
+------------
+
+It's --- a range 1--3 ... [section](#an-h2-header) and note[^1].
+
+[^1]: Footnote text goes here.
+
+size  material   color
+----  ---------  -----------
+9     leather    brown
+10    茶         natural
+
+Table: Shoes
+
+--------  -----------------------
+keyword   text
+--------  -----------------------
+red       Sunsets, apples, and
+          other red things.
+
+green     Leaves, grass, frogs.
+--------  -----------------------
+
+apples
+  : Good for making applesauce.
+oranges
+  : Citrus!
+
+| Line one
+|   Line two
+| Line three
+
+Inline $\omega = d\phi / dt$.
+
+$$I = \int \rho R^{2} dV$$
+
+A rule follows.
+
+---
+
+And ordinary prose survives."#;
+        let projection = project(source).unwrap();
+        let text = &projection.text;
+        assert_eq!(projection.tables.len(), 2, "{text}");
+        for expected in [
+            "It’s — a range 1–3 …",
+            "[1] Footnote text goes here.",
+            "material │ color",
+            "Sunsets, apples, and other red things.",
+            "Table: Shoes",
+            "apples\n  Good for making applesauce.\noranges\n  Citrus!",
+            "Line one\n  Line two\nLine three",
+            r"$\omega = d\phi / dt$",
+            r"$$I = \int \rho R^{2} dV$$",
+            "───\n\nAnd ordinary prose survives.",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+        assert_eq!(
+            &text[projection.anchors["an-h2-header"]..][..12],
+            "An h2 header"
+        );
+        assert_eq!(&text[projection.anchors["^1"]..][..3], "[1]");
+    }
+
+    #[test]
+    fn pipe_tables_use_display_cells_preserve_links_and_respect_alignment() {
+        let source = "Before\n\n| Name | Qty | Note |\n| :--- | ---: | :---: |\n| 茶 | `1200` | [ref](other.md) |\n| Pear | 2 | a\\|bcd |\n\nAfter";
+        let projection = project(source).unwrap();
+        assert_eq!(
+            projection.text,
+            "Before\n\nName │  Qty │ Note\n─────┼──────┼──────\n茶   │ 1200 │  ref\nPear │    2 │ a|bcd\n\nAfter"
+        );
+        let (range, target) = &projection.links[0];
+        assert_eq!(
+            (&projection.text[range.clone()], target.as_str()),
+            ("ref", "other.md")
+        );
+        assert_eq!(&projection.text[projection.spans[0].0.clone()], "Name");
+        assert_eq!(projection.spans[0].1, Mark::Strong as u8);
+        assert!(
+            projection.tables[0]
+                .range
+                .contains(&projection.text.find("Pear").unwrap())
+        );
+        assert!(
+            !projection.tables[0]
+                .range
+                .contains(&projection.text.find("After").unwrap())
+        );
+    }
+
+    #[test]
+    fn table_padding_is_bounded_before_projection() {
+        let mut source = format!(
+            "| first | next |\n| --- | --- |\n| {} | x |\n",
+            "a".repeat(16_384)
+        );
+        source.push_str(&"| b | y |\n".repeat(150));
+        assert_eq!(
+            project(&source).unwrap_err().to_string(),
+            "Rendered Markdown exceeds 2 MiB"
+        );
+    }
+
+    #[test]
+    fn an_image_on_its_own_source_line_keeps_both_breaks() {
+        let projection = project("Above\n![Test](p.png)\nBelow ![inline](p.png) tail").unwrap();
+        assert_eq!(projection.text, "Above\n[Test]\nBelow [inline] tail");
+        assert_eq!(projection.images[0].0, 6..12);
+        let quoted = project("> Above\n> ![Test](p.png)\n> Below").unwrap();
+        assert_eq!(quoted.text, "Above\n[Test]\nBelow");
+        assert_eq!(quoted.images[0].0, 6..12);
+        let fenced = project("```\nbefore\n\n```\n\n![Test](p.png)\n\n```\n\nafter\n```").unwrap();
+        assert_eq!(fenced.text, "before\n\n[Test]\n\nafter");
+    }
+
+    #[test]
+    fn tight_lists_keep_prose_separate_from_nested_blocks() {
+        let source = "- Intro\n  > quote\n- Two\n  ```\n  code\n  ```\n- Three\n  # Heading\n- # Starts with heading\n";
+        assert_eq!(
+            project(source).unwrap().text,
+            "• Intro\nquote\n\n• Two\ncode\n\n• Three\nHeading\n\n• Starts with heading"
+        );
+    }
+
+    #[test]
+    fn block_html_is_literal_and_inline_tag_text_survives() {
+        let source = "# Start\r\n\r\n<div>BLOCKVANISH</div>\r\n\r\nBefore <span>INLINEKEEP</span> after.\r\n";
+        assert_eq!(
+            project(source).unwrap().text,
+            "Start\n\n<div>BLOCKVANISH</div>\n\nBefore INLINEKEEP after."
+        );
+    }
+
+    #[test]
+    fn projection_removes_markup_and_retains_overlapping_styles() {
+        let Projection { text, spans, .. } = project("# **A _heading_**\r\n\r\nA [link](https://example.invalid)\r\nwrapped `code`.\r\n\r\n9. One\r\n10. Two\r\n").unwrap();
+        let rendered = RenderedMarkdown {
+            source: Source::Local(PathBuf::new()),
+            fences: Arc::default(),
+            spans,
+            verbatim: Vec::new(),
+            links: Vec::new(),
+            tables: Vec::new(),
+            anchors: HashMap::new(),
+            headings: Vec::new(),
+            images: Vec::new(),
+        };
+        assert_eq!(text, "A heading\n\nA link wrapped code.\n\n9. One\n10. Two");
+        assert_eq!(
+            rendered.marks_at(2),
+            Mark::Heading as u8 | Mark::Strong as u8 | Mark::Emphasis as u8
+        );
+        assert_eq!(
+            rendered.marks_at(text.find("link").unwrap()),
+            Mark::Link as u8
+        );
+    }
+}

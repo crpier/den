@@ -1,0 +1,1023 @@
+//! Compare editor snapshots with the Git index. Only an explicit stage request
+//! may modify the index; previews and signs never read unsaved text from disk.
+mod bulk_stage;
+mod index_lock;
+mod read;
+pub(super) mod viewer;
+use super::{DocumentId, Effect, GitPreviewLine, PreviewContent, Workspace, subprocess};
+use crop::Rope;
+pub use read::{GitRead, GitReadResult};
+use std::{
+    collections::VecDeque,
+    ffi::{OsStr, OsString},
+    io::{self, Read},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+const SOURCE_LIMIT: usize = 1024 * 1024;
+const PATCH_LIMIT: usize = 2 * SOURCE_LIMIT + 256 * 1024;
+const CACHED_BUFFERS: usize = 12;
+const PREVIEW_LINES: usize = 512;
+const PREVIEW_COLUMNS: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitSign {
+    Added,
+    Changed,
+    Deleted,
+    TopDeleted,
+    ChangedDeleted,
+}
+
+#[derive(Clone, Debug)]
+struct Mark {
+    lines: Range<usize>,
+    sign: GitSign,
+}
+
+#[derive(Clone, Debug)]
+struct Hunk {
+    patch: Range<usize>,
+    earlier_marks: Vec<Mark>,
+    last_mark: Mark,
+}
+
+impl Hunk {
+    fn marks(&self) -> impl Iterator<Item = &Mark> {
+        self.earlier_marks
+            .iter()
+            .chain(std::iter::once(&self.last_mark))
+    }
+
+    fn first_mark(&self) -> &Mark {
+        self.earlier_marks.first().unwrap_or(&self.last_mark)
+    }
+}
+
+#[derive(Default)]
+pub struct GitChanges {
+    index: IndexEntry,
+    patch: Vec<u8>,
+    hunks: Vec<Hunk>,
+}
+
+impl GitChanges {
+    pub fn sign(&self, line: usize) -> Option<GitSign> {
+        let i = self
+            .hunks
+            .partition_point(|hunk| hunk.last_mark.lines.end <= line);
+        self.hunks
+            .get(i)?
+            .marks()
+            .find(|mark| mark.lines.contains(&line))
+            .map(|mark| mark.sign)
+    }
+
+    fn on_line(&self, line: usize) -> Option<&Hunk> {
+        self.hunks
+            .iter()
+            .find(|hunk| hunk.marks().any(|mark| mark.lines.contains(&line)))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GitState {
+    generation: u64,
+    cached: VecDeque<(GitSnapshot, Arc<GitChanges>)>,
+    staging: Option<StageScope>,
+    read: read::State,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct GitSnapshot {
+    id: DocumentId,
+    revision: u64,
+    path: PathBuf,
+    generation: u64,
+}
+
+pub struct GitRefresh {
+    snapshot: GitSnapshot,
+    text: Rope,
+    lines: usize,
+    previous: Option<Arc<GitChanges>>,
+}
+
+pub struct GitRefreshResult(GitSnapshot, Option<Arc<GitChanges>>);
+
+pub struct GitStage {
+    path: PathBuf,
+    text: Rope,
+    index: IndexEntry,
+    selection: StageSelection,
+}
+
+#[derive(Clone, Copy)]
+enum StageScope {
+    Hunk,
+    All,
+}
+
+enum StageSelection {
+    Hunk(Vec<u8>),
+    All(Arc<GitChanges>),
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct IndexEntry {
+    mode: String,
+    oid: String,
+}
+
+impl Workspace {
+    pub fn git_snapshot(&self) -> Option<GitSnapshot> {
+        (self.document.len() <= SOURCE_LIMIT).then_some(())?;
+        let path = self.document.path()?.to_owned();
+        (self.git.staging.is_none() && !self.switching_branch).then_some(GitSnapshot {
+            id: self.active_document_id(),
+            revision: self.document.revision(),
+            path,
+            generation: self.git.generation,
+        })
+    }
+
+    pub fn git_refresh(&self, snapshot: GitSnapshot) -> GitRefresh {
+        let previous = self.git_pane_changes(snapshot.id);
+        GitRefresh {
+            snapshot,
+            text: self.document.snapshot(),
+            lines: self.document.line_count(),
+            previous,
+        }
+    }
+
+    pub fn finish_git_refresh(&mut self, GitRefreshResult(snapshot, changes): GitRefreshResult) {
+        if self.git.staging.is_some()
+            || self.git.generation != snapshot.generation
+            || self.document_by_id(snapshot.id).is_none_or(|document| {
+                document.revision() != snapshot.revision || document.path() != Some(&snapshot.path)
+            })
+        {
+            return;
+        }
+        self.git
+            .cached
+            .retain(|(previous, _)| previous.id != snapshot.id);
+        if let Some(changes) = changes {
+            self.git.cached.push_front((snapshot, changes));
+            self.git.cached.truncate(CACHED_BUFFERS);
+        }
+    }
+
+    fn git_changes(&self, id: DocumentId) -> Option<&Arc<GitChanges>> {
+        let document = self.document_by_id(id)?;
+        self.git
+            .cached
+            .iter()
+            .find(|(snapshot, _)| {
+                snapshot.id == id
+                    && snapshot.revision == document.revision()
+                    && Some(snapshot.path.as_path()) == document.path()
+            })
+            .map(|(_, changes)| changes)
+    }
+
+    pub(crate) fn git_pane_changes(&self, id: DocumentId) -> Option<Arc<GitChanges>> {
+        self.git_changes(id).cloned()
+    }
+
+    pub(super) fn jump_git(&mut self, backward: bool, count: usize) {
+        let changes = self.git_changes(self.active_document_id());
+        let mut lines: Vec<_> = changes
+            .into_iter()
+            .flat_map(|c| &c.hunks)
+            .map(|hunk| hunk.first_mark().lines.start)
+            .collect();
+        lines.dedup();
+        let len = lines.len();
+        if len == 0 {
+            self.message = "No Git hunks in this buffer".into();
+            return;
+        }
+        let line = self.cursor_line();
+        let count = count.max(1);
+        let target = if backward {
+            (lines.partition_point(|&pos| pos < line) + len - count % len) % len
+        } else {
+            (lines.partition_point(|&pos| pos <= line) + (count - 1) % len) % len
+        };
+        self.view.cursor = crate::editing::motions::first_nonblank(&self.document, lines[target]);
+        self.clamp_cursor();
+        self.view.desired_column = None;
+    }
+
+    pub(super) fn show_git_hunk(&mut self) {
+        let Some((changes, hunk)) = self.git_hunk() else {
+            self.message = "No Git hunk on this line".into();
+            return;
+        };
+        let index = changes
+            .hunks
+            .partition_point(|candidate| candidate.patch.start < hunk.patch.start);
+        let title = format!("Hunk {} of {}", index + 1, changes.hunks.len());
+        let lines = preview_lines(&changes.patch[hunk.patch.clone()]);
+        self.show_preview(PreviewContent::Git { title, lines });
+    }
+
+    fn git_hunk(&self) -> Option<(&GitChanges, &Hunk)> {
+        let changes = self.git_changes(self.active_document_id())?;
+        Some((changes, changes.on_line(self.cursor_line())?))
+    }
+
+    pub(super) fn git_hunk_object(&self, count: usize) -> Result<Range<usize>, &'static str> {
+        if count != 1 {
+            return Err("Select one Git hunk at a time");
+        }
+        let row = self.cursor_line();
+        let missing = "No added or modified Git hunk lines here";
+        let changes = self.git_changes(self.active_document_id()).ok_or(missing)?;
+        for hunk in &changes.hunks {
+            // The live patch has zero context. A deletion sign is only an
+            // anchor; it never stands for selectable buffer text.
+            let header = changes.patch[hunk.patch.clone()]
+                .split(|&b| b == b'\n')
+                .next();
+            let Some(rows) = header.and_then(added_rows) else {
+                continue;
+            };
+            if rows.contains(&row) {
+                return Ok(self.document.line_start(rows.start)..self.document.line_start(rows.end));
+            }
+        }
+        Err(missing)
+    }
+
+    pub(super) fn stage_git_hunk(&mut self) -> Option<Effect> {
+        self.stage_git(StageScope::Hunk)
+    }
+
+    pub(super) fn stage_all_git_hunks(&mut self) -> Option<Effect> {
+        self.stage_git(StageScope::All)
+    }
+
+    fn stage_git(&mut self, scope: StageScope) -> Option<Effect> {
+        if self.saving || self.git.staging.is_some() || self.switching_branch {
+            self.message = "Wait for the save or Git operation before staging".into();
+            return None;
+        }
+        if self.document.is_dirty() {
+            self.message = match scope {
+                StageScope::Hunk => "Save before staging a Git hunk",
+                StageScope::All => "Save before staging all buffer hunks",
+            }
+            .into();
+            return None;
+        }
+        let (changes, selection) = match scope {
+            StageScope::Hunk => {
+                let Some((changes, hunk)) = self.git_hunk() else {
+                    self.message = "No Git hunk on this line".into();
+                    return None;
+                };
+                (
+                    changes,
+                    StageSelection::Hunk(changes.patch[hunk.patch.clone()].to_vec()),
+                )
+            }
+            StageScope::All => {
+                let Some(changes) = self
+                    .git_changes(self.active_document_id())
+                    .filter(|changes| !changes.hunks.is_empty())
+                else {
+                    self.message = "No Git hunks in this buffer".into();
+                    return None;
+                };
+                (changes.as_ref(), StageSelection::All(changes.clone()))
+            }
+        };
+        let request = GitStage {
+            path: self.document.path()?.to_owned(),
+            text: self.document.snapshot(),
+            index: changes.index.clone(),
+            selection,
+        };
+        self.git.staging = Some(scope);
+        self.git.generation = self.git.generation.wrapping_add(1);
+        Some(Effect::GitStage(request))
+    }
+
+    pub(super) fn staging_git_hunk(&self) -> bool {
+        self.git.staging.is_some()
+    }
+
+    pub(super) fn invalidate_git(&mut self) {
+        self.git.generation = self.git.generation.wrapping_add(1);
+        self.git.cached.clear();
+    }
+
+    pub fn finish_git_stage(&mut self, result: Result<(), String>) {
+        let scope = self.git.staging.take();
+        self.git.cached.clear();
+        if result.is_ok() {
+            self.invalidate_diff_baseline();
+        }
+        self.message = match (scope, result) {
+            (Some(StageScope::All), Ok(())) => "All buffer hunks staged".into(),
+            (Some(StageScope::All), Err(error)) => format!("Cannot stage buffer hunks: {error}"),
+            (_, Ok(())) => "Git hunk staged".into(),
+            (_, Err(error)) => format!("Cannot stage Git hunk: {error}"),
+        };
+    }
+}
+
+fn preview_lines(patch: &[u8]) -> Vec<GitPreviewLine> {
+    let diff = String::from_utf8_lossy(patch);
+    let mut rows = diff.lines().skip(1);
+    let mut lines: Vec<_> = rows
+        .by_ref()
+        .take(PREVIEW_LINES)
+        .map(|line| {
+            let mut chars = line.chars();
+            let mut text: String = chars.by_ref().take(PREVIEW_COLUMNS).collect();
+            if chars.next().is_some() {
+                text.push('…');
+            }
+            GitPreviewLine {
+                text,
+                inline: None,
+                inserted: false,
+            }
+        })
+        .collect();
+    let removed: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.text.starts_with('-'))
+        .map(|(i, _)| i)
+        .collect();
+    let added: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.text.starts_with('+'))
+        .map(|(i, _)| i)
+        .collect();
+    if removed.len() == added.len() {
+        for (old, new) in removed.into_iter().zip(added) {
+            let (from, to) = changed_text(&lines[old].text[1..], &lines[new].text[1..]);
+            lines[old].inline = (!from.is_empty()).then_some(from.start + 1..from.end + 1);
+            lines[new].inline = (!to.is_empty()).then_some(to.start + 1..to.end + 1);
+            lines[new].inserted = from.is_empty();
+        }
+    }
+    if rows.next().is_some() {
+        lines.push(GitPreviewLine {
+            text: "… preview truncated".into(),
+            inline: None,
+            inserted: false,
+        });
+    }
+    lines
+}
+
+fn changed_text(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
+    let start = old
+        .graphemes(true)
+        .zip(new.graphemes(true))
+        .take_while(|(a, b)| a == b)
+        .map(|(g, _)| g.len())
+        .sum::<usize>();
+    let suffix = old[start..]
+        .graphemes(true)
+        .rev()
+        .zip(new[start..].graphemes(true).rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(g, _)| g.len())
+        .sum::<usize>();
+    (start..old.len() - suffix, start..new.len() - suffix)
+}
+
+impl GitRefresh {
+    pub async fn run(self) -> GitRefreshResult {
+        let changes = tokio::time::timeout(Duration::from_secs(3), self.diff())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        GitRefreshResult(self.snapshot, changes)
+    }
+
+    async fn diff(&self) -> Result<Arc<GitChanges>, String> {
+        let (directory, name) = location(&self.snapshot.path)?;
+        let index = index_blob(directory, name).await?;
+        if let Some(previous) = self
+            .previous
+            .as_ref()
+            .filter(|previous| previous.index == index)
+        {
+            return Ok(previous.clone());
+        }
+        let baseline = checked_git(
+            directory,
+            &["cat-file", "blob", &index.oid],
+            None,
+            SOURCE_LIMIT,
+        )
+        .await?;
+        let text = self.text.clone();
+        let patch = compare(
+            baseline,
+            move |_| Ok(text.to_string().into_bytes()),
+            "--unified=0",
+        )
+        .await?;
+        let (_, hunks) = parse_patch(&patch, self.lines);
+        Ok(Arc::new(GitChanges {
+            index,
+            patch,
+            hunks,
+        }))
+    }
+}
+
+impl GitStage {
+    pub async fn run(self) -> Result<(), String> {
+        tokio::time::timeout(Duration::from_secs(5), self.stage())
+            .await
+            .map_err(|_| "Git timed out".to_owned())?
+    }
+
+    async fn stage(self) -> Result<(), String> {
+        let (parent, name) = location(&self.path)?;
+        let root = checked_git(parent, &["rev-parse", "--show-toplevel"], None, 16 * 1024).await?;
+        use std::os::unix::ffi::OsStrExt;
+        let root = Path::new(OsStr::from_bytes(
+            root.strip_suffix(b"\n").ok_or("invalid Git root")?,
+        ));
+        let relative = self
+            .path
+            .strip_prefix(root)
+            .map_err(|_| "file is outside the Git worktree")?;
+        let hunk = match self.selection {
+            StageSelection::Hunk(hunk) => hunk,
+            StageSelection::All(changes) => {
+                return bulk_stage::stage(root, relative, &self.path, self.text, &changes).await;
+            }
+        };
+        let lines = self.text.line_len();
+        if index_blob(parent, name).await? != self.index {
+            return Err("index changed; try again".into());
+        }
+        check_saved(self.path.clone(), self.text.clone()).await?;
+        let mut args: Vec<OsString> = diff_args("--unified=0")
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        args.extend([OsString::from("--"), relative.as_os_str().to_os_string()]);
+        let patch = checked_git(root, &args, None, PATCH_LIMIT).await?;
+        let (header, hunks) = parse_patch(&patch, lines);
+        let index_prefix = format!("index {}..", self.index.oid);
+        if !header
+            .split(|&byte| byte == b'\n')
+            .any(|line| line.starts_with(index_prefix.as_bytes()))
+        {
+            return Err("index or saved changes no longer match; try again".into());
+        }
+        let mut matching = hunks.iter().filter(|candidate| {
+            hunk_content(&patch[candidate.patch.clone()]) == hunk_content(&hunk)
+        });
+        let hunk = matching
+            .next()
+            .filter(|_| matching.next().is_none())
+            .ok_or("saved hunk no longer matches the preview")?;
+        // Don't apply file-wide metadata while staging a text hunk.
+        if header
+            .split(|&b| b == b'\n')
+            .any(|line| line.starts_with(b"old mode ") || line.starts_with(b"new mode "))
+        {
+            return Err("file mode also changed; stage it in Git".into());
+        }
+        let baseline = checked_git(
+            root,
+            &["cat-file", "blob", &self.index.oid],
+            None,
+            SOURCE_LIMIT,
+        )
+        .await?;
+        // Construct the index image with just the selected zero-context edit.
+        // Rediff that image with context for git apply, without also picking up
+        // nearby worktree edits or trusting a zero-context index update.
+        let edit = patch[hunk.patch.clone()].to_vec();
+        let contextual = compare(baseline, move |old| one_edit(old, &edit), "--unified=3").await?;
+        let header_end = parse_patch(&contextual, lines).0.len();
+        if header_end == contextual.len() {
+            return Err("could not prepare a contextual patch".into());
+        }
+        let mut selected = header.to_vec();
+        selected.extend_from_slice(&contextual[header_end..]);
+        // Recheck and publish under the same index lock; another Git writer
+        // could otherwise change this path between validation and git apply.
+        let locked = index_lock::LockedIndex::acquire(root).await?;
+        if index_blob(parent, name).await? != self.index {
+            return Err("index changed; try again".into());
+        }
+        locked
+            .git(
+                root,
+                &["apply", "--cached", "--whitespace=nowarn", "-"].map(OsStr::new),
+                Some(&selected),
+            )
+            .await?;
+        check_saved(self.path, self.text).await?;
+        locked.publish().map_err(|error| error.to_string())
+    }
+}
+
+async fn compare(
+    old: Vec<u8>,
+    new: impl FnOnce(&[u8]) -> io::Result<Vec<u8>> + Send + 'static,
+    context: &'static str,
+) -> Result<Vec<u8>, String> {
+    let temp = tokio::task::spawn_blocking(move || {
+        let new = new(&old)?;
+        if old.contains(&0) || new.contains(&0) {
+            return Err(io::Error::other("binary document"));
+        }
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("old"), old)?;
+        std::fs::write(dir.path().join("new"), new)?;
+        Ok::<_, io::Error>(dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    let mut args = diff_args(context);
+    args.extend(["--no-index", "--", "old", "new"]);
+    let output = git(temp.path(), &args, None, PATCH_LIMIT).await?;
+    if output.status.success() || output.status.code() == Some(1) {
+        Ok(output.stdout)
+    } else {
+        Err("git diff failed".into())
+    }
+}
+
+fn one_edit(old: &[u8], patch: &[u8]) -> io::Result<Vec<u8>> {
+    let (range, replacement) = hunk_edit(old, patch, false)?;
+    let mut text = old.to_vec();
+    text.splice(range, replacement);
+    Ok(text)
+}
+
+fn hunk_edit(old: &[u8], patch: &[u8], reverse: bool) -> io::Result<(Range<usize>, Vec<u8>)> {
+    let invalid = || io::Error::other("invalid Git hunk");
+    let mut rows = patch.split_inclusive(|&b| b == b'\n');
+    let header = rows.next().ok_or_else(invalid)?;
+    let mut coordinates = header.split(|&b| b == b' ').skip(1);
+    let remove = hunk_span(coordinates.next().ok_or_else(invalid)?, b"-").ok_or_else(invalid)?;
+    let add = hunk_span(coordinates.next().ok_or_else(invalid)?, b"+").ok_or_else(invalid)?;
+    let (remove, add) = if reverse {
+        (add, remove)
+    } else {
+        (remove, add)
+    };
+    let (remove_sign, add_sign) = if reverse { (b'+', b'-') } else { (b'-', b'+') };
+    let mut old_rows = old.split_inclusive(|&b| b == b'\n');
+    let start = (0..remove.start).try_fold(0, |offset, _| {
+        old_rows
+            .next()
+            .map(|line| offset + line.len())
+            .ok_or_else(invalid)
+    })?;
+    let mut end = start;
+    let mut replacement = Vec::new();
+    let (mut removed, mut added) = (0usize, 0usize);
+    let physical_line = |row: &[u8], annotated| -> usize {
+        row.len() - usize::from(annotated && row.ends_with(b"\n"))
+    };
+    let mut rows = rows.peekable();
+    while let Some(row) = rows.next() {
+        let annotated = rows.peek().is_some_and(|line| line.starts_with(b"\\"));
+        match row.first() {
+            Some(sign) if *sign == remove_sign => {
+                let old_row = old_rows.next().ok_or_else(invalid)?;
+                if old_row != &row[1..physical_line(row, annotated)] {
+                    return Err(invalid());
+                }
+                end += old_row.len();
+                removed += 1;
+            }
+            Some(sign) if *sign == add_sign => {
+                replacement.extend_from_slice(&row[1..physical_line(row, annotated)]);
+                added += 1;
+            }
+            _ => return Err(invalid()),
+        }
+        if annotated {
+            rows.next();
+        }
+    }
+    if (removed, added) != (remove.len(), add.len()) {
+        return Err(invalid());
+    }
+    Ok((start..end, replacement))
+}
+
+fn added_rows(header: &[u8]) -> Option<Range<usize>> {
+    hunk_span(header.split(|&b| b == b' ').nth(2)?, b"+")
+}
+
+fn hunk_span(field: &[u8], prefix: &[u8]) -> Option<Range<usize>> {
+    let field = std::str::from_utf8(field.strip_prefix(prefix)?).ok()?;
+    let (start, len) = field.split_once(',').unwrap_or((field, "1"));
+    let start: usize = start.parse().ok()?;
+    let len: usize = len.parse().ok()?;
+    let start = if len == 0 {
+        start
+    } else {
+        start.checked_sub(1)?
+    };
+    Some(start..start.checked_add(len)?)
+}
+
+fn location(path: &Path) -> Result<(&Path, &OsStr), String> {
+    path.parent()
+        .zip(path.file_name())
+        .ok_or_else(|| "buffer has no file path".into())
+}
+
+async fn check_saved(path: PathBuf, text: Rope) -> Result<(), String> {
+    let matches = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+        if !std::fs::symlink_metadata(&path)?.is_file() {
+            return Ok(false);
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(SOURCE_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        let text = text.to_string();
+        Ok(bytes == text.as_bytes())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    matches
+        .then_some(())
+        .ok_or_else(|| "file changed on disk; reload before staging".into())
+}
+
+async fn index_blob(directory: &Path, name: &OsStr) -> Result<IndexEntry, String> {
+    let data = checked_git(
+        directory,
+        &[
+            OsStr::new("ls-files"),
+            OsStr::new("--stage"),
+            OsStr::new("-z"),
+            OsStr::new("--"),
+            name,
+        ],
+        None,
+        16 * 1024,
+    )
+    .await?;
+    parse_index_entry(&data, name)
+}
+
+fn parse_index_entry(data: &[u8], name: &OsStr) -> Result<IndexEntry, String> {
+    let mut records = data.split(|&b| b == 0);
+    let record = records
+        .next()
+        .filter(|record| !record.is_empty())
+        .ok_or("file is not tracked")?;
+    if records.next() != Some(&[][..]) || records.next().is_some() {
+        return Err("file has unresolved index stages".into());
+    }
+    parse_index_stage(record, name, "0")
+}
+
+fn parse_index_stage(record: &[u8], name: &OsStr, stage: &str) -> Result<IndexEntry, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut record = record.splitn(2, |&b| b == b'\t');
+    let entry = record.next().ok_or("invalid Git index entry")?;
+    if record.next() != Some(name.as_bytes()) {
+        return Err("Git returned an unexpected index path".into());
+    }
+    let mut fields = std::str::from_utf8(entry)
+        .map_err(|_| "invalid Git index entry")?
+        .split(' ');
+    let mode = fields
+        .next()
+        .filter(|mode| matches!(*mode, "100644" | "100755"))
+        .ok_or("not a regular tracked file")?;
+    let oid = fields
+        .next()
+        .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("invalid Git index object")?;
+    if fields.next() != Some(stage) || fields.next().is_some() {
+        return Err("file has unresolved index stages".into());
+    }
+    Ok(IndexEntry {
+        mode: mode.into(),
+        oid: oid.into(),
+    })
+}
+
+fn diff_args(context: &'static str) -> Vec<&'static str> {
+    vec![
+        "-c",
+        "diff.suppressBlankEmpty=false",
+        "-c",
+        "diff.wsErrorHighlight=none",
+        "diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--text",
+        "--full-index",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-relative",
+        "--no-indent-heuristic",
+        "--diff-algorithm=myers",
+        "--inter-hunk-context=0",
+        context,
+        "--output-indicator-new=+",
+        "--output-indicator-old=-",
+        "--output-indicator-context= ",
+    ]
+}
+
+async fn git(
+    directory: &Path,
+    args: &[impl AsRef<OsStr>],
+    input: Option<&[u8]>,
+    limit: usize,
+) -> Result<std::process::Output, String> {
+    let command: Vec<_> = std::iter::once(OsStr::new("--literal-pathspecs"))
+        .chain(args.iter().map(AsRef::as_ref))
+        .collect();
+    subprocess::run("git", &command, directory, input, limit).await
+}
+
+async fn checked_git(
+    directory: &Path,
+    args: &[impl AsRef<OsStr>],
+    input: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let output = git(directory, args, input, limit).await?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    Err(String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .next()
+        .filter(|line| !line.is_empty())
+        .unwrap_or("Git command failed")
+        .chars()
+        .take(160)
+        .collect())
+}
+
+// A path-specific Git diff driver can change the trailing function label in
+// a hunk header. Match the exact ranges and body, not the descriptive label.
+fn hunk_content(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap_or(bytes.len());
+    let coordinates = bytes[..end]
+        .windows(3)
+        .position(|window| window == b" @@")
+        .map_or(end, |i| i + 3);
+    (&bytes[..coordinates], &bytes[end..])
+}
+
+fn parse_patch(bytes: &[u8], lines: usize) -> (&[u8], Vec<Hunk>) {
+    let mut hunks = Vec::new();
+    let mut offset = 0;
+    let mut header_end = bytes.len();
+    let mut previous = None;
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        if line.starts_with(b"@@ ") {
+            if let Some(start) = previous {
+                push_hunk(bytes, start..offset, lines, &mut hunks);
+            }
+            header_end = header_end.min(offset);
+            previous = Some(offset);
+        }
+        offset += line.len();
+    }
+    if let Some(start) = previous {
+        push_hunk(bytes, start..offset, lines, &mut hunks);
+    }
+    (&bytes[..header_end], hunks)
+}
+
+fn push_hunk(bytes: &[u8], patch: Range<usize>, lines: usize, hunks: &mut Vec<Hunk>) {
+    let mut rows = bytes[patch.clone()].split_inclusive(|&byte| byte == b'\n');
+    let pos = rows
+        .next()
+        .and_then(|row| row.split(|&b| b == b' ').nth(2))
+        .and_then(|field| hunk_span(field, b"+").map(|span| span.start));
+    let Some(mut line) = pos else {
+        return;
+    };
+    let mut marks = Vec::new();
+    let mut removed = 0;
+    let mut added = 0;
+    let flush = |marks: &mut Vec<Mark>, line: usize, removed: &mut usize, added: &mut usize| {
+        let mut mark = |start: usize, end: usize, sign| {
+            let start = start.min(lines.saturating_sub(1));
+            let end = end.min(lines.max(1));
+            if start < end {
+                marks.push(Mark {
+                    lines: start..end,
+                    sign,
+                });
+            }
+        };
+        if *added == 0 && *removed > 0 {
+            let anchor = line.saturating_sub(1);
+            mark(
+                anchor,
+                anchor + 1,
+                if line == 0 {
+                    GitSign::TopDeleted
+                } else {
+                    GitSign::Deleted
+                },
+            );
+        } else if *added > 0 {
+            let start = line - *added;
+            let changed = (*removed).min(*added);
+            let shortened = *removed > *added;
+            if changed > usize::from(shortened) {
+                mark(
+                    start,
+                    start + changed - usize::from(shortened),
+                    GitSign::Changed,
+                );
+            }
+            if shortened {
+                mark(line - 1, line, GitSign::ChangedDeleted);
+            }
+            if *added > changed {
+                mark(start + changed, line, GitSign::Added);
+            }
+        }
+        *removed = 0;
+        *added = 0;
+    };
+    for row in rows {
+        match row.first() {
+            Some(b'-') => removed += 1,
+            Some(b'+') => {
+                added += 1;
+                line += 1;
+            }
+            Some(b' ') => {
+                flush(&mut marks, line, &mut removed, &mut added);
+                line += 1;
+            }
+            Some(b'\\') => {} // Git's missing-final-newline annotation.
+            _ => return,
+        }
+    }
+    flush(&mut marks, line, &mut removed, &mut added);
+    if let Some(last_mark) = marks.pop() {
+        hunks.push(Hunk {
+            patch,
+            earlier_marks: marks,
+            last_mark,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signs_distinguish_changes_from_context_and_anchor_deletions() {
+        let patch = b"diff --git a/old b/new\n@@ -1,8 +1,8 @@\n same\n-old\n+new\n context\n-deleted\n keep\n+inserted\n unchanged\n tail\n";
+        let (_, hunks) = parse_patch(patch, 8);
+        let changes = GitChanges {
+            hunks,
+            ..GitChanges::default()
+        };
+        assert_eq!(changes.sign(0), None);
+        assert_eq!(changes.sign(1), Some(GitSign::Changed));
+        assert_eq!(changes.sign(2), Some(GitSign::Deleted));
+        assert_eq!(changes.sign(3), None);
+        assert_eq!(changes.sign(4), Some(GitSign::Added));
+        assert_eq!(changes.sign(5), None);
+        let (_, hunks) = parse_patch(
+            b"@@ -1 +0,0 @@\n-only line\n\\ No newline at end of file\n",
+            0,
+        );
+        assert_eq!(hunks[0].first_mark().lines, 0..1);
+        assert_eq!(hunks[0].first_mark().sign, GitSign::TopDeleted);
+    }
+
+    #[test]
+    fn preview_omits_patch_coordinates_and_accents_complete_graphemes() {
+        let lines =
+            preview_lines("@@ -1 +1 @@ section\n-keep 🤦🏽‍♂️ tail\n+keep e\u{301} tail\n".as_bytes());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(&lines[0].text[lines[0].inline.clone().unwrap()], "🤦🏽‍♂️");
+        assert_eq!(&lines[1].text[lines[1].inline.clone().unwrap()], "e\u{301}");
+    }
+
+    #[test]
+    fn selected_hunk_uses_old_coordinates_and_preserves_final_newline_bytes() {
+        let patch = b"@@ -2 +5 @@\n-before\n\\ No newline at end of file\n+after\n\\ No newline at end of file\n";
+        assert_eq!(
+            one_edit(b"first\r\nbefore", patch).unwrap(),
+            b"first\r\nafter"
+        );
+        assert!(one_edit(b"first\r\ndifferent", patch).is_err());
+        let insertion = b"@@ -1,0 +2 @@\n+inserted\r\n";
+        assert_eq!(
+            one_edit(b"first\r\nlast\r\n", insertion).unwrap(),
+            b"first\r\ninserted\r\nlast\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_rechecks_disk_and_index_without_modifying_either() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let file = dir.join("file.txt");
+        let command = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            result.stdout
+        };
+        command(&["init", "-q"]);
+        std::fs::write(&file, "original\n").unwrap();
+        command(&["add", "--", "file.txt"]);
+        std::fs::write(&file, "saved\n").unwrap();
+        let mut workspace = Workspace::open(&file).unwrap();
+        workspace.finish_git_refresh(
+            workspace
+                .git_refresh(workspace.git_snapshot().unwrap())
+                .run()
+                .await,
+        );
+        let Some(Effect::GitStage(request)) = workspace.stage_git_hunk() else {
+            panic!("expected a tracked change")
+        };
+        std::fs::write(&file, "external\n").unwrap();
+        let error = request.run().await.unwrap_err();
+        assert!(error.contains("changed on disk"), "{error}");
+        assert_eq!(command(&["show", ":file.txt"]), b"original\n");
+        assert_eq!(std::fs::read(&file).unwrap(), b"external\n");
+        workspace.finish_git_stage(Err(error));
+
+        std::fs::write(&file, "saved\n").unwrap();
+        workspace.finish_git_refresh(
+            workspace
+                .git_refresh(workspace.git_snapshot().unwrap())
+                .run()
+                .await,
+        );
+        let Some(Effect::GitStage(request)) = workspace.stage_git_hunk() else {
+            panic!("expected a tracked change")
+        };
+        std::fs::write(&file, "other staged change\n").unwrap();
+        command(&["add", "--", "file.txt"]);
+        std::fs::write(&file, "saved\n").unwrap();
+        let error = request.run().await.unwrap_err();
+        assert_eq!(error, "index changed; try again");
+        assert_eq!(command(&["show", ":file.txt"]), b"other staged change\n");
+        assert_eq!(std::fs::read(&file).unwrap(), b"saved\n");
+        workspace.finish_git_stage(Err(error));
+
+        workspace.finish_git_refresh(
+            workspace
+                .git_refresh(workspace.git_snapshot().unwrap())
+                .run()
+                .await,
+        );
+        let Some(Effect::GitStage(request)) = workspace.stage_git_hunk() else {
+            panic!("expected a tracked change");
+        };
+        let lock = temp.path().join(".git/index.lock");
+        std::fs::write(&lock, "another Git writer").unwrap();
+        let error = request.run().await.unwrap_err();
+        assert!(error.contains("cannot lock"), "{error}");
+        assert_eq!(std::fs::read(&lock).unwrap(), b"another Git writer");
+        assert_eq!(command(&["show", ":file.txt"]), b"other staged change\n");
+    }
+}

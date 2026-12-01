@@ -1,0 +1,2621 @@
+//! Ratatui presentation and Termina input. No document mutations live here.
+use crate::{
+    document::{Document, Severity},
+    editing::{Input, Mode, columns::cell_width, motions::visible_bracket_pair},
+    lsp::Progress,
+    syntax::{self, Syntax},
+    theme::{Theme, ThemeColor},
+    workspace::{
+        DocumentView, GitChanges, GitSign, PreviewContent, PromptView, ShellCursorShape, TAB_WIDTH,
+        Viewport, Workspace, display_width,
+    },
+};
+use base64::{display::Base64Display, engine::general_purpose::STANDARD};
+use ratatui::{
+    Frame, Terminal,
+    buffer::Buffer,
+    layout::{Position, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Clear, Paragraph},
+};
+use ratatui_termina::{
+    TerminaBackend,
+    termina::{
+        self, Event, PlatformTerminal, Terminal as _,
+        escape::csi::{Csi, Cursor},
+        event::{KeyCode, KeyEventKind, Modifiers},
+        style::CursorStyle,
+    },
+};
+use std::{
+    io::{self, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+mod buffer_row;
+mod completion;
+mod diagnostics;
+mod git_diff;
+mod indent_guides;
+mod picker;
+mod preview;
+mod progress;
+mod spell;
+#[cfg(test)]
+mod tests;
+mod toast;
+mod virtual_text;
+
+pub use ratatui_termina::termina::EventReader;
+pub type AppTerminal = Terminal<TerminaBackend<PlatformTerminal>>;
+
+mod pictures;
+
+const SETUP: &[u8] = b"\x1b[?1049h\x1b[H\x1b[2J\x1b[?2004h\x1b[>1u";
+const CLEANUP: &[u8] = b"\x1b[<u\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l\x1b[0 q";
+
+/// Restores the terminal state, including the cursor style, on errors too.
+pub struct TerminalSession {
+    terminal: AppTerminal,
+    active: Arc<AtomicBool>,
+    cursor_style: CursorStyle,
+    toast: Option<toast::Toast>,
+    picture_graphics: bool,
+    pictures: Vec<pictures::Placement>,
+    playback: pictures::Playback,
+    active_guide: indent_guides::ActiveGuide,
+}
+impl TerminalSession {
+    pub fn new() -> io::Result<(Self, EventReader)> {
+        let output = PlatformTerminal::new()?;
+        let events = output.event_reader();
+        let mut session = Self {
+            terminal: Terminal::new(TerminaBackend::new(output))?,
+            active: Arc::new(AtomicBool::new(false)),
+            cursor_style: CursorStyle::Default,
+            toast: None,
+            picture_graphics: pictures::supported(),
+            pictures: Vec::new(),
+            playback: pictures::Playback::default(),
+            active_guide: indent_guides::ActiveGuide::default(),
+        };
+        let active = session.active.clone();
+        let output = session.terminal.backend_mut().terminal_mut();
+        output.set_panic_hook(move |out| {
+            if active.swap(false, Ordering::SeqCst) {
+                let _ = out.write_all(CLEANUP);
+                let _ = out.flush();
+            }
+        });
+        output.enter_raw_mode()?;
+        session.active.store(true, Ordering::SeqCst);
+        output.write_all(SETUP)?;
+        output.flush()?;
+        Ok((session, events))
+    }
+    pub fn show_toast(&mut self, text: impl Into<String>, lifetime: Duration) {
+        self.toast = Some(toast::Toast::new(
+            text.into(),
+            toast::Kind::Coaching,
+            Instant::now(),
+            lifetime,
+        ));
+    }
+
+    /// Submit text to the outer terminal's clipboard; Termina discards OSC 5522 replies.
+    pub fn copy_to_clipboard(&mut self, text: &str) -> io::Result<()> {
+        if text.len() > crate::workspace::CLIPBOARD_COPY_LIMIT {
+            return Err(io::Error::other(crate::workspace::CLIPBOARD_COPY_TOO_LARGE));
+        }
+        self.copy_clipboard_bytes(b"text/plain", text.as_bytes())
+    }
+
+    pub fn copy_png_to_clipboard(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(io::Error::other("Image clipboard copy exceeds 4 MiB"));
+        }
+        self.copy_clipboard_bytes(b"image/png", bytes)
+    }
+
+    fn copy_clipboard_bytes(&mut self, mime: &[u8], bytes: &[u8]) -> io::Result<()> {
+        let output = self.terminal.backend_mut().terminal_mut();
+        // Keep each base64 payload at most 4096 bytes. A multiple of three raw
+        // bytes means only the last chunk can have padding, as required by OSC 5522.
+        const CHUNK_BYTES: usize = 3 * 1024;
+        let mime = Base64Display::new(mime, &STANDARD);
+        output.write_all(b"\x1b]5522;type=write\x1b\\")?;
+        for chunk in bytes.chunks(CHUNK_BYTES) {
+            let data = Base64Display::new(chunk, &STANDARD);
+            write!(output, "\x1b]5522;type=wdata:mime={mime};{data}\x1b\\")?;
+        }
+        output.write_all(b"\x1b]5522;type=wdata\x1b\\")?;
+        output.flush()
+    }
+
+    pub fn toast_deadline(&self) -> Option<Instant> {
+        self.toast.as_ref().map(toast::Toast::deadline)
+    }
+
+    pub fn draw(
+        &mut self,
+        workspace: &mut Workspace,
+        theme: &Theme,
+        syntax: &mut Syntax,
+        progress: Option<&Progress>,
+    ) -> io::Result<Option<Instant>> {
+        let cursor_style = active_cursor_style(workspace);
+        if self.cursor_style != cursor_style {
+            let output = self.terminal.backend_mut().terminal_mut();
+            write!(output, "{}", Csi::Cursor(Cursor::CursorStyle(cursor_style)))?;
+            self.cursor_style = cursor_style;
+        }
+        let now = Instant::now();
+        let feedback = std::mem::take(&mut workspace.message);
+        if workspace.search_prompt_feedback().is_some()
+            && self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.kind == toast::Kind::Feedback)
+        {
+            self.toast = None;
+        }
+        if !feedback.is_empty() && workspace.search_prompt_feedback().is_none() {
+            self.toast = Some(toast::Toast::new(
+                feedback,
+                toast::Kind::Feedback,
+                now,
+                Duration::from_secs(4),
+            ));
+        }
+        if self
+            .toast_deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.toast = None;
+        }
+        let toast = self
+            .toast
+            .as_ref()
+            .and_then(|toast| Some((toast.text_at(now)?, toast.kind)));
+        workspace.set_picture_graphics(self.picture_graphics);
+        let mut placements = Vec::new();
+        self.terminal.draw(|frame| {
+            render_frame_with_decorations(
+                frame,
+                workspace,
+                theme,
+                Some(syntax),
+                toast,
+                progress.map(|p| (p, now)),
+                FrameDecorations {
+                    pictures: Some(&mut placements),
+                    active_guide: Some((&mut self.active_guide, now)),
+                },
+            );
+            pictures::hide_overlays(&mut placements, frame.buffer_mut(), theme.background.into());
+        })?;
+        let next_frame = self.playback.select_frames(&mut placements, now);
+        pictures::update(
+            self.terminal.backend_mut().terminal_mut(),
+            &mut self.pictures,
+            placements,
+        )?;
+        syntax.end_frame();
+        Ok(progress
+            .and_then(|p| progress::deadline(p, now))
+            .into_iter()
+            .chain(self.active_guide.deadline())
+            .chain(next_frame)
+            .min())
+    }
+
+    pub fn restore(&mut self) -> io::Result<()> {
+        let output = self.terminal.backend_mut().terminal_mut();
+        let result = if self.active.swap(false, Ordering::SeqCst) {
+            let clear = pictures::clear(output, self.pictures.len());
+            let cleanup = output.write_all(CLEANUP).and_then(|()| output.flush());
+            clear.and(cleanup)
+        } else {
+            Ok(())
+        };
+        let cooked = output.enter_cooked_mode();
+        result.and(cooked)
+    }
+}
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+fn active_cursor_style(workspace: &Workspace) -> CursorStyle {
+    if workspace.terminal_input_mode()
+        && let Some(screen) = workspace.terminal_screen(workspace.active_document_id())
+    {
+        return match (screen.cursor_style.shape, screen.cursor_style.blinking) {
+            (ShellCursorShape::Block, false) => CursorStyle::SteadyBlock,
+            (ShellCursorShape::Block, true) => CursorStyle::BlinkingBlock,
+            (ShellCursorShape::Bar, false) => CursorStyle::SteadyBar,
+            (ShellCursorShape::Bar, true) => CursorStyle::BlinkingBar,
+            (ShellCursorShape::Underline, false) => CursorStyle::SteadyUnderline,
+            (ShellCursorShape::Underline, true) => CursorStyle::BlinkingUnderline,
+        };
+    }
+    let (mode, pending) = workspace
+        .picker()
+        .map(|picker| picker.query_view())
+        .or_else(|| workspace.prompt())
+        .map_or_else(
+            || {
+                (
+                    workspace.modal.mode(),
+                    workspace.modal.awaits_motion_or_replacement(),
+                )
+            },
+            |prompt| (prompt.mode, prompt.awaits_motion_or_replacement),
+        );
+    match mode {
+        _ if pending => CursorStyle::SteadyUnderline,
+        Mode::Insert => CursorStyle::SteadyBar,
+        _ => CursorStyle::SteadyBlock,
+    }
+}
+
+pub enum FrontendEvent {
+    Input(Input),
+    Resize,
+}
+pub fn is_key_repeat(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if key.kind == KeyEventKind::Repeat)
+}
+
+pub fn translate(event: Event) -> Option<FrontendEvent> {
+    use Input as K;
+    let input = match event {
+        Event::WindowResized(_) => return Some(FrontendEvent::Resize),
+        Event::Paste(text) => K::Paste(text),
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            let unsupported =
+                Modifiers::ALT | Modifiers::SUPER | Modifiers::HYPER | Modifiers::META;
+            if key.modifiers.intersects(unsupported) {
+                return None;
+            }
+            if key.modifiers.contains(Modifiers::CONTROL) {
+                match key.code {
+                    // Ctrl-6 and Ctrl-^ share legacy byte 0x1e. Preserve that byte in shells.
+                    KeyCode::Char('6') => K::Control('^'),
+                    // Termina represents legacy 0x1f (Ctrl-/ or Ctrl-_) as Ctrl-7.
+                    KeyCode::Char('7') => K::Control('_'),
+                    KeyCode::Char(c) => K::Control(c.to_ascii_lowercase()),
+                    _ => return None,
+                }
+            } else {
+                match key.code {
+                    KeyCode::Char(c) => K::Char(c),
+                    KeyCode::Escape => K::Escape,
+                    KeyCode::Enter => K::Enter,
+                    KeyCode::Backspace => K::Backspace,
+                    KeyCode::Delete => K::Delete,
+                    KeyCode::Tab => K::Tab,
+                    KeyCode::Left => K::Left,
+                    KeyCode::Right => K::Right,
+                    KeyCode::Up => K::Up,
+                    KeyCode::Down => K::Down,
+                    KeyCode::Home => K::Home,
+                    KeyCode::End => K::End,
+                    _ => return None,
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some(FrontendEvent::Input(input))
+}
+
+impl From<ThemeColor> for Color {
+    fn from(color: ThemeColor) -> Self {
+        match color {
+            ThemeColor::Terminal => Color::Reset,
+            ThemeColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
+        }
+    }
+}
+
+pub fn render(frame: &mut Frame, workspace: &mut Workspace) {
+    render_with_theme(frame, workspace, &Theme::MACCHIATO);
+}
+
+pub fn render_with_theme(frame: &mut Frame, workspace: &mut Workspace, theme: &Theme) {
+    let message = workspace.message.clone();
+    let toast = (!message.is_empty()).then_some((message.as_str(), toast::Kind::Feedback));
+    render_frame(frame, workspace, theme, None, toast, None);
+}
+
+fn render_frame(
+    frame: &mut Frame,
+    workspace: &mut Workspace,
+    theme: &Theme,
+    syntax: Option<&mut Syntax>,
+    toast: Option<(&str, toast::Kind)>,
+    progress: Option<(&Progress, Instant)>,
+) {
+    render_frame_with_decorations(
+        frame,
+        workspace,
+        theme,
+        syntax,
+        toast,
+        progress,
+        FrameDecorations::default(),
+    );
+}
+
+#[derive(Default)]
+struct FrameDecorations<'a> {
+    pictures: Option<&'a mut Vec<pictures::Placement>>,
+    active_guide: Option<(&'a mut indent_guides::ActiveGuide, Instant)>,
+}
+
+fn render_frame_with_decorations(
+    frame: &mut Frame,
+    workspace: &mut Workspace,
+    theme: &Theme,
+    mut syntax: Option<&mut Syntax>,
+    toast: Option<(&str, toast::Kind)>,
+    progress: Option<(&Progress, Instant)>,
+    FrameDecorations {
+        mut pictures,
+        mut active_guide,
+    }: FrameDecorations<'_>,
+) {
+    let area = frame.area();
+    if area.width == 0 || area.height == 0 {
+        if let Some((guide, _)) = active_guide {
+            guide.finish_frame();
+        }
+        return;
+    }
+    let buffer_row = u16::from(
+        area.height >= 3
+            && (workspace.tab_count() > 1 || workspace.open_buffers().nth(1).is_some()),
+    );
+    let body = Rect::new(
+        area.x,
+        area.y + buffer_row,
+        area.width,
+        area.height - 1 - buffer_row,
+    );
+    let panes = workspace.layout_panes(body.width, body.height);
+    frame.buffer_mut().set_style(
+        area,
+        Style::default()
+            .fg(theme.foreground.into())
+            .bg(theme.background.into()),
+    );
+    if buffer_row != 0 {
+        buffer_row::paint(
+            frame,
+            Rect::new(area.x, area.y, area.width, 1),
+            workspace,
+            theme,
+        );
+    }
+    let active = workspace.active_pane();
+    let history = workspace.history_selection;
+    let report_label = workspace.active_report().map(|(label, _, _)| label);
+    let yank = workspace.yank_shape(active).cloned();
+    let surround = workspace.surround_preview();
+    let mode = workspace.modal.mode();
+    let bracket_mode = (report_label.is_none()
+        && history.is_none()
+        && workspace.prompt().is_none()
+        && workspace.picker().is_none())
+    .then_some(mode);
+    let project_prompt =
+        mode == Mode::Command && matches!(workspace.modal.prompt_prefix(), '*' | '+');
+    let quickfix_search = workspace
+        .quickfix_buffer()
+        .is_some_and(|buffer| buffer.prompt().is_some());
+    let search_prompt = quickfix_search
+        || (mode == Mode::Command && !project_prompt && workspace.modal.prompt_prefix() != ':');
+    let quickfix = workspace.quickfix_focused();
+    let shell_input = workspace.terminal_input_mode();
+    let reading_diff = workspace.diff_tool_focus();
+    let diff_tree = workspace.diff_tree_focused();
+    let tree_search = workspace.tree_search_prompt();
+    let label = if shell_input {
+        "TERMINAL INPUT"
+    } else if let Some(picker) = workspace.picker() {
+        input_mode_label(picker.query_view().mode, area.width)
+    } else if let Some(label) = report_label {
+        label
+    } else if history.is_some() {
+        "HISTORY"
+    } else if project_prompt {
+        "PROJECT SEARCH"
+    } else if tree_search {
+        "TREE SEARCH"
+    } else if search_prompt {
+        "SEARCH"
+    } else if quickfix {
+        input_mode_label(
+            workspace
+                .quickfix_buffer()
+                .map_or(Mode::Normal, |buffer| buffer.modal.mode()),
+            area.width,
+        )
+    } else if diff_tree && mode == Mode::Normal {
+        "CHANGES"
+    } else if reading_diff && mode == Mode::Normal {
+        "GIT DIFF"
+    } else {
+        input_mode_label(mode, area.width)
+    };
+    let label = workspace
+        .prompt()
+        .filter(|_| workspace.picker().is_none())
+        .map_or_else(
+            || label.to_owned(),
+            |prompt| {
+                let mode = input_mode_label(prompt.mode, area.width);
+                if usize::from(area.width) < label.len() + mode.len() + 4 {
+                    mode.to_owned()
+                } else {
+                    format!("{label} · {mode}")
+                }
+            },
+        );
+    let filter_mode = workspace.picker().map(|picker| picker.filter_mode());
+    let label = if let Some(filter) = filter_mode {
+        format!("{label} · {filter}")
+    } else {
+        label
+    };
+    let recording = if let Some(picker) = workspace.picker() {
+        picker.query_view().recording_macro
+    } else if let Some(prompt) = workspace.prompt() {
+        prompt.recording_macro
+    } else if report_label.is_none()
+        && history.is_none()
+        && !quickfix
+        && !shell_input
+        && !reading_diff
+    {
+        workspace.recording_macro()
+    } else {
+        None
+    };
+    let mut label = if let Some(name) = recording {
+        if usize::from(area.width) > display_width(&label, 0) + 10 {
+            format!("{label} [rec @{name}]")
+        } else {
+            format!("@{name} {label}")
+        }
+    } else {
+        label
+    };
+    let rejecting_insert = if let Some(picker) = workspace.picker() {
+        picker.query_view().rejecting_insert
+    } else if let Some(prompt) = workspace.prompt() {
+        prompt.rejecting_insert
+    } else if let Some(buffer) = workspace.quickfix_buffer() {
+        buffer.modal.rejecting_insert()
+    } else {
+        workspace.modal.rejecting_insert()
+    };
+    if rejecting_insert {
+        label = "Insert canceled (Esc)".into();
+    } else if mode == Mode::Normal && !shell_input && !quickfix && !reading_diff {
+        if workspace.modal.awaiting_replacement() {
+            label.push_str(" · replace");
+        } else if workspace.modal.awaiting_surround_delimiter() {
+            use std::fmt::Write;
+            label.push_str(" · delimiter");
+            if let Some(target_line) = surround
+                .as_ref()
+                .map(|range| workspace.document.line_of(range.start))
+                && target_line != workspace.cursor_line()
+            {
+                let _ = write!(label, " L{}", target_line + 1);
+            }
+        }
+    }
+    let mut cursor = None;
+    let mut focused_rect = Rect::default();
+    workspace.begin_terminal_layout();
+    let separator = Style::default().fg(theme.pane_separator.into());
+    let argument = workspace.selected_argument();
+    for (id, pane) in panes {
+        let rect = Rect::new(body.x + pane.x, body.y + pane.y, pane.width, pane.height);
+        if workspace.is_quickfix_window(id) {
+            let pos = paint_quickfix(frame, rect, workspace, theme);
+            if quickfix {
+                cursor = pos;
+                focused_rect = rect;
+            }
+        } else {
+            let document_id = workspace
+                .pane_document_id(id)
+                .expect("document pane exists");
+            let focused = id == active && !quickfix;
+            workspace.size_terminal(document_id, pane.width, pane.height, focused);
+            let git = workspace.git_pane_changes(document_id);
+            let spelling = workspace.spelling_marks(id);
+            let diff = workspace.diff_viewer(id);
+            let pos = if rect.is_empty() {
+                None
+            } else if let Some(viewer) = diff.filter(|viewer| !viewer.editable) {
+                git_diff::paint(frame.buffer_mut(), rect, viewer, focused, theme)
+            } else if workspace.is_terminal_buffer(document_id) {
+                if focused && shell_input {
+                    paint_shell(frame, rect, workspace.terminal_screen(document_id), theme)
+                } else {
+                    paint_terminal_inspection(
+                        frame,
+                        rect,
+                        workspace,
+                        id,
+                        document_id,
+                        focused,
+                        theme,
+                    )
+                }
+            } else {
+                let (document, view, viewport) = workspace
+                    .pane_document_viewport(id)
+                    .expect("layout prepared a document viewport");
+                if let Some(target) = pictures.as_deref_mut() {
+                    pictures::collect(target, rect, document, viewport);
+                }
+                let highlights = syntax
+                    .as_deref_mut()
+                    .map_or_else(syntax::Layers::default, |syntax| {
+                        syntax.observe(document_id, document)
+                    });
+                let history = history.filter(|_| focused);
+                let explorer = workspace.is_explorer(document_id);
+                let guide = if focused
+                    && history.is_none()
+                    && !explorer
+                    && !diff_tree
+                    && report_label.is_none()
+                {
+                    active_guide.as_mut().map(|(state, now)| {
+                        (
+                            &mut **state,
+                            *now,
+                            indent_guides::GuideOwner {
+                                pane: id,
+                                document: document_id,
+                                revision: document.revision(),
+                            },
+                        )
+                    })
+                } else {
+                    None
+                };
+                let colors = DocumentStyle {
+                    theme,
+                    highlights,
+                    git: git.as_deref(),
+                    spelling: spelling.as_deref().unwrap_or_default(),
+                    focused,
+                    explorer: explorer.then_some((&*workspace, document_id)),
+                    guide,
+                    bracket_mode: bracket_mode.filter(|_| focused),
+                    argument: if focused { argument.clone() } else { None },
+                    yank: if focused { yank.as_ref() } else { None },
+                    surround: if focused { surround.as_ref() } else { None },
+                };
+                if let Some(viewer) = diff.filter(|_| history.is_none()) {
+                    git_diff::paint_working(frame, rect, viewer, document, view, viewport, colors)
+                } else {
+                    paint_pane(frame, rect, document, view, viewport, history, colors)
+                }
+            };
+            if focused {
+                cursor = pos;
+                focused_rect = rect;
+            }
+        }
+        if rect.right() < body.right() {
+            for y in rect.y..rect.bottom() {
+                frame
+                    .buffer_mut()
+                    .set_stringn(rect.right(), y, "│", 1, separator);
+            }
+        }
+        if rect.bottom() < body.bottom() {
+            let width = usize::from(rect.width);
+            frame.buffer_mut().set_stringn(
+                rect.x,
+                rect.bottom(),
+                "─".repeat(width),
+                width,
+                separator,
+            );
+        }
+    }
+    if let Some((guide, _)) = active_guide {
+        guide.finish_frame();
+    }
+    if workspace.diff_tree_loading() {
+        cursor = None;
+    }
+    let overlay_area = if body.is_empty() { area } else { body };
+    let prompt_owner = workspace
+        .quickfix_buffer()
+        .filter(|_| quickfix_search)
+        .unwrap_or(workspace);
+    let suggestion_rows = prompt_owner
+        .prompt_suggestions()
+        .map_or(0, |list| list.rows.len().min(6) as u16);
+    let search_rect = search_prompt.then(|| {
+        let target = cursor.and_then(|caret| {
+            if tree_search || quickfix_search {
+                Some(Rect::new(focused_rect.x, caret.y, focused_rect.width, 1))
+            } else {
+                search_hit_row(workspace, focused_rect, caret)
+            }
+        });
+        search_prompt_area(overlay_area, target, suggestion_rows)
+    });
+    {
+        let document = workspace.active_document_id();
+        let terminal = workspace.terminal_label(document);
+        let path = if workspace.document.is_nest_draft() {
+            "Nest prompt · Ctrl-s sends".into()
+        } else {
+            workspace.item_label(document).unwrap_or_else(|| {
+                let document = &workspace.document;
+                if let Some(url) = document.web_label() {
+                    return url.into();
+                }
+                if let Some(label) = document.rendered_label() {
+                    return label;
+                }
+                document
+                    .path()
+                    .map_or_else(|| "[No Name]".into(), |path| path.display().to_string())
+            })
+        };
+        let modified = if workspace.document.is_dirty() {
+            " [+]"
+        } else {
+            ""
+        };
+        let search_owner = workspace.quickfix_buffer().unwrap_or(workspace);
+        let search_feedback = search_prompt
+            .then(|| search_owner.search_prompt_feedback())
+            .flatten();
+        let mut position = None;
+        let status = if workspace.picker_opening() || workspace.command_opening() {
+            "Esc: cancel open".into()
+        } else if workspace.diff_tree_loading() {
+            "Esc: cancel diff load".into()
+        } else if tree_search && !workspace.diff_tree_visible() {
+            "Resize or Ctrl-c".into()
+        } else if let Some(feedback) = search_owner.direct_search_feedback() {
+            feedback.into()
+        } else if search_owner.search_submission_pending() {
+            "Esc: cancel search".into()
+        } else if let Some(feedback) = search_feedback {
+            let prefix = if tree_search {
+                "Tree search"
+            } else {
+                workspace.search_mode_label().unwrap_or("Search")
+            };
+            let short = feedback
+                .strip_prefix("Invalid pattern at byte ")
+                .and_then(|detail| detail.split_once(':'))
+                .map(|(offset, _)| format!("{prefix}: error @{offset}"));
+            let full = format!("{prefix}: {feedback}");
+            if display_width(&full, 0) > usize::from(area.width) {
+                short.unwrap_or(full)
+            } else {
+                full
+            }
+        } else if search_rect.is_some_and(|rect| rect.height < 3 || rect.width < 8) {
+            let mode = workspace
+                .prompt()
+                .map_or("", |prompt| input_mode_label(prompt.mode, area.width));
+            format!(
+                "{} {mode}",
+                if tree_search {
+                    "Tree search"
+                } else {
+                    workspace.search_mode_label().unwrap_or("Search")
+                }
+            )
+        } else if terminal.is_some()
+            && let Some(status) = workspace
+                .terminal_screen(document)
+                .and_then(|screen| screen.status.as_deref())
+        {
+            format!(" {label}  {path}  {status}")
+        } else if diff_tree && !workspace.diff_tree_visible() {
+            "Ctrl-l: comparison · tree hidden".into()
+        } else if diff_tree && !tree_search {
+            let path = workspace.diff_tree_selected_path().map(|path| {
+                let width = usize::from(area.width).saturating_sub(label.len() + 3);
+                buffer_row::identity_suffix(&safe_text(&path.to_string_lossy()), width)
+            });
+            format!(" {label}  {}", path.as_deref().unwrap_or_default())
+        } else if quickfix {
+            let at = format!(
+                "{}:{}",
+                search_owner.cursor_line() + 1,
+                search_owner.cursor_column() + 1
+            );
+            let text = format!(" {label}  [Quickfix List] [-]  {at}");
+            position = Some(at);
+            text
+        } else if shell_input || reading_diff {
+            format!(" {label}  {path}")
+        } else {
+            let at = format!(
+                "{}:{}",
+                workspace.cursor_line() + 1,
+                workspace.cursor_column() + 1
+            );
+            let text = format!(" {label}  {path}{modified}  {at}");
+            position = Some(at);
+            text
+        };
+        let row = Rect::new(area.x, body.bottom(), area.width, 1);
+        let style = Style::default()
+            .fg(theme.status_foreground.into())
+            .bg(theme.status_background.into());
+        let search = (!shell_input && !diff_tree)
+            .then(|| {
+                search_owner
+                    .view
+                    .search_position(search_owner.document.revision())
+            })
+            .flatten()
+            .map(|(hit, total)| match hit {
+                Some(hit) => format!("  {hit}/{total} "),
+                None => format!("  –/{total} "),
+            });
+        // Reserve the right edge for the count without clipping the mode label.
+        let mut left = row;
+        if let Some(search) = search {
+            let width = display_width(&search, 0) as u16;
+            if usize::from(row.width) >= usize::from(width) + display_width(&label, 0) + 2 {
+                left.width -= width;
+                frame.render_widget(
+                    Paragraph::new(search).style(style),
+                    Rect::new(left.right(), row.y, width, 1),
+                );
+            }
+        }
+        let mut status = safe_text(&status);
+        if let Some(at) = position {
+            let width = usize::from(left.width);
+            let mut occupied = display_width(&status, 0);
+            if occupied > width {
+                let fixed = display_width(&format!(" {label}  {modified}  {at}"), 0);
+                status = if width <= fixed {
+                    format!(" {label} {at}{modified}")
+                } else {
+                    let path = buffer_row::identity_suffix(&safe_text(&path), width - fixed);
+                    format!(" {label}  {path}{modified}  {at}")
+                };
+                occupied = display_width(&status, 0);
+            }
+            let budget = width.saturating_sub(occupied + 2);
+            if budget >= 3
+                && bracket_mode.is_some()
+                && !quickfix
+                && !diff_tree
+                && terminal.is_none()
+                && let Some(crumbs) = breadcrumb_label(workspace.breadcrumbs(), budget)
+            {
+                status.push_str("  ");
+                status.push_str(&crumbs);
+            }
+        }
+        frame.render_widget(Paragraph::new(status).style(style), left);
+    }
+    let mut protected = None;
+    let mut command_prompt = None;
+    let mut editing_caret = cursor;
+    if let Some((changes, offset)) = workspace.explorer_review() {
+        let width = overlay_area.width.min(96);
+        let height = overlay_area.height.min(22).min(
+            u16::try_from(
+                changes
+                    .iter()
+                    .map(|label| {
+                        display_width(label, 0)
+                            .div_ceil(usize::from(width.saturating_sub(2).max(1)))
+                    })
+                    .sum::<usize>()
+                    + 4,
+            )
+            .unwrap_or(u16::MAX),
+        );
+        let rect = Rect::new(
+            overlay_area.x + (overlay_area.width - width) / 2,
+            overlay_area.y + (overlay_area.height - height) / 4,
+            width,
+            height,
+        );
+        clear_overlay(frame, rect, theme);
+        let rows = std::iter::once(Line::from("Enter Apply · Esc Cancel"))
+            .chain(
+                changes
+                    .iter()
+                    .skip(offset)
+                    .map(|row| Line::from(safe_text(row))),
+            )
+            .take(usize::from(height))
+            .collect::<Vec<_>>();
+        frame.render_widget(
+            Paragraph::new(rows)
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .block(
+                    Block::bordered()
+                        .border_style(Style::default().fg(theme.overlay_border.into()))
+                        .title(format!(" Apply {} filesystem changes ", changes.len())),
+                ),
+            rect,
+        );
+        protected = Some(rect);
+        editing_caret = None;
+    } else if workspace.confirming_buffer_close() {
+        let tab_close = workspace.tab_close_prompt();
+        let (id, name, saving, title) = if let Some((id, name, saving)) = tab_close {
+            (id, name, saving, "Close tab:")
+        } else {
+            let (id, name) = workspace.buffer_close_target().unwrap_or_default();
+            (id, name, false, "Close buffer:")
+        };
+        let width = overlay_area.width.min(56);
+        let bordered = width >= 34 && overlay_area.height >= 4;
+        let height = overlay_area.height.min(if bordered { 4 } else { 3 });
+        let rect = Rect::new(
+            overlay_area.x + (overlay_area.width - width) / 2,
+            overlay_area.y + (overlay_area.height - height) / 4,
+            width,
+            height,
+        );
+        clear_overlay(frame, rect, theme);
+        let mut content = rect;
+        if bordered {
+            let border = Style::default().fg(theme.overlay_border.into());
+            let block = Block::bordered()
+                .border_style(border)
+                .title(format!(" {title} "));
+            content = block.inner(rect);
+            frame.render_widget(block, rect);
+        }
+        let choices_visible = !workspace.close_warming_up()
+            && !saving
+            && (bordered || content.height >= 3 && content.width >= 19);
+        workspace.set_close_choices_visible(choices_visible);
+        let tag = if bordered {
+            format!("Buffer #{id} ")
+        } else {
+            format!("Buf #{id} ")
+        };
+        let name = buffer_row::identity_suffix(
+            &safe_text(&name),
+            usize::from(content.width).saturating_sub(tag.len()),
+        );
+        let mut rows = if content.height >= 2 {
+            vec![Line::from(format!("{tag}{name}"))]
+        } else {
+            Vec::new()
+        };
+        if choices_visible && bordered {
+            rows.push(Line::from("Esc Cancel · s Save · d Discard"));
+        } else {
+            rows.push(Line::from(if saving {
+                "Esc Cancel · Saving…"
+            } else if !choices_visible && !workspace.close_warming_up() && content.width >= 20 {
+                "Esc Cancel · Resize"
+            } else {
+                "Esc Cancel"
+            }));
+            if choices_visible {
+                rows.push(Line::from("s Save · d Discard"));
+            }
+        }
+        frame.render_widget(Paragraph::new(rows), content);
+        protected = Some(rect);
+        editing_caret = None;
+    } else if workspace.choosing_quick_fix() {
+        protected = picker::paint_actions(frame, overlay_area, workspace, theme);
+        editing_caret = None;
+    } else if workspace.reviewing_refactor() {
+        protected = paint_refactor(frame, refactor_area(overlay_area), workspace, theme);
+        editing_caret = None;
+    } else if let Some((_, rows, offset)) = workspace.active_report() {
+        clear_overlay(frame, body, theme);
+        let height = usize::from(body.height);
+        let lines: Vec<_> = rows
+            .iter()
+            .skip(offset.min(rows.len().saturating_sub(height)))
+            .take(height)
+            .map(|row| Line::from(row.as_str()))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), body);
+        editing_caret = None;
+    } else if let Some(picker) = workspace.picker_mut() {
+        protected = Some(picker::paint(frame, overlay_area, picker, theme));
+        editing_caret = None;
+    } else if let Some(prompt) = workspace.prompt() {
+        let prompt_owner = workspace
+            .quickfix_buffer()
+            .filter(|buffer| buffer.prompt().is_some())
+            .unwrap_or(workspace);
+        let suggestions = prompt_owner.prompt_suggestions();
+        let rect =
+            search_rect.unwrap_or_else(|| command_prompt_area(overlay_area, suggestion_rows));
+        protected = Some(rect);
+        command_prompt = (prompt.prefix == ':').then_some(rect);
+        paint_command_prompt(
+            frame,
+            rect,
+            prompt,
+            prompt_owner
+                .search_mode_label()
+                .map(|mode| (if tree_search { "Tree search" } else { "Search" }, mode)),
+            suggestions,
+            theme,
+        );
+        if let Some(buffer) = workspace
+            .quickfix_buffer_mut()
+            .filter(|buffer| buffer.prompt().is_some())
+        {
+            buffer.set_prompt_suggestion_visibility(rect.height > 3);
+        } else {
+            workspace.set_prompt_suggestion_visibility(rect.height > 3);
+        }
+        editing_caret = None;
+    } else if shell_input || quickfix {
+        if let Some(cursor) = cursor {
+            frame.set_cursor_position(cursor);
+        }
+    } else if workspace
+        .preview()
+        .is_some_and(|preview| matches!(&preview.content, PreviewContent::ComparisonHunk { .. }))
+    {
+        if let Some(cursor) = cursor {
+            frame.set_cursor_position(cursor);
+        }
+        let tree = workspace
+            .diff_viewer(workspace.active_pane())
+            .map_or(0, |viewer| viewer.layout(focused_rect.width).0);
+        let inset = tree + u16::from(tree != 0);
+        let comparison = Rect {
+            x: focused_rect.x + inset,
+            width: focused_rect.width.saturating_sub(inset),
+            ..focused_rect
+        };
+        let stale = workspace.preview_origin_changed();
+        if let Some(preview) = workspace.preview.as_mut()
+            && let PreviewContent::ComparisonHunk { index, total, hunk } = &preview.content
+        {
+            protected = preview::paint_comparison_hunk(
+                frame,
+                comparison,
+                cursor,
+                (*index, *total, hunk),
+                stale,
+                &mut preview.cursor,
+                theme,
+            );
+        }
+    } else if let Some(cursor) = cursor {
+        frame.set_cursor_position(cursor);
+        protected = if let Some(menu) = workspace.spell_menu() {
+            spell::paint(frame, focused_rect, cursor, menu, theme)
+        } else if let Some(view) = workspace.completion_view() {
+            let painted = completion::paint(frame, focused_rect, cursor, view, theme);
+            if let Some((_, Some(offset))) = painted {
+                workspace.clamp_completion_docs(offset);
+            }
+            painted.map(|(rect, _)| rect)
+        } else if let Some(signature) = workspace.call_signature() {
+            completion::paint_signature(frame, focused_rect, cursor, signature, theme)
+        } else if workspace.preview().is_some() {
+            let preview = workspace.preview.as_mut().unwrap();
+            match &preview.content {
+                PreviewContent::Git { title, lines } => preview::paint_git(
+                    frame,
+                    focused_rect,
+                    cursor,
+                    title,
+                    lines,
+                    &mut preview.cursor,
+                    theme,
+                ),
+                PreviewContent::Symbol(text)
+                | PreviewContent::LinkDestination(text)
+                | PreviewContent::Blame(text)
+                | PreviewContent::FullBlame(text) => {
+                    let title = match preview.content {
+                        PreviewContent::FullBlame(_) => "Full Git blame",
+                        PreviewContent::Blame(_) => "Git blame",
+                        PreviewContent::LinkDestination(_) => "Link destination",
+                        _ => "Symbol help",
+                    };
+                    completion::paint_read_only_help(
+                        frame,
+                        focused_rect,
+                        cursor,
+                        (title, text),
+                        &mut preview.cursor,
+                        theme,
+                    )
+                }
+                PreviewContent::Diagnostics => {
+                    diagnostics::paint(frame, body, cursor, workspace, theme)
+                }
+                PreviewContent::ComparisonHunk { .. } => None, // Drawn above, even with no working caret.
+            }
+        } else {
+            None
+        };
+    }
+    let mut progress = progress.and_then(|(work, now)| {
+        progress::Toast::layout(work, now, body, editing_caret, protected, theme)
+    });
+    if let Some((text, kind)) = toast
+        && !((search_prompt
+            || workspace.direct_search_feedback().is_some()
+            || workspace.picker_opening()
+            || workspace.command_opening())
+            && kind == toast::Kind::Feedback)
+        && (kind == toast::Kind::Feedback
+            || (protected.is_none() && history.is_none() && report_label.is_none()))
+    {
+        let text = safe_text(text);
+        let beside_progress = [protected, progress.as_ref().map(|toast| toast.rect)];
+        let pictures = pictures.as_deref().map_or(&[][..], Vec::as_slice);
+        let rect =
+            toast::area(body, editing_caret, beside_progress, &text, pictures).or_else(|| {
+                // A command result (including errors) wins when two boxes cannot coexist.
+                if kind == toast::Kind::Feedback {
+                    let rect = toast::area(body, editing_caret, [protected, None], &text, pictures)
+                        .or_else(|| {
+                            let y = command_prompt?.bottom().min(body.bottom());
+                            let below = Rect::new(body.x, y, body.width, body.bottom() - y);
+                            toast::area(below, editing_caret, [None, None], &text, pictures)
+                        })?;
+                    progress = None;
+                    Some(rect)
+                } else {
+                    None
+                }
+            });
+        if let Some(rect) = rect {
+            toast::paint(frame, rect, &text, theme);
+        } else if kind == toast::Kind::Feedback && !body.is_empty() {
+            let status = Rect::new(area.x, body.bottom(), area.width, 1);
+            let style = Style::default()
+                .fg(theme.status_foreground.into())
+                .bg(theme.status_background.into());
+            let status_text = if usize::from(status.width)
+                >= display_width(&label, 0) + display_width(&text, 0) + 3
+            {
+                format!(" {label}  {text}")
+            } else {
+                text
+            };
+            frame.render_widget(Clear, status);
+            frame.render_widget(Paragraph::new(status_text).style(style), status);
+        }
+    }
+    if let Some(progress) = progress {
+        progress.paint(frame, theme);
+    }
+}
+
+fn paint_refactor(
+    frame: &mut Frame,
+    mut rect: Rect,
+    workspace: &mut Workspace,
+    theme: &Theme,
+) -> Option<Rect> {
+    if rect.width < 3 || rect.height < 3 {
+        return None;
+    }
+    let stride = if rect.height >= 5 { 3 } else { 1 };
+    let review = workspace.refactor_review(usize::from((rect.height - 2) / stride))?;
+    let height = (review.rows.len().max(1) as u16 * stride + 2).min(rect.height);
+    rect.y += (rect.height - height) / 2;
+    rect.height = height;
+    clear_overlay(frame, rect, theme);
+    let block = Block::bordered()
+        .title(review.title)
+        .title_bottom(review.footer)
+        .border_style(Style::default().fg(theme.overlay_border.into()));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    for (i, row) in review.rows.iter().enumerate() {
+        let y = inner.y + i as u16 * stride;
+        let selected = i == review.selected;
+        let style = Style::default().fg(theme.overlay_foreground.into());
+        let label = if selected {
+            style
+                .bg(theme.picker_selection.into())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            style
+        };
+        let buffer = frame.buffer_mut();
+        buffer.set_style(Rect::new(inner.x, y, inner.width, 1), label);
+        buffer.set_stringn(
+            inner.x,
+            y,
+            safe_text(&row.label),
+            usize::from(inner.width),
+            label,
+        );
+        if stride == 3 {
+            for (at, marker, text, color) in [
+                (y + 1, '-', &row.before, theme.git.deleted),
+                (y + 2, '+', &row.after, theme.git.added),
+            ] {
+                if let Some(text) = text {
+                    buffer.set_stringn(
+                        inner.x,
+                        at,
+                        format!("{marker} {}", safe_text(text)),
+                        usize::from(inner.width),
+                        style.fg(color.into()),
+                    );
+                }
+            }
+        }
+    }
+    Some(rect)
+}
+
+fn paint_shell(
+    frame: &mut Frame,
+    rect: Rect,
+    screen: Option<&crate::workspace::ShellScreen>,
+    theme: &Theme,
+) -> Option<Position> {
+    let buffer = frame.buffer_mut();
+    let status_style = Style::default().fg(theme.overlay_muted.into());
+    let Some(screen) = screen else {
+        buffer.set_stringn(
+            rect.x,
+            rect.y,
+            "Starting shell…",
+            usize::from(rect.width),
+            status_style,
+        );
+        return None;
+    };
+    paint_shell_cells(buffer, rect, &screen.rows, theme, 0, |_, _, _, style| style);
+    if let Some(status) = &screen.status {
+        if screen.rows.is_empty() {
+            buffer.set_stringn(
+                rect.x,
+                rect.y,
+                safe_text(status),
+                usize::from(rect.width),
+                status_style,
+            );
+        }
+        None
+    } else {
+        screen
+            .cursor
+            .filter(|&(x, y)| x < rect.width && y < rect.height)
+            .map(|(x, y)| Position::new(rect.x + x, rect.y + y))
+    }
+}
+
+fn paint_shell_cells(
+    buffer: &mut Buffer,
+    rect: Rect,
+    rows: &[Vec<crate::workspace::ShellCell>],
+    theme: &Theme,
+    left: usize,
+    mut overlay: impl FnMut(usize, usize, usize, Style) -> Style,
+) {
+    for (row_index, (y, row)) in (rect.y..rect.bottom()).zip(rows).enumerate() {
+        let mut skip = 0;
+        for (dx, (x, cell)) in (rect.x..rect.right())
+            .zip(row.iter().skip(left))
+            .enumerate()
+        {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let color = |[r, g, b]: [u8; 3]| ratatui::style::Color::Rgb(r, g, b);
+            let mut style = Style::default()
+                .fg(cell.fg.map_or_else(|| theme.foreground.into(), color))
+                .bg(cell.bg.map_or_else(|| theme.background.into(), color));
+            for (yes, modifier) in [
+                (cell.bold, Modifier::BOLD),
+                (cell.italic, Modifier::ITALIC),
+                (cell.underline, Modifier::UNDERLINED),
+                (cell.inverse, Modifier::REVERSED),
+                (cell.dim, Modifier::DIM),
+            ] {
+                if yes {
+                    style = style.add_modifier(modifier);
+                }
+            }
+            let width = u16::from(cell.width).min(rect.right() - x);
+            let text = if cell.text.is_empty() || width < u16::from(cell.width) {
+                " "
+            } else {
+                &cell.text
+            };
+            let style = overlay(row_index, left + dx, usize::from(width), style);
+            buffer.set_style(Rect::new(x, y, width, 1), style);
+            buffer.set_stringn(x, y, safe_text(text), usize::from(width), style);
+            skip = width.saturating_sub(1);
+        }
+    }
+}
+
+fn paint_terminal_inspection(
+    frame: &mut Frame,
+    rect: Rect,
+    workspace: &mut Workspace,
+    pane: crate::workspace::PaneId,
+    id: crate::workspace::DocumentId,
+    focused: bool,
+    theme: &Theme,
+) -> Option<Position> {
+    if rect.is_empty() {
+        return None;
+    }
+    let yank = workspace.yank_shape(pane).cloned();
+    let (document, view) = workspace.pane_content(pane)?;
+    let height = usize::from(rect.height);
+    let line = document.line_of(view.cursor);
+    // Unlike document scrolloff, inspection must not move the viewport just
+    // because the program's cursor was near one of its edges.
+    if line < view.top_line {
+        view.top_line = line;
+    } else if line >= view.top_line.saturating_add(height) {
+        view.top_line = line + 1 - height;
+    }
+    let top = view.top_line;
+    let column = view.cursor_column(document);
+    let width = usize::from(rect.width);
+    view.left_column = view
+        .left_column
+        .clamp((column + 1).saturating_sub(width), column);
+    let left = view.left_column;
+    let cursor = focused.then(|| {
+        Position::new(
+            rect.x + (column - left) as u16,
+            rect.y + (line - top) as u16,
+        )
+    });
+    let overlay = TerminalMarks::new(document, view, height, left + width, yank.as_ref());
+    let viewport = workspace.request_terminal_viewport(id, top);
+    if let Some((screen, skip)) =
+        viewport.and_then(|(at, skip)| Some((workspace.terminal_viewport(id, at)?, skip)))
+    {
+        paint_shell_cells(
+            frame.buffer_mut(),
+            rect,
+            screen.rows.get(skip..).unwrap_or_default(),
+            theme,
+            left,
+            |row, col, width, style| overlay.paint(theme, row, col, width, style),
+        );
+        cursor
+    } else {
+        // Viewport requests are fulfilled off-thread. Never flash the plain
+        // document renderer or draw selections over unrelated terminal cells.
+        let fallback = viewport.and_then(|(at, _)| workspace.nearest_terminal_viewport(id, at));
+        paint_shell(
+            frame,
+            rect,
+            fallback.or_else(|| workspace.terminal_screen(id)),
+            theme,
+        );
+        None
+    }
+}
+
+#[derive(Default)]
+struct TerminalMarks {
+    rows: Vec<Vec<TerminalMark>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum TerminalMark {
+    #[default]
+    None,
+    Search,
+    Yank,
+    Selection,
+}
+
+impl TerminalMarks {
+    fn new(
+        document: &Document,
+        view: &DocumentView,
+        height: usize,
+        right: usize,
+        yank: Option<&crate::workspace::YankShape>,
+    ) -> Self {
+        let hits = view.search_highlights(document.revision());
+        if view.selection.is_none() && hits.is_empty() && yank.is_none() {
+            return Self::default();
+        }
+        let block = view.visual_block(document);
+        let selection = view
+            .selection
+            .filter(|_| block.is_none())
+            .map(|s| s.range(document, view.cursor));
+        let mut rows = Vec::with_capacity(height);
+        for line in view.top_line..(view.top_line + height).min(document.line_count()) {
+            let mut marks = vec![TerminalMark::None; right];
+            let block_row = block.as_ref().filter(|block| block.lines.contains(&line));
+            if let Some(block) = block_row
+                && !block.to_eol
+            {
+                marks[block.columns.start.min(right)..block.columns.end.min(right)]
+                    .fill(TerminalMark::Selection);
+            }
+            let start = document.line_start(line);
+            let text = document.line(line);
+            let mut column = 0;
+            for (offset, grapheme) in text.grapheme_indices(true) {
+                let end = column + cell_width(grapheme, column);
+                let bytes = start + offset..start + offset + grapheme.len();
+                let overlaps = |range: &std::ops::Range<usize>| {
+                    range.start < bytes.end && bytes.start < range.end
+                };
+                let mark = if selection.as_ref().is_some_and(overlaps)
+                    || block_row.is_some_and(|block| block.covers_columns(column, end - column))
+                {
+                    TerminalMark::Selection
+                } else if yank
+                    .is_some_and(|shape| shape.covers(line, bytes.start, column, end - column))
+                {
+                    TerminalMark::Yank
+                } else if hits
+                    .get(hits.partition_point(|hit| hit.end <= bytes.start))
+                    .is_some_and(overlaps)
+                {
+                    TerminalMark::Search
+                } else {
+                    TerminalMark::None
+                };
+                for cell in &mut marks[column..end.min(right)] {
+                    *cell = (*cell).max(mark);
+                }
+                column = end;
+                if column >= right {
+                    break;
+                }
+            }
+            if text.is_empty()
+                && selection
+                    .as_ref()
+                    .is_some_and(|range| range.contains(&start))
+            {
+                marks[0] = TerminalMark::Selection;
+            } else if text.is_empty()
+                && yank.is_some_and(|shape| shape.covers_empty_line(line, start))
+            {
+                marks[0] = marks[0].max(TerminalMark::Yank);
+            }
+            rows.push(marks);
+        }
+        Self { rows }
+    }
+
+    fn paint(&self, theme: &Theme, row: usize, column: usize, width: usize, style: Style) -> Style {
+        let mark = self
+            .rows
+            .get(row)
+            .and_then(|marks| marks.get(column..column + width))
+            .and_then(|marks| marks.iter().max())
+            .copied()
+            .unwrap_or_default();
+        let background = match mark {
+            TerminalMark::None => return style,
+            TerminalMark::Search => theme.search_match,
+            TerminalMark::Yank => return style.bg(theme.picker_selection.into()),
+            TerminalMark::Selection => theme.selection,
+        };
+        style
+            .bg(background.into())
+            .remove_modifier(Modifier::REVERSED)
+    }
+}
+
+fn input_mode_label(mode: Mode, width: u16) -> &'static str {
+    use crate::editing::selection::SelectionKind;
+    if width <= 12
+        && let Mode::Visual(kind) = mode
+    {
+        return match kind {
+            SelectionKind::Characterwise => "V-CHAR",
+            SelectionKind::Linewise => "V-LINE",
+            SelectionKind::Blockwise => "V-BLOCK",
+        };
+    }
+    match mode {
+        Mode::Normal => "NORMAL",
+        Mode::Insert => "INSERT",
+        Mode::Command => "COMMAND",
+        Mode::Visual(crate::editing::selection::SelectionKind::Linewise) => "VISUAL LINE",
+        Mode::Visual(crate::editing::selection::SelectionKind::Blockwise) => "VISUAL BLOCK",
+        Mode::Visual(_) => "VISUAL",
+    }
+}
+
+fn clear_overlay(frame: &mut Frame, rect: Rect, theme: &Theme) {
+    frame.render_widget(Clear, rect);
+    frame.buffer_mut().set_style(
+        rect,
+        Style::default()
+            .fg(theme.overlay_foreground.into())
+            .bg(theme.overlay_background.into()),
+    );
+}
+
+fn command_prompt_area(area: Rect, rows: u16) -> Rect {
+    let width = area.width.min(52);
+    let border = width >= 5 && area.height >= 3;
+    let base = if border { 3 } else { 1 };
+    let top = (area.height / 4)
+        .saturating_sub(base / 2)
+        .min(area.height - base);
+    let rows = if border {
+        rows.min(area.height - top - base)
+    } else {
+        0
+    };
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + top,
+        width,
+        base + rows,
+    )
+}
+
+fn search_hit_row(workspace: &Workspace, pane: Rect, caret: Position) -> Option<Rect> {
+    let document = &workspace.document;
+    let hit = workspace.view.search_preview_hit(document.revision())?;
+    let mut at = workspace.view.cursor;
+    let end = hit.end.min(document.line_end(document.line_of(at)));
+    let available = usize::from(pane.right().saturating_sub(caret.x));
+    let mut width = 0;
+    while at < end && width < available {
+        let next = document.next_grapheme(at);
+        if next <= at {
+            break;
+        }
+        // A tab uses at most TAB_WIDTH cells regardless of the wrap anchor.
+        width += crate::editing::columns::cell_width(&document.slice(at..next), 0);
+        at = next;
+    }
+    Some(Rect::new(
+        caret.x,
+        caret.y,
+        width.clamp(1, available.max(1)) as u16,
+        1,
+    ))
+}
+
+fn search_prompt_area(area: Rect, target: Option<Rect>, rows: u16) -> Rect {
+    let mut rect = command_prompt_area(area, rows);
+    if let Some(target) = target.filter(|target| rect.intersects(*target)) {
+        // Keep the hit visible without resizing the editor or using another row when cramped.
+        let below = target.y + 1;
+        if below + rect.height <= area.bottom() {
+            rect.y = below;
+        } else if target.y >= area.y + rect.height {
+            rect.y = target.y - rect.height;
+        } else if area.height > 1 {
+            let above = target.y - area.y;
+            let below_room = area.bottom() - below;
+            let room = above.max(below_room);
+            rect.height = if room >= 3 { room } else { 1 };
+            rect.y = if above >= below_room {
+                target.y - rect.height
+            } else {
+                below
+            };
+        }
+    }
+    rect
+}
+
+fn explorer_git_mark(
+    mark: crate::workspace::GitMark,
+    theme: &Theme,
+) -> (&'static str, crate::theme::ThemeColor) {
+    use crate::workspace::GitMark;
+    match mark {
+        GitMark::Untracked => ("?", theme.picker_muted),
+        GitMark::Staged => ("●", theme.virtual_text.hint_foreground),
+        GitMark::Modified => ("○", theme.git.changed),
+        GitMark::Deleted => ("-", theme.git.deleted),
+        GitMark::Conflict => ("!", theme.git.deleted),
+    }
+}
+
+fn paint_command_prompt(
+    frame: &mut Frame,
+    rect: Rect,
+    prompt: PromptView<'_>,
+    search_mode: Option<(&str, &str)>,
+    suggestions: Option<crate::workspace::PromptSuggestions<'_>>,
+    theme: &Theme,
+) {
+    clear_overlay(frame, rect, theme);
+    let body = if rect.height >= 3 {
+        let block =
+            Block::bordered().border_style(Style::default().fg(theme.overlay_border.into()));
+        let input = block.inner(rect);
+        frame.render_widget(block, rect);
+        if let Some((title, mode)) = search_mode {
+            if input.width >= 20 {
+                picker::title_at(
+                    frame.buffer_mut(),
+                    Rect::new(input.x, rect.y, input.width, 1),
+                    title,
+                    Some(mode),
+                    theme,
+                );
+            } else {
+                frame.buffer_mut().set_stringn(
+                    input.x,
+                    rect.y,
+                    mode,
+                    usize::from(input.width),
+                    Style::default().fg(theme.picker_accent.into()),
+                );
+            }
+        }
+        input
+    } else {
+        rect
+    };
+    let input = Rect { height: 1, ..body };
+    let prefix = prompt.prefix;
+    let cursor = paint_input(frame.buffer_mut(), input, prompt, theme);
+    if let Some(list) = suggestions {
+        let visible = usize::from(body.height.saturating_sub(1));
+        let start = list
+            .selected
+            .map_or(0, |index| (index + 1).saturating_sub(visible));
+        let buffer = frame.buffer_mut();
+        if visible > 0 && !list.rows.is_empty() && body.width >= 32 && search_mode.is_none() {
+            let hint = if body.width >= 44 {
+                " ↑↓ browse · Tab copy · Enter runs input "
+            } else {
+                " Tab copy · Enter runs input "
+            };
+            buffer.set_stringn(
+                body.x,
+                rect.y,
+                hint,
+                usize::from(body.width),
+                Style::default().fg(theme.overlay_muted.into()),
+            );
+        }
+        if visible > 0 && list.rows.len() > visible {
+            let count = format!(" {}–{} of {} ", start + 1, start + visible, list.rows.len());
+            buffer.set_stringn(
+                body.x,
+                rect.bottom() - 1,
+                count,
+                usize::from(body.width),
+                Style::default().fg(theme.overlay_muted.into()),
+            );
+        }
+        for (offset, text) in list.rows.iter().skip(start).take(visible).enumerate() {
+            let y = body.y + 1 + offset as u16;
+            let index = start + offset;
+            let style = if list.selected == Some(index) {
+                Style::default()
+                    .fg(theme.overlay_foreground.into())
+                    .bg(theme.picker_selection.into())
+            } else {
+                Style::default().fg(theme.overlay_muted.into())
+            };
+            buffer.set_style(Rect::new(body.x, y, body.width, 1), style);
+            let glyph = if matches!(prefix, ':' | '/' | '?') {
+                prefix
+            } else {
+                ' '
+            };
+            buffer.set_stringn(body.x, y, glyph.to_string(), 1, style);
+            let mut width = usize::from(body.width.saturating_sub(1));
+            if prefix == ':' && body.width >= 8 {
+                let built_in = list.is_completion(index);
+                let label = match (built_in, body.width >= 24) {
+                    (true, true) => "Built-in",
+                    (false, true) => "History",
+                    (true, false) => "B",
+                    (false, false) => "H",
+                };
+                buffer.set_stringn(
+                    body.right() - label.len() as u16,
+                    y,
+                    label,
+                    label.len(),
+                    if built_in {
+                        style.fg(theme.picker_accent.into())
+                    } else {
+                        style
+                    },
+                );
+                width -= label.len() + 1;
+            }
+            buffer.set_stringn(body.x + 1, y, history_label(text, width), width, style);
+        }
+    }
+    frame.set_cursor_position(cursor);
+}
+
+fn breadcrumb_label(scopes: Vec<&crate::lsp::SymbolScope>, budget: usize) -> Option<String> {
+    const ICONS: [&str; 27] = [
+        "", "󰈙", "", "󰌗", "", "󰌗", "󰆧", "", "", "", "󰕘", "󰕘", "󰊕", "󰆧", "󰏿", "󰀬", "󰎠", "◩",
+        "󰅪", "󰅩", "󰌋", "󰟢", "", "󰌗", "", "󰆕", "󰊄",
+    ];
+    if budget < 3 || scopes.is_empty() {
+        return None;
+    }
+    let labels: Vec<_> = scopes
+        .into_iter()
+        .map(|scope| {
+            let icon = if scope.kind == 255 {
+                "󰉨"
+            } else {
+                ICONS.get(usize::from(scope.kind)).copied().unwrap_or("")
+            };
+            let name = safe_text(&scope.name);
+            if icon.is_empty() {
+                name
+            } else {
+                format!("{icon} {name}")
+            }
+        })
+        .collect();
+    for from in 0..labels.len() {
+        let path = labels[from..].join(" > ");
+        let path = if from == 0 {
+            path
+        } else {
+            format!("… > {path}")
+        };
+        if display_width(&path, 0) <= budget {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn history_label(text: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+
+    let text = safe_text(text);
+    if text.width() <= width || width == 0 {
+        return text;
+    }
+    let head_budget = width / 2;
+    let tail_budget = width - head_budget - 1;
+    let mut head_end = 0;
+    let mut cells = 0;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        cells += grapheme.width();
+        if cells > head_budget {
+            break;
+        }
+        head_end = index + grapheme.len();
+    }
+    let mut tail_start = text.len();
+    cells = 0;
+    for (index, grapheme) in text.grapheme_indices(true).rev() {
+        cells += grapheme.width();
+        if cells > tail_budget {
+            break;
+        }
+        tail_start = index;
+    }
+    format!("{}…{}", &text[..head_end], &text[tail_start..])
+}
+
+/// Show as much of the input as fits around its cursor.
+fn paint_input(buffer: &mut Buffer, area: Rect, prompt: PromptView<'_>, theme: &Theme) -> Position {
+    let mut prefix_bytes = [0; 4];
+    let prefix = match prompt.prefix {
+        '\0' => "",
+        '*' => "Grep: ",
+        '+' => "Grep Word: ",
+        'R' => "Rename: ",
+        prefix => prefix.encode_utf8(&mut prefix_bytes),
+    };
+    let mut remaining = usize::from(area.width).saturating_sub(prefix.len() + 1);
+    let mut start = prompt.cursor;
+    for (at, g) in prompt.text[..prompt.cursor].grapheme_indices(true).rev() {
+        let width = display_width(&safe_text(g), 0);
+        if width > remaining {
+            break;
+        }
+        remaining -= width;
+        start = at;
+    }
+    let (mut x, _) = buffer.set_stringn(
+        area.x,
+        area.y,
+        prefix,
+        usize::from(area.width),
+        Style::default(),
+    );
+    let mut caret = None;
+    for (at, g) in prompt.text[start..].grapheme_indices(true) {
+        let at = start + at;
+        if at == prompt.cursor {
+            caret = Some(x);
+        }
+        if x >= area.right() {
+            break;
+        }
+        let selected = prompt
+            .selection
+            .as_ref()
+            .is_some_and(|range| range.contains(&at));
+        let style = if selected {
+            Style::default()
+                .bg(theme.selection.into())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let (end, _) = buffer.set_stringn(
+            x,
+            area.y,
+            safe_text(g),
+            usize::from(area.right() - x),
+            style,
+        );
+        if end == x {
+            break;
+        }
+        if selected {
+            buffer.set_style(Rect::new(x, area.y, end - x, 1), style);
+        }
+        x = end;
+    }
+    Position::new(caret.unwrap_or(x).min(area.right() - 1), area.y)
+}
+
+fn refactor_area(area: Rect) -> Rect {
+    // Rename confirmation is a distinct review, not a searchable picker.
+    let eighty_percent = |span| (u32::from(span) * 4 / 5) as u16;
+    let wide = area.width >= 120;
+    let width = if wide {
+        eighty_percent(area.width).max(120)
+    } else {
+        (area.width / 2).max(80)
+    };
+    let height = eighty_percent(area.height).max(if wide { 5 } else { 30 });
+    // Leave a cell of breathing room per side where it doesn't cost the
+    // minimum space for borders, a prompt, a result, and a footer.
+    let width = width.min(area.width.saturating_sub(2).max(area.width.min(4)));
+    let height = height.min(area.height.saturating_sub(2).max(area.height.min(5)));
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+struct DocumentStyle<'a> {
+    theme: &'a Theme,
+    highlights: syntax::Layers<'a>,
+    focused: bool,
+    explorer: Option<(&'a Workspace, crate::workspace::DocumentId)>,
+    guide: Option<(
+        &'a mut indent_guides::ActiveGuide,
+        Instant,
+        indent_guides::GuideOwner,
+    )>,
+    bracket_mode: Option<Mode>,
+    git: Option<&'a GitChanges>,
+    spelling: &'a [std::ops::Range<usize>],
+    argument: Option<std::ops::Range<usize>>,
+    yank: Option<&'a crate::workspace::YankShape>,
+    surround: Option<&'a std::ops::Range<usize>>,
+}
+
+fn paint_pane(
+    frame: &mut Frame,
+    area: Rect,
+    document: &Document,
+    view: &DocumentView,
+    viewport: &Viewport,
+    history: Option<usize>,
+    colors: DocumentStyle<'_>,
+) -> Option<Position> {
+    let focused = colors.focused;
+    if let Some(selected) = history {
+        let top = selected.saturating_sub(usize::from(area.height).saturating_sub(1));
+        for row in 0..area.height {
+            let Some(entry) = document.history_entry(top + usize::from(row)) else {
+                break;
+            };
+            let parent = entry
+                .parent
+                .map_or_else(|| "root".into(), |parent| format!("from {parent}"));
+            let preferred = entry
+                .preferred_child
+                .map_or_else(String::new, |child| format!(" → {child}"));
+            let marks = match (entry.current, entry.saved) {
+                (true, true) => " current, saved",
+                (true, false) => " current",
+                (false, true) => " saved",
+                _ => "",
+            };
+            let style = if entry.id == selected {
+                Style::default()
+                    .bg(colors.theme.picker_selection.into())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            frame.render_widget(
+                Paragraph::new(format!(" {}  {parent}{preferred}{marks}", entry.id)).style(style),
+                Rect::new(area.x, area.y + row, area.width, 1),
+            );
+        }
+    } else {
+        paint_document(
+            frame.buffer_mut(),
+            area,
+            document,
+            view,
+            viewport,
+            colors,
+            None,
+        );
+    }
+    if !focused || history.is_some() {
+        return None;
+    }
+    viewport
+        .caret
+        .map(|(column, row)| Position::new(area.x + column, area.y + row))
+}
+
+fn paint_quickfix(
+    frame: &mut Frame,
+    rect: Rect,
+    workspace: &mut Workspace,
+    theme: &Theme,
+) -> Option<Position> {
+    if rect.width == 0 || rect.height < 2 {
+        return None;
+    }
+    let focused = workspace.quickfix_focused();
+    let active_row = workspace.quickfix_highlighted_row();
+    let (buffer, syntax) = workspace.prepare_quickfix_buffer(rect.width, rect.height)?;
+    let (document, view, viewport) = buffer.pane_document_viewport(buffer.active_pane())?;
+    let gutter = viewport.gutter.min(rect.width);
+    for (row, style) in [
+        (
+            focused.then(|| buffer.cursor_line()),
+            Style::default().bg(theme.picker_preview_line.into()),
+        ),
+        (
+            active_row,
+            Style::default()
+                .bg(theme.picker_selection.into())
+                .add_modifier(Modifier::BOLD),
+        ),
+    ] {
+        if let Some(row) = row.and_then(|row| row.checked_sub(view.top_line))
+            && row < usize::from(rect.height)
+        {
+            frame.buffer_mut().set_style(
+                Rect::new(rect.x + gutter, rect.y + row as u16, rect.width - gutter, 1),
+                style,
+            );
+        }
+    }
+    paint_pane(
+        frame,
+        rect,
+        document,
+        view,
+        viewport,
+        None,
+        DocumentStyle {
+            theme,
+            highlights: syntax::Layers {
+                syntax,
+                semantic: &[],
+            },
+            focused,
+            explorer: None,
+            guide: None,
+            bracket_mode: None,
+            git: None,
+            spelling: &[],
+            argument: None,
+            yank: None,
+            surround: None,
+        },
+    )
+}
+
+fn safe_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '�' } else { c })
+        .collect()
+}
+
+fn paint_table_band(
+    buffer: &mut Buffer,
+    (x, y): (u16, u16),
+    document: &crate::document::Document,
+    table: &crate::workspace::WrappedTableLine,
+    band: usize,
+    style_at: impl Fn(usize, usize, usize, usize) -> Style,
+) {
+    if table.rule() {
+        let mut rule: Vec<_> = "─".repeat(table.width()).chars().collect();
+        for separator in table.separators() {
+            rule[separator] = '┼';
+        }
+        buffer.set_string(x, y, rule.into_iter().collect::<String>(), Style::default());
+        return;
+    }
+    for separator in table.separators() {
+        buffer.set_string(x + separator as u16, y, "│", Style::default());
+    }
+    for fragment in table.fragments(band) {
+        let text = document.slice(fragment.text.clone());
+        let mut column = 0;
+        for (byte, grapheme) in text.grapheme_indices(true) {
+            let cells = crate::editing::columns::cell_width(grapheme, fragment.x + column);
+            if column + cells > fragment.width {
+                break;
+            }
+            let at = fragment.text.start + byte;
+            let style = style_at(
+                at,
+                at + grapheme.len(),
+                fragment.logical_column + column,
+                cells,
+            );
+            let glyph = if grapheme.chars().any(char::is_control) {
+                "�"
+            } else {
+                grapheme
+            };
+            let glyph_x = x + (fragment.x + column) as u16;
+            buffer.set_stringn(glyph_x, y, glyph, cells, style);
+            buffer.set_style(Rect::new(glyph_x, y, cells as u16, 1), style);
+            column += cells;
+        }
+    }
+}
+
+fn markdown_style(theme: &Theme, mut style: Style, marks: u8, color: bool) -> Style {
+    use crate::document::rendered_markdown::Mark;
+    let has = |mark: Mark| marks & mark as u8 != 0;
+    if has(Mark::Heading) || has(Mark::Strong) {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if has(Mark::Quote) || has(Mark::Emphasis) {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    if has(Mark::Link) {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    if color {
+        let tone = if has(Mark::Code) {
+            Some(theme.syntax.string)
+        } else if has(Mark::Link) || has(Mark::Heading) {
+            Some(theme.syntax.function)
+        } else if has(Mark::Quote) {
+            Some(theme.syntax.comment)
+        } else {
+            None
+        };
+        if let Some(tone) = tone {
+            style = style.fg(tone.into());
+        }
+    }
+    style
+}
+
+fn paint_document(
+    buffer: &mut Buffer,
+    area: Rect,
+    document: &Document,
+    view: &DocumentView,
+    viewport: &Viewport,
+    DocumentStyle {
+        theme,
+        highlights,
+        focused,
+        explorer,
+        guide,
+        bracket_mode,
+        git,
+        spelling,
+        argument,
+        yank,
+        surround,
+    }: DocumentStyle<'_>,
+    projection: Option<&[git_diff::WorkingRow]>,
+) {
+    let gutter = viewport.gutter;
+    let wrapped = viewport.wrapped.as_ref();
+    let number_style = Style::default().fg(theme.line_number.into());
+    let current_number_style = Style::default().fg(theme.current_line_number.into());
+    let cursor_line = document.line_of(view.cursor);
+    let number_width = usize::from(gutter.saturating_sub(1));
+    let text_width = area.width.saturating_sub(gutter) as usize;
+    let code_guide = document
+        .source_path()
+        .and_then(|path| path.extension())
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext,
+                "rs" | "py"
+                    | "pyi"
+                    | "lua"
+                    | "toml"
+                    | "js"
+                    | "ts"
+                    | "jsx"
+                    | "tsx"
+                    | "c"
+                    | "h"
+                    | "cc"
+                    | "cpp"
+                    | "hpp"
+                    | "go"
+                    | "zig"
+                    | "sh"
+                    | "bash"
+                    | "java"
+                    | "rb"
+                    | "php"
+                    | "swift"
+                    | "kt"
+            )
+        });
+    const GUIDE_COLUMN: usize = 99;
+    let guide_style = Style::default().bg(theme.overlay_background.into());
+    let selection_style = Style::default()
+        .bg(theme.selection.into())
+        .add_modifier(Modifier::BOLD);
+    let search_style = Style::default()
+        .bg(theme.search_match.into())
+        .fg(theme.foreground.into());
+    let bracket_style = Style::default()
+        .bg(theme.bracket_match.into())
+        .add_modifier(Modifier::BOLD);
+    let brackets = bracket_mode.and_then(|mode| {
+        visible_bracket_pair(
+            document,
+            view.cursor,
+            view.top_line..view.top_line + usize::from(area.height),
+            mode == Mode::Insert,
+        )
+    });
+    let top =
+        document.line_start(view.top_line) + wrapped.map_or(0, |layout| layout.rows[0].start.byte);
+    let before = |hit: &std::ops::Range<usize>, start| {
+        hit.end < start || (hit.end == start && !hit.is_empty())
+    };
+    let search_ranges = view.search_highlights(document.revision());
+    let preview_cursor = view
+        .search_preview_hit(document.revision())
+        .map(|_| view.cursor);
+    let mut hits = &search_ranges[search_ranges.partition_point(|hit| before(hit, top))..];
+    let mut errors = document
+        .diagnostics()
+        .iter()
+        .filter(|issue| issue.severity == Severity::Error)
+        .peekable();
+    let mut underline_end = 0;
+    let mut error_at = |start, end| {
+        while errors.peek().is_some_and(|issue| issue.range.start < end) {
+            let range = &errors.next().unwrap().range;
+            underline_end = underline_end.max(range.end.max(range.start + 1));
+        }
+        underline_end > start
+    };
+    let underline_color = Color::from(theme.virtual_text.error_foreground);
+    let mut search_hits = |start, end| {
+        while let Some(hit) = hits.first() {
+            if before(hit, start) {
+                hits = &hits[1..];
+            } else {
+                return hit.start < end;
+            }
+        }
+        false
+    };
+    let block = view.visual_block(document);
+    let selection_range = view
+        .selection
+        .filter(|_| block.is_none())
+        .map(|selection| selection.range(document, view.cursor))
+        .or_else(|| surround.cloned())
+        .or(argument);
+    let guide_color = Color::from(theme.indent_guide);
+    let unit = match document.indent_unit() {
+        "\t" => TAB_WIDTH,
+        spaces => spaces.len(),
+    };
+    let depths = indent_guides::depths(document, view.top_line, area.height as usize);
+    let active_guide = cursor_line
+        .checked_sub(view.top_line)
+        .filter(|_| focused)
+        .and_then(|row| indent_guides::active_guide(&depths, row, unit))
+        .map(|(column, rows)| (column, rows.start + view.top_line..rows.end + view.top_line));
+    let active_guide = if let Some((state, now, owner)) = guide {
+        state.observe(owner, active_guide, now)
+    } else {
+        active_guide
+    };
+    let active_guide_color = Color::from(theme.active_indent_guide);
+    let visible = projection.map_or_else(
+        || wrapped.map_or(depths.len(), |layout| layout.rows.len()),
+        <[_]>::len,
+    );
+    let mut table_cache = None;
+    for row in 0..visible {
+        let base = if let Some(rows) = projection {
+            let Some(base) = rows[row].working else {
+                continue;
+            };
+            if rows[row].changed {
+                buffer.set_style(
+                    Rect::new(area.x, area.y + row as u16, area.width, 1),
+                    Style::default().bg(theme.git.added_background.into()),
+                );
+            }
+            base
+        } else {
+            row
+        };
+        let segment = wrapped.map(|layout| layout.rows[base]);
+        if segment.is_some_and(|row| row.start.picture_row != 0) {
+            continue;
+        }
+        let line = segment.map_or(view.top_line + base, |segment| segment.start.line);
+        let depth = depths[line - view.top_line];
+        let y = area.y + row as u16;
+        let continuation = segment.is_some_and(|segment| segment.start.byte > 0);
+        let last_segment = segment.is_none_or(|segment| segment.last);
+        let (label, number_style) = if line == cursor_line {
+            (
+                format!("{:<number_width$} ", line + 1),
+                current_number_style,
+            )
+        } else {
+            (
+                format!("{:>number_width$} ", line.abs_diff(cursor_line)),
+                number_style,
+            )
+        };
+        if !continuation {
+            buffer.set_stringn(
+                area.x,
+                y,
+                label,
+                area.width.min(gutter) as usize,
+                number_style,
+            );
+        }
+        if !continuation
+            && gutter <= area.width
+            && let Some(sign) = git.and_then(|changes| changes.sign(line))
+        {
+            let (mark, color) = match sign {
+                GitSign::Added => ("┃", theme.git.added),
+                GitSign::Changed => ("┃", theme.git.changed),
+                GitSign::Deleted => ("▁", theme.git.deleted),
+                GitSign::TopDeleted => ("▔", theme.git.deleted),
+                GitSign::ChangedDeleted => ("~", theme.git.changed),
+            };
+            buffer.set_stringn(
+                area.x + gutter - 1,
+                y,
+                mark,
+                1,
+                Style::default().fg(color.into()),
+            );
+        }
+        if let Some(band) = segment.and_then(|segment| segment.table_band) {
+            if !matches!(&table_cache, Some((cached_line, _)) if *cached_line == line) {
+                table_cache = crate::workspace::WrappedTableLine::new(document, line, text_width)
+                    .map(|table| (line, table));
+            }
+            if let Some((_, table)) = &table_cache {
+                paint_table_band(
+                    buffer,
+                    (area.x + gutter, y),
+                    document,
+                    table,
+                    band,
+                    |at, end, column, cells| {
+                        let selected = selection_range
+                            .as_ref()
+                            .is_some_and(|range| range.start < end && at < range.end)
+                            || block.as_ref().is_some_and(|block| {
+                                block.lines.contains(&line)
+                                    && block.columns.start < column + cells
+                                    && (block.to_eol || column < block.columns.end)
+                            });
+                        let hit =
+                            search_ranges.get(search_ranges.partition_point(|hit| before(hit, at)));
+                        let matched = hit.is_some_and(|hit| hit.start < end);
+                        let style = if selected {
+                            selection_style
+                        } else if yank.is_some_and(|shape| shape.covers(line, at, column, cells)) {
+                            Style::default().bg(theme.picker_selection.into())
+                        } else if matched {
+                            search_style
+                        } else if brackets.is_some_and(|pair| pair.contains(&at)) {
+                            bracket_style
+                        } else {
+                            Style::default()
+                        };
+                        let rendered = document
+                            .rendered_markdown()
+                            .expect("table bands come from rendered Markdown");
+                        let style = markdown_style(
+                            theme,
+                            style,
+                            rendered.marks_at(at),
+                            !matched || selected,
+                        );
+                        if preview_cursor == Some(at) {
+                            style.add_modifier(Modifier::REVERSED)
+                        } else {
+                            style
+                        }
+                    },
+                );
+                continue;
+            }
+        }
+        let indent = segment.map_or(0, |segment| segment.indent);
+        let x_text = area.x + gutter + indent as u16;
+        let width = segment.map_or(text_width, |segment| segment.width) - indent;
+        let line_start = document.line_start(line);
+        let horizontal_table = viewport
+            .horizontal_table
+            .as_ref()
+            .is_some_and(|table| table.contains(&line_start));
+        let (text, start, mut column, left) = if let Some(segment) = segment.filter(|_| {
+            viewport.wraps_prose() && viewport.horizontal_label != Some(base) && !horizontal_table
+        }) {
+            let start = line_start + segment.start.byte;
+            (
+                document.slice(start..line_start + segment.end),
+                start,
+                segment.start.column,
+                segment.start.column,
+            )
+        } else {
+            (document.line(line), line_start, 0, view.left_column)
+        };
+        use crate::workspace::RowKind;
+        let explorer_row =
+            explorer.and_then(|(workspace, id)| workspace.explorer_row_status(id, line, &text));
+        let decoration = explorer_row.map(|row| {
+            let (icon, icon_style) = match row.kind {
+                RowKind::Directory { expanded } => (
+                    if expanded { "󰝰" } else { "󰉋" },
+                    Style::default().fg(theme.overlay_border.into()),
+                ),
+                RowKind::Trash => ("×", Style::default().fg(theme.git.deleted.into())),
+                RowKind::File | RowKind::Rename => picker::icon(row.name, theme),
+            };
+            let color = match row.kind {
+                RowKind::Rename => Some(theme.git.changed),
+                RowKind::Trash => Some(theme.git.deleted),
+                _ => row.git.map(|mark| explorer_git_mark(mark, theme).1),
+            };
+            (row, icon, icon_style, color)
+        });
+        if let Some(row) = explorer_row {
+            let background = if focused && line == cursor_line {
+                Some(theme.picker_selection)
+            } else if row.followed {
+                Some(theme.overlay_background)
+            } else {
+                None
+            };
+            if let Some(color) = background {
+                buffer.set_style(
+                    Rect::new(x_text, y, width as u16, 1),
+                    Style::default().bg(color.into()),
+                );
+            }
+        }
+        let guide = code_guide && (left..left + width).contains(&GUIDE_COLUMN);
+        if guide {
+            buffer.set_style(
+                Rect::new(x_text + (GUIDE_COLUMN - left) as u16, y, 1, 1),
+                guide_style,
+            );
+        }
+        let selected_line = view.selection.is_some_and(|selection| {
+            let anchor = document.line_of(selection.anchor);
+            selection.kind == crate::editing::selection::SelectionKind::Linewise
+                && (anchor.min(cursor_line)..=anchor.max(cursor_line)).contains(&line)
+        });
+        let block_row = block.as_ref().filter(|block| block.lines.contains(&line));
+        if let Some(block) = block_row
+            && !block.to_eol
+        {
+            let start = block.columns.start.max(left);
+            let mut end = block.columns.end.min(left + width);
+            if segment.is_some_and(|segment| !segment.last) {
+                // A wide glyph may wrap before the last cell of this segment.
+                // That unused cell is not part of the selected rectangle.
+                end = end.min(column + display_width(&text, column));
+            }
+            if start < end {
+                buffer.set_style(
+                    Rect::new(x_text + (start - left) as u16, y, (end - start) as u16, 1),
+                    selection_style,
+                );
+            } else if width != 0
+                && line == cursor_line
+                && focused
+                && segment.is_some_and(|segment| segment.last)
+                && start >= left + width
+                && column + display_width(&text, column) < left + width
+            {
+                // The active virtual column is beyond this wrapped row. Mark
+                // the last blank cell, where the caret is already clipped.
+                buffer.set_style(
+                    Rect::new(x_text + width as u16 - 1, y, 1, 1),
+                    selection_style,
+                );
+            }
+        }
+        let hidden = left.min(text.len());
+        let skip = if segment.is_none() && decoration.is_none()
+            // A non-ASCII byte at the boundary may continue the last ASCII grapheme.
+            && text.as_bytes().get(hidden).is_none_or(u8::is_ascii)
+            && crate::editing::columns::printable_ascii(&text.as_bytes()[..hidden])
+        {
+            column = hidden;
+            hidden
+        } else {
+            0
+        };
+        for (local, g) in text[skip..].grapheme_indices(true) {
+            let offset = skip + local;
+            let cells = display_width(g, column);
+            let selected = selected_line
+                || block_row.is_some_and(|block| block.covers_columns(column, cells))
+                || selection_range
+                    .as_ref()
+                    .is_some_and(|range| range.contains(&(start + offset)));
+            if column >= left + width {
+                break;
+            }
+            let matched = search_hits(start + offset, start + offset + g.len());
+            let paired = brackets.is_some_and(|pair| pair.contains(&(start + offset)));
+            let at = start + offset;
+            let underlined = error_at(at, at + g.len());
+            let misspelled = spelling
+                .get(spelling.partition_point(|span| span.end <= at))
+                .is_some_and(|span| span.start < at + g.len());
+            let mut style = if selected {
+                selection_style
+            } else if yank.is_some_and(|shape| shape.covers(line, at, column, cells)) {
+                Style::default().bg(theme.picker_selection.into())
+            } else if matched {
+                search_style
+            } else if paired {
+                bracket_style
+            } else if guide && (column..column + cells).contains(&GUIDE_COLUMN) {
+                guide_style
+            } else {
+                Style::default()
+            };
+            let mut glyph = g;
+            if let Some((row, icon, icon_style, color)) = decoration {
+                if offset + g.len() + 1 == row.prefix {
+                    glyph = icon;
+                    if !selected && !matched {
+                        style = style.patch(icon_style);
+                    }
+                }
+                if offset >= row.prefix {
+                    if let Some(color) = color
+                        && !selected
+                        && !matched
+                    {
+                        style = style.fg(color.into());
+                    }
+                    if matches!(row.kind, RowKind::Trash) {
+                        style = style.add_modifier(Modifier::CROSSED_OUT);
+                    }
+                }
+            }
+            if let Some(rendered) = document.rendered_markdown() {
+                style = markdown_style(
+                    theme,
+                    style,
+                    rendered.marks_at(start + offset),
+                    !matched || selected,
+                );
+            }
+            if let Some(role) = highlights.role_at(start + offset) {
+                style = match role {
+                    syntax::Role::Emphasis => style.add_modifier(Modifier::ITALIC),
+                    syntax::Role::Strong => style.add_modifier(Modifier::BOLD),
+                    syntax::Role::Todo if !matched || selected => style
+                        .fg(theme.syntax.literal.into())
+                        .add_modifier(Modifier::BOLD),
+                    _ if matched && !selected => style,
+                    _ => theme
+                        .syntax
+                        .color(role)
+                        .map_or(style, |color| style.fg(color.into())),
+                };
+                if role == syntax::Role::Module {
+                    style = style.add_modifier(Modifier::ITALIC);
+                }
+            }
+            if misspelled && !underlined && !selected && !matched {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            if underlined {
+                style = style
+                    .add_modifier(Modifier::UNDERLINED)
+                    .underline_color(underline_color);
+            }
+            let preview_caret = preview_cursor == Some(start + offset);
+            if preview_caret {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            if column >= left && column + cells <= left + width {
+                let x = x_text + (column - left) as u16;
+                // Never emit document control characters as terminal escape sequences.
+                if g == "\t" {
+                    buffer.set_stringn(x, y, " ".repeat(cells), cells, style);
+                } else if g.chars().any(char::is_control) {
+                    buffer.set_stringn(x, y, "�", cells, style);
+                } else {
+                    buffer.set_stringn(x, y, glyph, cells, style);
+                }
+            }
+            if (selected || matched || paired || preview_caret || underlined)
+                && column + cells > left
+                && column < left + width
+            {
+                // set_stringn resets wide-grapheme continuation cells; restore
+                // their background so the complete grapheme stays highlighted.
+                let visible_start = column.max(left);
+                let visible_end = (column + cells).min(left + width);
+                buffer.set_style(
+                    Rect::new(
+                        x_text + (visible_start - left) as u16,
+                        y,
+                        (visible_end - visible_start) as u16,
+                        1,
+                    ),
+                    style,
+                );
+            }
+            column += cells;
+        }
+        if last_segment && column >= left && column < left + width {
+            let end = document.line_end(line);
+            let selected = if selected_line {
+                // Linewise Visual shows one cell for an empty line, but no
+                // end-of-line placeholder or padding after a nonempty line.
+                line_start == end
+            } else {
+                selection_range.as_ref().is_some_and(|range| {
+                    range.contains(&end) || (range.is_empty() && range.start == line_start)
+                })
+            };
+            let matched = line < document.line_count()
+                && search_hits(end, document.line_start(line + 1).max(end + 1));
+            let preview_caret = preview_cursor == Some(end);
+            let yanked =
+                line_start == end && yank.is_some_and(|shape| shape.covers_empty_line(line, end));
+            if selected || yanked || matched || preview_caret {
+                let mut style = if selected {
+                    selection_style
+                } else if yanked {
+                    Style::default().bg(theme.picker_selection.into())
+                } else if matched {
+                    search_style
+                } else {
+                    Style::default()
+                };
+                if preview_caret {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                buffer.set_stringn(x_text + (column - left) as u16, y, " ", 1, style);
+            }
+        }
+        if last_segment
+            && column + 2 < left + width
+            && let Some(mark) = explorer_row.and_then(|row| row.git)
+        {
+            let (badge, color) = explorer_git_mark(mark, theme);
+            buffer.set_stringn(
+                x_text + width as u16 - 2,
+                y,
+                badge,
+                1,
+                Style::default().fg(color.into()),
+            );
+        }
+        if last_segment && column < left + width {
+            virtual_text::paint(
+                buffer,
+                Rect::new(x_text, y, width as u16, 1),
+                column,
+                left,
+                document
+                    .virtual_text(line)
+                    .iter()
+                    .chain(document.diagnostic_virtual_text(line)),
+                theme,
+            );
+        }
+        // Explorer indentation belongs to the tree, not the source-code guides.
+        // Overlay only blank cells to preserve selection and combining marks.
+        if continuation || explorer.is_some() {
+            continue;
+        }
+        let guide_end = (depth / unit * unit).min(left + width);
+        for col in (left.div_ceil(unit) * unit..guide_end).step_by(unit) {
+            let cell = &mut buffer[(x_text + (col - left) as u16, y)];
+            if cell.symbol() == " " {
+                let active = active_guide
+                    .as_ref()
+                    .is_some_and(|(column, rows)| *column == col && rows.contains(&line));
+                cell.set_symbol("▎").set_fg(if active {
+                    active_guide_color
+                } else {
+                    guide_color
+                });
+            }
+        }
+    }
+}
+
+/// Read every event so ignored terminal responses cannot accumulate indefinitely.
+pub fn read_event(reader: &EventReader) -> io::Result<Event> {
+    reader.read(|_| true)
+}
+pub fn poll_event(reader: &EventReader, timeout: std::time::Duration) -> io::Result<bool> {
+    reader.poll(Some(timeout), |_| true)
+}
+
+// Re-export only for the executable's event transport, not for the editing core.
+pub use termina::Event as TerminalEvent;

@@ -1,0 +1,4 @@
+[env]
+# Ghostty's Zig Debug profile verifies the whole terminal page on every
+# scroll. Keep those checks out of the interactive build, including cargo run.
+LIBGHOSTTY_VT_SYS_OPTIMIZE = "ReleaseFast"

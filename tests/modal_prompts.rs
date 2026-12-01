@@ -1,0 +1,326 @@
+use den::{
+    document::Document,
+    editing::{Input, Mode, registers::RegisterName, selection::SelectionKind},
+    workspace::{Effect, SearchWorker, Workspace},
+};
+
+fn keys(w: &mut Workspace, sequence: &str) -> Option<Effect> {
+    let mut effect = None;
+    for key in sequence.chars() {
+        let input = match key {
+            '\x1b' => Input::Escape,
+            '\x03' => Input::Control('c'),
+            '\x12' => Input::Control('r'),
+            '\n' => Input::Enter,
+            c => Input::Char(c),
+        };
+        if let Some(next) = w.handle(input) {
+            assert!(effect.replace(next).is_none());
+        }
+    }
+    effect
+}
+
+#[test]
+fn rejected_insert_or_change_cannot_submit_or_overwrite_a_stale_quit_draft() {
+    for (command, cancel) in [("10001i", '\x1b'), ("2c6000w", '\x03')] {
+        let mut w = Workspace::new(Document::from_text("abc"));
+        keys(&mut w, "AX\x1b:q!\x1b");
+        keys(&mut w, command);
+        assert!(w.message.contains("Insert canceled"));
+        assert!(keys(&mut w, "Q\n").is_none());
+        assert!(!w.should_quit);
+        assert_eq!(w.document.line(0), "abcX");
+        assert_eq!(w.prompt().unwrap().text, "q!");
+        keys(&mut w, &cancel.to_string());
+        assert!(w.prompt().is_some());
+        keys(&mut w, "\n");
+        assert!(w.should_quit);
+    }
+}
+
+#[test]
+fn rejected_clipboard_change_cannot_submit_a_stale_quit_draft() {
+    let mut w = Workspace::new(Document::from_text("dirty"));
+    keys(&mut w, "A!\x1b:q!\x1b0\"+cc");
+    assert!(w.message.contains("not available inside a prompt"));
+    assert!(keys(&mut w, "ll\n").is_none());
+    assert!(!w.should_quit);
+    assert_eq!(w.prompt().unwrap().text, "q!");
+    assert_eq!(w.document.line(0), "dirty!");
+    keys(&mut w, "\x1b\x1b");
+    assert!(w.prompt().is_none());
+}
+
+#[test]
+fn rejected_insert_in_picker_does_not_accept_a_result_or_dismiss_on_first_escape() {
+    let mut w = Workspace::new(Document::from_text("abc"));
+    let mut effect = keys(&mut w, ":buffers\n");
+    while let Some(Effect::Picker(request)) = effect {
+        effect = w.finish_picker(request.run());
+    }
+    assert!(!w.picker().unwrap().is_empty());
+    keys(&mut w, "\x1b10001i");
+    assert!(w.message.contains("Insert canceled"));
+    assert!(w.handle(Input::Enter).is_none());
+    assert!(w.picker().is_some());
+    keys(&mut w, "\x1b");
+    assert!(w.picker().is_some());
+    keys(&mut w, "\x1b");
+    assert!(w.picker().is_none());
+}
+
+#[test]
+fn command_completion_and_history_copy_are_undoable() {
+    let mut w = Workspace::new(Document::from_text("keep"));
+    keys(&mut w, ":tabne");
+    let suggestions = w.prompt_suggestions().unwrap();
+    assert_eq!(suggestions.rows, ["tabnew"]);
+    assert_eq!(suggestions.selected, Some(0));
+    assert!(w.handle(Input::Tab).is_none());
+    assert_eq!(w.prompt().unwrap().text, "tabnew");
+    keys(&mut w, "\x1bu");
+    assert_eq!(w.prompt().unwrap().text, "tabne");
+    keys(&mut w, "\x03:gitdiff --here\n:--here");
+    w.handle(Input::Down);
+    w.handle(Input::Tab);
+    assert_eq!(w.prompt().unwrap().text, "gitdiff --here");
+    assert_eq!(w.prompt().unwrap().mode, Mode::Insert);
+    keys(&mut w, "\x1bu");
+    assert_eq!(w.prompt().unwrap().text, "--here");
+    assert!(w.prompt_suggestions().is_none());
+}
+
+#[test]
+fn command_recall_filters_and_highlights_without_replacing_or_running_the_draft() {
+    let mut w = Workspace::new(Document::from_text("keep"));
+    keys(
+        &mut w,
+        ":gitdiff --unified\n:gitdiff --here\n:gitdiff --unified\n:xyz\n\x03:never submitted\x03",
+    );
+    keys(&mut w, ":");
+    assert_eq!(
+        w.prompt_suggestions().unwrap().rows,
+        ["gitdiff --unified", "gitdiff --here"]
+    );
+    for (key, row) in [
+        (Input::Down, 0),
+        (Input::Up, 1),
+        (Input::Down, 0),
+        (Input::Down, 1),
+        (Input::Up, 0),
+    ] {
+        w.handle(key);
+        assert_eq!(w.prompt_suggestions().unwrap().selected, Some(row));
+    }
+    assert_eq!(w.prompt().unwrap().text, "");
+    keys(&mut w, "gitdiff --h");
+    assert_eq!(w.prompt_suggestions().unwrap().rows, ["gitdiff --here"]);
+    w.handle(Input::Up);
+    w.handle(Input::Down);
+    assert_eq!(w.prompt().unwrap().text, "gitdiff --h");
+    w.handle(Input::Up);
+    w.handle(Input::Tab);
+    assert_eq!(w.prompt().unwrap().text, "gitdiff --here");
+    keys(&mut w, " --tree\x03");
+
+    keys(&mut w, "ix\x1b:quit\n:qa\n:q");
+    assert_eq!(&w.prompt_suggestions().unwrap().rows[..2], ["qa", "quit"]);
+    w.handle(Input::Down);
+    w.handle(Input::Down);
+    assert_eq!(w.prompt_suggestions().unwrap().selected, Some(1));
+    assert!(w.handle(Input::Enter).is_none());
+    assert!(!w.should_quit);
+    assert!(w.message.contains("Unsaved changes"));
+    keys(&mut w, ":");
+    assert_eq!(w.prompt_suggestions().unwrap().rows[0], "q");
+    w.handle(Input::Up);
+    assert!(
+        w.handle(Input::Enter).is_none(),
+        "empty input must not run highlighted history"
+    );
+}
+
+#[test]
+fn ambiguous_commands_need_a_choice_and_enter_never_accepts_a_completion() {
+    let mut w = Workspace::new(Document::from_text("keep"));
+    keys(&mut w, ":nest");
+    assert_eq!(
+        w.prompt_suggestions().unwrap().rows,
+        ["nestnew", "nestprompt"]
+    );
+    assert!(w.handle(Input::Tab).is_none());
+    assert_eq!(w.prompt().unwrap().text, "nest");
+    w.handle(Input::Down);
+    w.handle(Input::Down);
+    assert_eq!(w.prompt().unwrap().text, "nest");
+    assert!(w.handle(Input::Tab).is_none());
+    assert_eq!(w.prompt().unwrap().text, "nestprompt");
+    keys(&mut w, "\x03:qu");
+    assert!(w.handle(Input::Enter).is_none());
+    assert!(!w.should_quit);
+    assert_eq!(w.prompt().unwrap().text, "qu");
+    keys(&mut w, "\x03:quit");
+    assert_eq!(w.prompt_suggestions().unwrap().rows, ["quit!"]);
+    assert!(w.handle(Input::Tab).is_none());
+    assert_eq!(w.prompt().unwrap().text, "quit");
+}
+
+#[test]
+fn command_completion_deduplicates_visible_history_and_respects_visual_context() {
+    let mut w = Workspace::new(Document::from_text("keep"));
+    keys(&mut w, ":render\n:rend");
+    let suggestions = w.prompt_suggestions().unwrap();
+    assert_eq!(suggestions.rows, ["render"]);
+    assert_eq!(suggestions.selected, None);
+    keys(&mut w, "\x03v:cop");
+    let suggestions = w.prompt_suggestions().unwrap();
+    assert_eq!(suggestions.rows, ["copylink"]);
+    assert_eq!(suggestions.selected, Some(0));
+}
+
+#[test]
+fn command_tab_without_a_match_does_not_edit_and_parse_errors_keep_the_draft() {
+    let mut w = Workspace::new(Document::from_text("keep"));
+    keys(&mut w, ":e example/exam");
+    w.handle(Input::Tab);
+    assert_eq!(w.prompt().unwrap().text, "e example/exam");
+    keys(&mut w, "\x03:gitdiff --unifeid\n");
+    assert_eq!(w.prompt().unwrap().text, "gitdiff --unifeid");
+    assert!(w.message.contains("--unifeid"));
+    w.handle(Input::Tab);
+    assert_eq!(w.prompt().unwrap().text, "gitdiff --unifeid");
+    keys(&mut w, "\x03:project .\n:project ");
+    w.handle(Input::Down);
+    w.handle(Input::Tab);
+    assert_eq!(w.prompt().unwrap().text, "project .");
+    keys(&mut w, "\x03:");
+    w.handle(Input::Tab);
+    assert_eq!(w.prompt().unwrap().text, "");
+}
+
+#[test]
+fn search_history_filters_and_tab_previews_without_submitting() {
+    let mut w = Workspace::new(Document::from_text("origin\nfirst needle\nsecond needle"));
+    let mut worker = SearchWorker::default();
+    for query in ["first", "second"] {
+        keys(&mut w, "/");
+        if let Some(Effect::Search(request)) = w.handle(Input::Paste(query.into())) {
+            w.finish_search(worker.run(request));
+        }
+        if let Some(Effect::Search(request)) = w.handle(Input::Enter) {
+            w.finish_search(worker.run(request));
+        }
+    }
+    keys(&mut w, "gg?");
+    assert_eq!(w.prompt_suggestions().unwrap().rows, ["second", "first"]);
+    assert_eq!(w.cursor_line(), 0);
+    w.handle(Input::Up);
+    assert_eq!(w.prompt_suggestions().unwrap().selected, Some(1));
+    if let Some(Effect::Search(request)) = w.handle(Input::Tab) {
+        w.finish_search(worker.run(request));
+    }
+    assert_eq!(w.prompt().unwrap().text, "first");
+    assert_eq!(w.prompt_suggestions().unwrap().rows, ["first"]);
+    keys(&mut w, "\x03");
+    assert_eq!(w.cursor_line(), 0);
+}
+
+#[test]
+fn prompt_operators_visual_undo_and_dot_use_the_document_editor() {
+    let mut w = Workspace::new(Document::from_text("underlying text"));
+    keys(&mut w, ":one two three\x1b0dw.");
+    assert_eq!(w.prompt().unwrap().text, "three");
+    keys(&mut w, "u");
+    assert_eq!(w.prompt().unwrap().text, "two three");
+    keys(&mut w, "\x12");
+    assert_eq!(w.prompt().unwrap().text, "three");
+    keys(&mut w, "viw");
+    let view = w.prompt().unwrap();
+    assert_eq!(view.mode, Mode::Visual(SelectionKind::Characterwise));
+    assert_eq!(view.selection, Some(0..5));
+    keys(&mut w, "\"ay");
+    assert_eq!(
+        w.registers.get(RegisterName::parse('a')).unwrap().text(),
+        "three"
+    );
+    keys(&mut w, "\x03");
+    assert!(w.prompt().is_none());
+    assert_eq!(w.document.snapshot().to_string(), "underlying text");
+    assert_eq!(w.document.history_len(), 1);
+    keys(&mut w, "\"ap");
+    assert_eq!(w.document.snapshot().to_string(), "uthreenderlying text");
+}
+
+#[test]
+fn completed_macros_work_across_prompts_and_documents() {
+    let mut w = Workspace::new(Document::from_text("keep"));
+    keys(&mut w, ":old\x1b0qadwq");
+    assert_eq!(w.prompt().unwrap().text, "");
+    keys(&mut w, "\x1biword keep\x1b0@a");
+    assert_eq!(w.document.snapshot().to_string(), "keepkeep");
+    keys(&mut w, ":one two\x1b0@a");
+    assert_eq!(w.prompt().unwrap().text, "two");
+}
+
+#[test]
+fn rejected_prompt_edit_in_a_macro_stops_before_the_destructive_suffix() {
+    let mut w = Workspace::new(Document::from_text("keep"));
+    keys(&mut w, "qai");
+    w.handle(Input::Paste("one\ntwo".into()));
+    keys(&mut w, "\x1bxq:draft\x1b0@a");
+    assert_eq!(w.prompt().unwrap().text, "draft");
+    assert_eq!(w.prompt().unwrap().mode, Mode::Normal);
+    assert!(w.message.contains("accepts a single line"));
+}
+
+#[test]
+fn prompt_search_results_apply_to_the_input_not_the_document() {
+    let mut w = Workspace::new(Document::from_text("outer cat"));
+    let Some(Effect::Search(request)) = keys(&mut w, ":first cat\x1b0/cat\n") else {
+        panic!("expected prompt search")
+    };
+    w.finish_search(SearchWorker::default().run(request));
+    assert_eq!(w.prompt().unwrap().cursor, 6);
+    assert_eq!(w.prompt().unwrap().text, "first cat");
+    assert_eq!(w.view.cursor, 0);
+}
+
+#[test]
+fn picker_query_undo_and_redo_refilter_without_replacing_regex_query() {
+    let mut w = Workspace::new(Document::from_text(""));
+    let complete = |w: &mut Workspace, mut effect| {
+        while let Some(Effect::Picker(request)) = effect {
+            effect = w.finish_picker(request.run());
+        }
+        assert!(effect.is_none());
+    };
+    let effect = keys(&mut w, ":buffers\n");
+    complete(&mut w, effect);
+    for event in [
+        Input::Paste("Name stale".into()),
+        Input::Escape,
+        Input::Char('b'),
+        Input::Char('d'),
+        Input::Char('w'),
+    ] {
+        let effect = w.handle(event);
+        complete(&mut w, effect);
+    }
+    let picker = w.picker().unwrap();
+    assert_eq!(picker.query(), "Name ");
+    assert_eq!(picker.len(), 1);
+    let effect = keys(&mut w, "u");
+    complete(&mut w, effect);
+    assert!(w.picker().unwrap().is_empty());
+    let effect = keys(&mut w, "\x12");
+    complete(&mut w, effect);
+    assert_eq!(w.picker().unwrap().filter_mode(), "Exact");
+    assert_eq!(w.picker().unwrap().len(), 1);
+    for _ in 0..2 {
+        let effect = w.handle(Input::Control('t'));
+        complete(&mut w, effect);
+    }
+    assert_eq!(w.picker().unwrap().filter_mode(), "Regex");
+    assert_eq!(w.picker().unwrap().query(), "");
+}

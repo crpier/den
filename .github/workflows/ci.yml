@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        toolchain: [stable]
+        include:
+          - os: ubuntu-latest
+            toolchain: '1.90.0'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.15.2'
+      - name: Install ripgrep (Linux)
+        if: runner.os == 'Linux'
+        run: command -v rg || { sudo apt-get update && sudo apt-get install -y ripgrep; }
+      - name: Install ripgrep (macOS)
+        if: runner.os == 'macOS'
+        run: command -v rg || brew install ripgrep
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v6
+      - name: Verify Den
+        run: ./scripts/verify.sh
+        env:
+          DEN_VERIFY_ARTIFACTS: ${{ runner.temp }}/den-verification
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: den-verification-${{ matrix.os }}-${{ matrix.toolchain }}
+          path: ${{ runner.temp }}/den-verification
+          if-no-files-found: ignore
