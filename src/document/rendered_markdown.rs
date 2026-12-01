@@ -114,6 +114,36 @@ pub(crate) struct MarkdownHeading {
     pub(crate) range: Range<usize>,
     pub(crate) level: u8,
     pub(crate) title: String,
+    parent: Option<usize>,
+}
+
+fn link_headings(mut headings: Vec<MarkdownHeading>) -> Vec<MarkdownHeading> {
+    headings.sort_by_key(|heading| heading.range.start);
+    let mut ancestors: Vec<(u8, usize)> = Vec::new();
+    for (index, heading) in headings.iter_mut().enumerate() {
+        while ancestors
+            .last()
+            .is_some_and(|&(level, _)| level >= heading.level)
+        {
+            ancestors.pop();
+        }
+        heading.parent = ancestors.last().map(|&(_, parent)| parent);
+        ancestors.push((heading.level, index));
+    }
+    headings
+}
+
+pub(crate) fn heading_trail(headings: &[MarkdownHeading], cursor: usize) -> Vec<&MarkdownHeading> {
+    let last = headings.partition_point(|heading| heading.range.start <= cursor);
+    let mut next = last.checked_sub(1);
+    let mut trail = Vec::new();
+    while let Some(index) = next {
+        let heading = &headings[index];
+        trail.push(heading);
+        next = heading.parent;
+    }
+    trail.reverse();
+    trail
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -216,7 +246,10 @@ pub(crate) fn read(path: PathBuf) -> io::Result<Document> {
     if saved.len() > MAX_SOURCE_BYTES {
         return Err(io::Error::other("Markdown source exceeds 512 KiB"));
     }
-    render(&saved, Source::Local(path))
+    let checkout_root = path.parent().and_then(crate::project_path::checkout);
+    let mut document = render(&saved, Source::Local(path))?;
+    document.checkout_root = checkout_root;
+    Ok(document)
 }
 
 pub(crate) fn render_web(document: &Document, url: url::Url) -> io::Result<Document> {
@@ -234,11 +267,20 @@ pub(super) fn source_headings(document: &Document) -> io::Result<Vec<MarkdownHea
     if source.byte_len() > MAX_SOURCE_BYTES {
         return Err(io::Error::other("Markdown source exceeds 512 KiB"));
     }
-    Ok(project(&source.to_string())?
-        .headings
-        .into_iter()
-        .map(|(range, heading)| MarkdownHeading { range, ..heading })
-        .collect())
+    source_headings_in(&source.to_string())
+}
+
+pub(crate) fn source_headings_in(source: &str) -> io::Result<Vec<MarkdownHeading>> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(io::Error::other("Markdown source exceeds 512 KiB"));
+    }
+    Ok(link_headings(
+        project(source)?
+            .headings
+            .into_iter()
+            .map(|(range, heading)| MarkdownHeading { range, ..heading })
+            .collect(),
+    ))
 }
 
 pub(crate) fn render_nest<'a>(sections: impl IntoIterator<Item = &'a str>) -> io::Result<Document> {
@@ -315,7 +357,7 @@ fn render_projection(projection: Projection, source: Source) -> Document {
         links,
         tables,
         anchors,
-        headings: headings.into_iter().map(|(_, heading)| heading).collect(),
+        headings: link_headings(headings.into_iter().map(|(_, heading)| heading).collect()),
         images,
     });
     document
@@ -676,6 +718,7 @@ fn project_section(
                                     MarkdownHeading {
                                         range: start..end,
                                         level: level as u8,
+                                        parent: None,
                                         title: text
                                             .split_whitespace()
                                             .collect::<Vec<_>>()

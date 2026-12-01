@@ -23,6 +23,7 @@ pub struct PromptView<'a> {
     pub(crate) awaits_motion_or_replacement: bool,
     pub(crate) rejecting_insert: bool,
     pub(crate) recording_macro: Option<char>,
+    pub(crate) pending_keys: &'a str,
     pub selection: Option<Range<usize>>,
 }
 
@@ -91,6 +92,7 @@ impl PromptEditor {
             awaits_motion_or_replacement: self.editor.modal.awaits_motion_or_replacement(),
             rejecting_insert: self.editor.modal.rejecting_insert(),
             recording_macro: self.editor.recording_macro(),
+            pending_keys: self.editor.modal.pending_keys(),
             selection: self
                 .editor
                 .view
@@ -472,7 +474,11 @@ impl Workspace {
                 self.invalidate_macro_recording();
                 return self.search_prompt_input(mode, pattern, backward, count);
             }
-            return self.execute(command);
+            return if prefix == ':' {
+                self.execute_ex_with_coaching(command)
+            } else {
+                self.execute(command)
+            };
         }
         let (effect, changed) = prompt.handle(input, &mut self.registers, &mut self.macros);
         self.message.clone_from(&prompt.editor.message);

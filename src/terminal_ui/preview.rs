@@ -1,7 +1,7 @@
 use super::{
     Frame, Line, Position, Rect, Span, Style, Theme, clear_overlay, display_width, safe_text,
 };
-use crate::workspace::{DiffHunk, GitPreviewLine, PreviewCursor};
+use crate::workspace::{BlameTable, DiffHunk, GitPreviewLine, PreviewCursor};
 use ratatui::{style::Modifier, widgets::Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -221,6 +221,85 @@ pub(super) fn paint_comparison_hunk(
         }
     }
     Some(rect)
+}
+
+pub(super) fn paint_file_blame(
+    frame: &mut Frame,
+    pane: Rect,
+    table: &BlameTable,
+    state: &mut PreviewCursor,
+    theme: &Theme,
+) -> Option<Rect> {
+    if pane.is_empty() {
+        return None;
+    }
+    clear_overlay(frame, pane, theme);
+    let header = u16::from(pane.height > 1);
+    let height = usize::from(pane.height - header);
+    let (top, cursor) = state.layout(table.rows.len(), height);
+    if header != 0 {
+        frame.buffer_mut().set_stringn(
+            pane.x,
+            pane.y,
+            "Git blame · read-only · ~ first parent · q close",
+            usize::from(pane.width),
+            Style::default()
+                .fg(theme.overlay_border.into())
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+    let prefix = if pane.width >= 42 {
+        26
+    } else if pane.width >= 20 {
+        14
+    } else {
+        0
+    };
+    let source_width = usize::from(pane.width - prefix);
+    for (screen, row) in table.rows.iter().skip(top).take(height).enumerate() {
+        let y = pane.y + header + screen as u16;
+        let selected = cursor.filter(|(row, _)| *row == screen);
+        let bg = if selected.is_some() {
+            theme.picker_selection
+        } else {
+            theme.overlay_background
+        };
+        let base = Style::default()
+            .fg(theme.overlay_foreground.into())
+            .bg(bg.into());
+        let buffer = frame.buffer_mut();
+        buffer.set_style(Rect::new(pane.x, y, pane.width, 1), base);
+        if prefix != 0 {
+            buffer.set_stringn(
+                pane.x,
+                y,
+                format!("{:>4} {:<8}", top + screen + 1, row.commit),
+                13,
+                base.fg(theme.overlay_muted.into()),
+            );
+            if prefix > 14 {
+                buffer.set_stringn(
+                    pane.x + 14,
+                    y,
+                    safe_text(&row.author),
+                    usize::from(prefix - 15),
+                    base.fg(theme.overlay_muted.into()),
+                );
+            }
+        }
+        let x = pane.x + prefix;
+        let text = safe_text(&row.text.replace('\t', "    ").replace('\r', "␍"));
+        if let Some((_, column)) = selected {
+            let (visible, actual, cell) =
+                reveal_column(&text, column, source_width, &mut state.left);
+            buffer.set_stringn(x, y, visible, source_width, base);
+            state.clamp_column(actual);
+            frame.set_cursor_position(Position::new(x + cell as u16, y));
+        } else {
+            buffer.set_stringn(x, y, text, source_width, base);
+        }
+    }
+    Some(pane)
 }
 
 struct PatchRow<'a> {

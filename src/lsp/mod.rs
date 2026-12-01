@@ -3,6 +3,7 @@ mod call;
 mod completion;
 mod diagnostics;
 mod hover;
+pub(crate) mod occurrences;
 mod progress;
 mod refactor;
 mod semantic;
@@ -30,13 +31,18 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read},
+    ops::Range,
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::Duration,
 };
-use tokio::{process::Command, sync::watch, time::timeout};
+use tokio::{
+    process::Command,
+    sync::{oneshot, watch},
+    time::timeout,
+};
 use transport::Connection;
 
 pub(crate) const MAX_SOURCE: usize = 8 * 1024 * 1024;
@@ -207,12 +213,23 @@ pub struct LookupRequest {
     pub(crate) cursor: usize,
 }
 
+impl LookupRequest {
+    pub fn occurrence_id(&self) -> Option<u64> {
+        self.kind.is_occurrence().then_some(self.id)
+    }
+
+    pub fn is_occurrence_preview(&self) -> bool {
+        self.kind == LookupKind::OccurrencePreview
+    }
+}
+
 pub struct LookupResponse {
     pub(crate) id: u64,
     pub(crate) result: Result<LookupResult, String>,
 }
 
 pub(crate) enum LookupResult {
+    OccurrenceRing(Vec<Range<usize>>),
     Targets(Vec<LookupTarget>),
     Hover(String),
 }
@@ -350,28 +367,33 @@ impl Client {
         }
     }
 
-    pub async fn lookup(&mut self, request: LookupRequest) -> LookupResponse {
+    pub async fn lookup(
+        &mut self,
+        request: LookupRequest,
+        cancel: Option<oneshot::Receiver<()>>,
+    ) -> LookupResponse {
         let id = request.id;
         let (_, _, binding) = lookup_protocol(request.kind);
-        let result = match timeout(Duration::from_secs(30), self.lookup_inner(request)).await {
-            Ok(Ok(results)) => Ok(results),
-            Ok(Err(error)) => {
-                // A protocol/I/O error may leave an incomplete frame or invalid sync state.
-                if !matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted
-                        | io::ErrorKind::InvalidInput
-                        | io::ErrorKind::Unsupported
-                ) {
-                    self.discard_server();
+        let result =
+            match timeout(Duration::from_secs(30), self.lookup_inner(request, cancel)).await {
+                Ok(Ok(results)) => Ok(results),
+                Ok(Err(error)) => {
+                    // A protocol/I/O error may leave an incomplete frame or invalid sync state.
+                    if !matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::InvalidInput
+                            | io::ErrorKind::Unsupported
+                    ) {
+                        self.discard_server();
+                    }
+                    Err(error.to_string())
                 }
-                Err(error.to_string())
-            }
-            Err(_) => {
-                self.discard_server();
-                Err(format!("language server timed out; try {binding} again"))
-            }
-        };
+                Err(_) => {
+                    self.discard_server();
+                    Err(format!("language server timed out; try {binding} again"))
+                }
+            };
         LookupResponse { id, result }
     }
 
@@ -440,18 +462,55 @@ impl Client {
         Ok(self.server.as_mut().unwrap())
     }
 
-    async fn lookup_inner(&mut self, request: LookupRequest) -> io::Result<LookupResult> {
+    pub fn can_preview_occurrences(&self, path: &Path, revision: u64) -> bool {
+        self.server.as_ref().is_some_and(|server| {
+            !server.connection.closed()
+                && server.owns(path)
+                && server.lookups.contains(&LookupKind::References)
+                && server
+                    .synced
+                    .get(path)
+                    .is_some_and(|doc| doc.revision == revision)
+        })
+    }
+
+    async fn lookup_inner(
+        &mut self,
+        request: LookupRequest,
+        mut cancel: Option<oneshot::Receiver<()>>,
+    ) -> io::Result<LookupResult> {
+        let occurrence = request.kind.is_occurrence();
+        let preview = request.is_occurrence_preview();
         let source = request.source;
+        if occurrence && (cancel.is_none() || source.text.byte_len() > occurrences::MAX_BYTES) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid occurrence request",
+            ));
+        }
         let server = self.server_for(&source.path).await?;
         let (method, _, binding) = lookup_protocol(request.kind);
-        if !server.lookups.contains(&request.kind) {
+        let capability = if occurrence {
+            LookupKind::References
+        } else {
+            request.kind
+        };
+        if !server.lookups.contains(&capability) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("language server does not support {binding}"),
             ));
         }
-        if server.indexing {
-            server.connection.ready().await?;
+        if server.indexing && !preview {
+            if let Some(cancel) = &mut cancel {
+                tokio::select! {
+                    biased;
+                    _ = cancel => return Err(occurrences::canceled()),
+                    result = server.connection.ready() => result?,
+                }
+            } else {
+                server.connection.ready().await?;
+            }
             server.indexing = false;
         }
         if !server.serves(&source.path) {
@@ -470,12 +529,40 @@ impl Client {
                 "source is too large to sync",
             ));
         }
-        let wanted = server.bounded_sources(&sources).await;
-        server.sync(wanted.into_iter()).await?;
+        if !preview {
+            let wanted = server.bounded_sources(&sources).await;
+            if let Some(cancel) = &mut cancel {
+                if cancel.try_recv().is_ok() {
+                    return Err(occurrences::canceled());
+                }
+                // Do not cancel a partially written sync frame on input.
+                timeout(Duration::from_secs(2), server.sync(wanted.into_iter())).await??;
+            } else {
+                server.sync(wanted.into_iter()).await?;
+            }
+        }
         let encoding = server.encoding;
         let mut params = json!({"textDocument": {"uri": uri}});
         if request.kind != LookupKind::Symbols {
             params["position"] = encoding.position(&sources[0].text, request.cursor);
+        }
+        if occurrence {
+            params["context"] = json!({"includeDeclaration": true});
+            let mut cancel = cancel.expect("occurrence lookups have a cancellation receiver");
+            let wait = if preview {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(2)
+            };
+            let reply =
+                occurrences::request(&mut server.connection, method, params, &mut cancel, wait)
+                    .await?;
+            return tokio::task::spawn_blocking(move || {
+                occurrences::ring(&sources[0], &uri, encoding, request.cursor, reply)
+                    .map(LookupResult::OccurrenceRing)
+            })
+            .await
+            .map_err(io::Error::other)?;
         }
         if request.kind == LookupKind::References {
             params["context"] = json!({"includeDeclaration": false});
@@ -576,6 +663,11 @@ fn lookup_protocol(kind: LookupKind) -> (&'static str, &'static str, &'static st
         LookupKind::Hover => ("textDocument/hover", "hoverProvider", "K"),
         LookupKind::Definition => ("textDocument/definition", "definitionProvider", "gd"),
         LookupKind::References => ("textDocument/references", "referencesProvider", "grr"),
+        LookupKind::OccurrencePreview | LookupKind::Occurrences { .. } => (
+            "textDocument/references",
+            "referencesProvider",
+            "Ctrl-n/Ctrl-p",
+        ),
         LookupKind::Implementations => (
             "textDocument/implementation",
             "implementationProvider",

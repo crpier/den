@@ -988,7 +988,7 @@ fn one_status_line_reports_only_the_focused_document_in_nested_splits() {
     terminal.draw(|f| terminal_ui::render(f, &mut w)).unwrap();
     let row = status(&terminal);
     assert!(
-        row.contains("NORMAL") && row.contains("right.txt [+]  2:1"),
+        row.contains("NORMAL") && row.contains("right.txt [+]") && row.ends_with("2:1"),
         "{row}"
     );
     let buffer = terminal.backend().buffer();
@@ -1001,7 +1001,7 @@ fn one_status_line_reports_only_the_focused_document_in_nested_splits() {
     terminal.draw(|f| terminal_ui::render(f, &mut w)).unwrap();
     let row = status(&terminal);
     assert!(
-        row.contains("COMMAND") && row.contains("[No Name]  1:1"),
+        row.contains("COMMAND") && row.contains("[No Name]") && row.ends_with("1:1"),
         "{row}"
     );
     assert!(!row.contains("right.txt") && !row.contains("[+]"), "{row}");

@@ -75,6 +75,10 @@ pub(super) enum Target {
     Grep(grep::Hit),
     Pinned(Arc<quickfix::FileLocation>),
     Lookup(crate::lsp::LookupTarget),
+    Nest {
+        source: Option<u64>,
+        choice: super::nest::NestChoice,
+    },
     MarkdownHeading {
         origin: super::lookups::Origin,
         offset: usize,
@@ -87,6 +91,7 @@ impl Target {
             Self::Grep(hit) => Some([hit.path_label(), hit.text()]),
             Self::Lookup(hit) => Some([&hit.label, hit.text()]),
             Self::Pinned(location) => Some([label, &location.text]),
+            Self::Nest { choice, .. } => Some([label, &choice.detail]),
             Self::ChangedPath { status, .. } => Some([label, status]),
             Self::Diagnostic { detail, .. } | Self::Keybinding(_, detail) => Some([label, detail]),
             _ => None,
@@ -117,6 +122,9 @@ enum Source {
     LiveGrep,
     Lookup(LookupKind),
     MarkdownHeadings,
+    NestSessions,
+    NestBranches,
+    NestFork,
 }
 
 impl Source {
@@ -141,7 +149,10 @@ impl Source {
             | Self::Keybindings
             | Self::Projects
             | Self::Quickfix
-            | Self::MarkdownHeadings => false,
+            | Self::MarkdownHeadings
+            | Self::NestSessions
+            | Self::NestBranches
+            | Self::NestFork => false,
         }
     }
 }
@@ -254,14 +265,17 @@ pub struct Picker {
     live_whole_word: bool,
     display_root: Option<String>,
     preview: preview::Selection,
+    row_syntax: preview::RowSyntax,
     keymap_scope: Option<KeymapScope>,
 }
 
 impl Picker {
+    const DEFAULT_FILTER: SearchMode = SearchMode::Fuzzy;
+
     fn new(source: Source) -> Self {
         Self {
             source,
-            mode: SearchMode::Exact,
+            mode: Self::DEFAULT_FILTER,
             queries: std::array::from_fn(|_| PromptEditor::new("", MAX_PATTERN_BYTES)),
             candidates: None,
             matches: Vec::new(),
@@ -280,6 +294,7 @@ impl Picker {
                 .ok()
                 .map(|path| format!("{}/", path.display())),
             preview: preview::Selection::default(),
+            row_syntax: preview::RowSyntax::default(),
             keymap_scope: None,
         }
     }
@@ -323,6 +338,33 @@ impl Picker {
         )
     }
 
+    pub(super) fn nest_choices(
+        source: Option<u64>,
+        fork: bool,
+        choices: Vec<super::nest::NestChoice>,
+    ) -> Self {
+        let current = choices
+            .iter()
+            .position(|choice| choice.current)
+            .unwrap_or_default();
+        let mut picker = Self::with_candidates(
+            match (source, fork) {
+                (None, _) => Source::NestSessions,
+                (Some(_), true) => Source::NestFork,
+                (Some(_), false) => Source::NestBranches,
+            },
+            choices
+                .into_iter()
+                .map(|choice| Candidate {
+                    label: choice.label.clone(),
+                    target: Target::Nest { source, choice },
+                })
+                .collect(),
+        );
+        picker.selected = current;
+        picker
+    }
+
     pub fn title(&self) -> &'static str {
         match self.source {
             Source::Git => "Git files",
@@ -336,6 +378,9 @@ impl Picker {
             Source::Recent => "Recent files",
             Source::Projects => "Projects",
             Source::MarkdownHeadings => "Markdown headings",
+            Source::NestSessions => "Nest sessions",
+            Source::NestBranches => "Nest branches",
+            Source::NestFork => "Fork Nest · recent completed turns",
             Source::Bookmarks => "Project bookmarks",
             Source::Quickfix => "Quickfix",
             Source::Grep => "Project search",
@@ -377,15 +422,11 @@ impl Picker {
             _ => self.title().into(),
         }
     }
-    pub(crate) fn title_badge(&self) -> Option<&'static str> {
-        if self.mode != SearchMode::Exact {
-            return Some(self.mode.label());
-        }
-        match self.source {
-            Source::Filesystem | Source::Todos => Some("h"),
-            Source::Grep => Some("R"),
-            Source::LiveGrep => Some("󰐰"),
-            _ => None,
+    pub(crate) fn title_badge(&self) -> &'static str {
+        if self.is_live_grep() {
+            "󰐰"
+        } else {
+            self.mode.label()
         }
     }
     pub(crate) fn literal_match(&self) -> Option<&str> {
@@ -585,8 +626,15 @@ impl Picker {
     pub(crate) fn match_line(&self, row: usize) -> Option<&str> {
         Some(self.target(row)?.search_fields(self.label(row)?)?[1])
     }
-    pub(crate) fn set_results_visible(&mut self, visible: bool) {
-        self.results_visible = visible;
+    pub(crate) fn set_results_viewport(&mut self, start: usize, rows: usize) {
+        self.results_visible = rows != 0;
+        self.row_syntax.viewport = start..start.saturating_add(rows.min(64));
+    }
+
+    pub(crate) fn row_colors(&self, row: usize) -> &[crate::syntax::Span] {
+        self.matches
+            .get(row)
+            .map_or(&[], |&index| self.row_syntax.colors(index))
     }
 
     pub(crate) fn grep_location(&self, row: usize) -> Option<(&str, usize, usize)> {
@@ -665,6 +713,7 @@ impl Picker {
     fn refresh_live_grep(&mut self, scope: ProjectScope) -> Option<Effect> {
         self.cancel();
         self.preview.clear();
+        self.row_syntax = preview::RowSyntax::default();
         self.error = None;
         self.candidates = None;
         self.matches.clear();
@@ -1099,12 +1148,34 @@ impl Workspace {
         );
     }
 
-    fn project_scope(&self) -> ProjectScope {
-        match self
-            .project_root
+    fn scoped_project_root(&self) -> Option<&Path> {
+        self.project_root
             .as_deref()
             .or_else(|| self.explorer_root())
-        {
+    }
+
+    pub(super) fn git_project_directory(&self) -> Option<&Path> {
+        self.scoped_project_root()
+            .or_else(|| self.document.local_source_path().and_then(Path::parent))
+            .or(self.launch_directory.as_deref())
+    }
+
+    pub(crate) fn status_file_path(&self) -> Option<String> {
+        let path = self.document.local_source_path()?;
+        let root = self
+            .scoped_project_root()
+            .or_else(|| self.document.checkout_root())
+            .or(self.launch_directory.as_deref());
+        let home = std::env::var_os("HOME");
+        Some(crate::project_path::display(
+            path,
+            root,
+            home.as_deref().map(Path::new),
+        ))
+    }
+
+    fn project_scope(&self) -> ProjectScope {
+        match self.scoped_project_root() {
             Some(root) => ProjectScope::Explicit(root.to_path_buf()),
             None => ProjectScope::Automatic(
                 self.document
@@ -1128,7 +1199,6 @@ impl Workspace {
         });
         let effect = if let Some(query) = git_query {
             if !query.is_empty() {
-                picker.mode = SearchMode::Fuzzy;
                 *picker.query_editor_mut() = PromptEditor::new(query, MAX_PATTERN_BYTES);
             }
             Some(picker.request(Work::Discover(self.project_scope())))
@@ -1450,6 +1520,7 @@ impl Workspace {
                     | Target::Project(_)
                     | Target::Branch { .. }
                     | Target::MarkdownHeading { .. }
+                    | Target::Nest { .. }
             )
         )
     }
@@ -1473,7 +1544,11 @@ impl Workspace {
         if closes_window
             || picker.query_editor().dismisses(&input)
             || input == Input::Escape
-                && matches!(picker.source, Source::Lookup(kind) if kind != LookupKind::Definition)
+                && (matches!(picker.source, Source::Lookup(kind) if kind != LookupKind::Definition)
+                    || matches!(
+                        picker.source,
+                        Source::NestSessions | Source::NestBranches | Source::NestFork
+                    ))
         {
             self.picker = picker
                 .keymap_scope
@@ -1606,6 +1681,9 @@ impl Workspace {
                     | Source::Keybindings
                     | Source::Branches
                     | Source::MarkdownHeadings
+                    | Source::NestSessions
+                    | Source::NestBranches
+                    | Source::NestFork
             )
             && (input == Input::Control('s') || inserting && input == Input::Control('v'))
         {

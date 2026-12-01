@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix="den-pin-files-") as directory:
     session = Session(origin, rows=9, columns=80)
     try:
         session.wait_for(b"ORIGIN_KEEP")
-        session.send(b"iDIRTY \x1b[27usF")
+        session.send(b"iDIRTY \x1b[27usF\x14\x14")  # Exact highlights the space too.
         session.send(b"\x1b[200~pin target\x1b[201~")
         session.wait_for(b"mpin target\x1b")  # Styled match in the results, not the prompt.
         before = len(session.output)
@@ -222,7 +222,7 @@ for action, marker, opened in (
         try:
             session.wait_for(b"ORIGIN_KEEP")
             if b"\x17" in action:
-                session.send(b":vs\r")
+                session.send(b"\x17v")
             session.send(action + b"ddQ", drain=False)
             session.wait_for(marker)
             if action == b"10001gt":
@@ -549,7 +549,7 @@ with tempfile.TemporaryDirectory(prefix="den-smoke-") as directory:
         session.wait_for(b"NORMAL")
         session.send(b"sf")
         session.wait_for(b"Git Files")
-        session.send(b"\x14\x14^picked\\.rs$")
+        session.send(b"\x14^picked\\.rs$")
         session.wait_for(b"Regex")
         session.wait_for(b"picked.rs")
         session.output = b""
@@ -1157,8 +1157,10 @@ with tempfile.TemporaryDirectory(prefix="den-git-diff-") as directory:
         session.send(b" Edd:w\r", drain=False)
         session.wait_for(b"CHANGES")
         assert source.read_text() == "STAGED SOURCE\n"
+        offset = len(session.output)
         session.send(b"\x1b[108;5uj E/UNSAVED_\r")
-        session.wait_for(b"No matching tree row")  # This text exists in the comparison only.
+        # The terminal may reuse unchanged cells in the rest of the feedback.
+        session.wait_for(b"No matching ", since=offset)  # Only the comparison contains UNSAVED_.
         session.send(b"\x03/b.txt\r")
         assert b"TREE PAY" not in session.output  # Search selects a row, not a file.
         session.send(b"\r\x1b[108;5ugg0dd:w\r", drain=False)

@@ -71,6 +71,49 @@ fn rejected_insert_in_picker_does_not_accept_a_result_or_dismiss_on_first_escape
 }
 
 #[test]
+fn shortcut_coaching_runs_only_on_submitted_commands_and_preserves_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file.txt");
+    std::fs::write(&path, "abc").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+
+    keys(&mut w, ":write");
+    assert_eq!(w.take_shortcut_tip(), None);
+    keys(&mut w, "\x03");
+    assert_eq!(w.take_shortcut_tip(), None);
+    let Some(Effect::Save {
+        quit_after: false, ..
+    }) = keys(&mut w, ":write\n")
+    else {
+        panic!("the submitted command must still save");
+    };
+    assert_eq!(w.take_shortcut_tip(), Some("Tip: Ctrl-s saves the file"));
+    assert_eq!(w.take_shortcut_tip(), None);
+
+    for _ in 0..2 {
+        keys(&mut w, ":noh\n");
+        assert_eq!(
+            w.take_shortcut_tip(),
+            Some("Tip: Esc clears search highlights")
+        );
+    }
+    w.handle(Input::Escape);
+    assert_eq!(w.take_shortcut_tip(), None);
+}
+
+#[test]
+fn shortcut_coaching_does_not_replace_command_errors() {
+    let mut w = Workspace::new(Document::from_text("abc"));
+    assert!(keys(&mut w, ":w\n").is_none());
+    assert!(!w.message.is_empty());
+    assert_eq!(w.take_shortcut_tip(), None);
+    keys(&mut w, ":gitdiffall --invalid\n");
+    assert!(w.message.contains("Unknown Git diff option"));
+    assert_eq!(w.take_shortcut_tip(), None);
+    assert!(w.prompt().is_some());
+}
+
+#[test]
 fn command_completion_and_history_copy_are_undoable() {
     let mut w = Workspace::new(Document::from_text("keep"));
     keys(&mut w, ":tabne");
@@ -147,12 +190,21 @@ fn ambiguous_commands_need_a_choice_and_enter_never_accepts_a_completion() {
     keys(&mut w, ":nest");
     assert_eq!(
         w.prompt_suggestions().unwrap().rows,
-        ["nestnew", "nestprompt"]
+        [
+            "nestbranches",
+            "nestcancel",
+            "nestedit",
+            "nestfork",
+            "nestforkcancel",
+            "nestforkquote",
+            "nestforkretry",
+            "nestnew",
+            "nestprompt"
+        ]
     );
     assert!(w.handle(Input::Tab).is_none());
     assert_eq!(w.prompt().unwrap().text, "nest");
-    w.handle(Input::Down);
-    w.handle(Input::Down);
+    w.handle(Input::Up);
     assert_eq!(w.prompt().unwrap().text, "nest");
     assert!(w.handle(Input::Tab).is_none());
     assert_eq!(w.prompt().unwrap().text, "nestprompt");
@@ -177,6 +229,30 @@ fn command_completion_deduplicates_visible_history_and_respects_visual_context()
     let suggestions = w.prompt_suggestions().unwrap();
     assert_eq!(suggestions.rows, ["copylink"]);
     assert_eq!(suggestions.selected, Some(0));
+}
+
+#[test]
+fn command_history_omits_the_current_draft_but_keeps_longer_matches() {
+    let mut w = Workspace::new(Document::from_text("keep"));
+    w.restore_command_history(vec!["gitdiffall".into(), "gitdiffall --here".into()]);
+    keys(&mut w, ":gitdiffall");
+    let suggestions = w.prompt_suggestions().unwrap();
+    assert_eq!(suggestions.rows, ["gitdiffall --here"]);
+    assert_eq!(suggestions.selected, None);
+    assert!(!suggestions.is_completion(0));
+    w.handle(Input::Tab);
+    assert_eq!(w.prompt().unwrap().text, "gitdiffall");
+    w.handle(Input::Down);
+    w.handle(Input::Tab);
+    assert_eq!(w.prompt().unwrap().text, "gitdiffall --here");
+    assert!(w.prompt_suggestions().unwrap().rows.is_empty());
+    keys(&mut w, "\x03:  gitdiffall --here ");
+    assert!(w.prompt_suggestions().unwrap().rows.is_empty());
+    keys(&mut w, "\x03:");
+    assert_eq!(
+        w.prompt_suggestions().unwrap().rows,
+        ["gitdiffall", "gitdiffall --here"]
+    );
 }
 
 #[test]
@@ -315,12 +391,10 @@ fn picker_query_undo_and_redo_refilter_without_replacing_regex_query() {
     assert!(w.picker().unwrap().is_empty());
     let effect = keys(&mut w, "\x12");
     complete(&mut w, effect);
-    assert_eq!(w.picker().unwrap().filter_mode(), "Exact");
+    assert_eq!(w.picker().unwrap().filter_mode(), "Fuzzy");
     assert_eq!(w.picker().unwrap().len(), 1);
-    for _ in 0..2 {
-        let effect = w.handle(Input::Control('t'));
-        complete(&mut w, effect);
-    }
+    let effect = w.handle(Input::Control('t'));
+    complete(&mut w, effect);
     assert_eq!(w.picker().unwrap().filter_mode(), "Regex");
     assert_eq!(w.picker().unwrap().query(), "");
 }

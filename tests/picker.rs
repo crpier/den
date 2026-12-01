@@ -270,7 +270,6 @@ fn ranked_marks_keep_display_order_for_open_and_pin_even_when_filtered_out() {
         let mut w = Workspace::open(&origin).unwrap();
         let effect = keys(&mut w, ":files");
         complete(&mut w, effect);
-        input(&mut w, Input::Control('t'));
         input(&mut w, Input::Paste("foo".into()));
         assert_eq!(labels(&w), ["foo.txt", "aaafoo.txt"]);
         input(&mut w, Input::Tab);
@@ -668,7 +667,7 @@ fn git_index_and_visible_untracked_files_use_one_snapshot_and_open_original_path
     assert!(!names.contains(&"skip.tmp"));
     fs::write(root.join("late.py"), "not in snapshot").unwrap();
 
-    input(&mut w, Input::Control('t'));
+    assert_eq!(w.picker().unwrap().filter_mode(), "Fuzzy");
     input(&mut w, Input::Paste(".py$ !hidden".into()));
     assert_eq!(labels(&w), ["new.py"]);
     input(&mut w, Input::Control('r'));
@@ -708,7 +707,7 @@ fn git_index_and_visible_untracked_files_use_one_snapshot_and_open_original_path
     let effect = keys(&mut w, ":files");
     complete(&mut w, effect);
     assert!(labels(&w).contains(&"late.py"));
-    assert_eq!(w.picker().unwrap().filter_mode(), "Exact");
+    assert_eq!(w.picker().unwrap().filter_mode(), "Fuzzy");
     assert!(w.picker().unwrap().query().is_empty());
     input(&mut w, Input::Paste("src/main.rs".into()));
     fs::remove_file(root.join("src/main.rs")).unwrap();
@@ -731,6 +730,9 @@ fn exact_picker_filter_is_literal_and_uses_smart_case_with_an_override() {
     let mut w = Workspace::open(&origin).unwrap();
     let effect = keys(&mut w, ":files");
     complete(&mut w, effect);
+    input(&mut w, Input::Control('t'));
+    input(&mut w, Input::Control('t'));
+    assert_eq!(w.picker().unwrap().filter_mode(), "Exact");
     input(&mut w, Input::Paste("foo.bar".into()));
     assert_eq!(labels(&w), ["foo.bar", "prefix_Foo.bar.txt"]);
     input(&mut w, Input::Control('u'));
@@ -809,8 +811,8 @@ fn picker_query_editing_refilters_only_on_text_changes_and_restores_each_cursor(
     assert!(w.handle(Input::Control('a')).is_none());
     assert_eq!(labels(&w).len(), 1);
     input(&mut w, Input::Control('t'));
-    input(&mut w, Input::Control('t'));
     input(&mut w, Input::Paste("Name$".into()));
+    input(&mut w, Input::Control('t'));
     input(&mut w, Input::Control('t'));
     assert_eq!(w.picker().unwrap().query(), "Name ");
     assert_eq!(w.picker().unwrap().query_cursor(), 0);
@@ -839,10 +841,7 @@ fn neovim_picker_keys_open_or_seed_the_existing_pickers() {
             input(&mut w, Input::Char(c));
         }
         assert_eq!(w.picker().unwrap().query(), query);
-        assert_eq!(
-            w.picker().unwrap().filter_mode(),
-            if query.is_empty() { "Exact" } else { "Fuzzy" }
-        );
+        assert_eq!(w.picker().unwrap().filter_mode(), "Fuzzy");
         assert_eq!(labels(&w), expected);
         w.handle(Input::Control('c'));
     }
@@ -1054,12 +1053,12 @@ fn picker_query_mode_appears_only_in_the_bottom_status_line() {
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
 
     for (key, mode, filter) in [
-        (None, "INSERT", "Exact"),
-        (Some(Input::Escape), "NORMAL", "Exact"),
-        (Some(Input::Char('v')), "VISUAL", "Exact"),
-        (Some(Input::Control('t')), "INSERT", "Fuzzy"),
+        (None, "INSERT", "Fuzzy"),
+        (Some(Input::Escape), "NORMAL", "Fuzzy"),
+        (Some(Input::Char('v')), "VISUAL", "Fuzzy"),
         (Some(Input::Control('t')), "INSERT", "Regex"),
-        (Some(Input::Control('t')), "VISUAL", "Exact"),
+        (Some(Input::Control('t')), "INSERT", "Exact"),
+        (Some(Input::Control('t')), "VISUAL", "Fuzzy"),
     ] {
         if let Some(key) = key {
             input(&mut w, key);
@@ -1071,13 +1070,50 @@ fn picker_query_mode_appears_only_in_the_bottom_status_line() {
         let row = |y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
         assert!(row(23).starts_with(&format!(" {mode} · {filter}  ")));
         assert_eq!(w.picker().unwrap().filter_mode(), filter);
-        assert_eq!((0..23).any(|y| row(y).contains("Regex")), filter == "Regex");
+        assert!((0..23).any(|y| row(y).contains(filter)));
         assert!((0..23).all(|y| {
             let text = row(y);
             ["NORMAL", "INSERT", "VISUAL"]
                 .iter()
                 .all(|mode| !text.contains(mode))
         }));
+    }
+}
+
+#[test]
+fn file_picker_shows_every_filter_mode_even_without_room_for_a_badge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file.txt");
+    fs::write(&path, "text\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    input(&mut w, Input::Char('s'));
+    input(&mut w, Input::Char('F'));
+    let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    for mode in ["Fuzzy", "Regex", "Exact"] {
+        terminal.backend_mut().resize(80, 14);
+        terminal
+            .draw(|frame| terminal_ui::render(frame, &mut w))
+            .unwrap();
+        let title = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(80)
+            .take(13)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .find(|row| row.contains("Files"))
+            .unwrap();
+        assert!(title.contains(mode), "{title}");
+
+        terminal.backend_mut().resize(14, 4);
+        terminal
+            .draw(|frame| terminal_ui::render(frame, &mut w))
+            .unwrap();
+        let status: String = (0..14)
+            .map(|x| terminal.backend().buffer()[(x, 3)].symbol())
+            .collect();
+        assert!(status.contains(mode) && status.ends_with("1:1"), "{status}");
+        input(&mut w, Input::Control('t'));
     }
 }
 

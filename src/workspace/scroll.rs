@@ -235,7 +235,7 @@ impl Workspace {
 }
 
 /// Neovim's get_scroll_overlap reduced to one screen row per document line.
-fn page_stride(top: usize, height: usize, lines: usize, down: bool) -> usize {
+pub(super) fn page_stride(top: usize, height: usize, lines: usize, down: bool) -> usize {
     let available = if down {
         if top + height >= lines { 0 } else { height + 1 }
     } else if top == 0 {

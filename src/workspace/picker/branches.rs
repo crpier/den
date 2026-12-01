@@ -122,7 +122,7 @@ impl Workspace {
         root: &Path,
         name: &str,
     ) -> Option<Effect> {
-        if self.has_unsaved_or_saving_buffers() || self.staging_git_hunk() {
+        if self.has_unsaved_or_saving_buffers() || self.git_staging() {
             self.message =
                 "Save or discard unsaved edits and let Git staging finish before switching".into();
             return None;

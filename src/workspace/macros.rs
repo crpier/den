@@ -70,7 +70,9 @@ impl Macros {
             | Command::FormatDocument
             | Command::GitStage
             | Command::GitStageAll
+            | Command::GitStageProject
             | Command::GitBlame { .. }
+            | Command::GitBlameFile
             | Command::GitReset
             | Command::GitResetAll
             | Command::PickQuickfix

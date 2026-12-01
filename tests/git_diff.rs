@@ -372,7 +372,7 @@ async fn repo_tree_matches_unstaged_scope_and_directional_focus_selects_in_place
     let mut w = Workspace::open(&root.join("src/other.txt")).unwrap();
     keys(&mut w, "iUNSAVED_\x1b");
     open_file(&mut w, &root.join("staged-only.txt"));
-    diff(&mut w, ":gitdiffall\n").await;
+    diff(&mut w, " gd").await;
     let pane = w.active_pane();
     let screen = frame(&mut w, 139, 20);
     assert!(
@@ -401,21 +401,38 @@ async fn repo_tree_matches_unstaged_scope_and_directional_focus_selects_in_place
     w.handle(Input::Control('h'));
     keys(&mut w, "G");
     diff(&mut w, "\n").await;
-    assert!(frame(&mut w, 139, 20).contains("UNSAVED_other_original"));
+    let (screen, caret) = frame_with_cursor(&mut w, 139, 20);
+    assert!(screen.contains("UNSAVED_other_original"));
+    assert!(caret.x > 34, "opening a file should focus the comparison");
+    w.handle(Input::Control('h'));
     keys(&mut w, "gg");
     diff(&mut w, "\n").await;
     let screen = frame(&mut w, 139, 20);
     assert!(screen.contains("Working tree · deleted.txt") && screen.contains("deleted original"));
+    assert!(
+        keys(&mut w, "\n").is_none(),
+        "Enter belongs to the read-only comparison, not the tree"
+    );
     assert!(screen.contains('╱'));
     assert_eq!(w.active_pane(), pane);
     assert_eq!(w.tab_count(), 2);
     assert!(w.document.path().is_none());
     assert!(!root.join("deleted.txt").exists());
+    w.handle(Input::Control('h'));
     keys(&mut w, "j");
+    let pending = request(&mut w, "\n");
+    assert!(frame_with_cursor(&mut w, 139, 20).1.x < 34);
+    w.handle(Input::Escape);
+    w.finish_git_diff(pending.run().await);
+    assert!(w.document.path().is_none());
+    assert!(frame_with_cursor(&mut w, 139, 20).1.x < 34);
     diff(&mut w, "\n").await;
     assert_eq!(w.document.path(), Some(root.join("new.txt").as_path()));
-    assert!(frame(&mut w, 90, 20).contains("new untracked"));
+    let (screen, caret) = frame_with_cursor(&mut w, 139, 20);
+    assert!(screen.contains("new untracked"));
+    assert!(caret.x > 34);
     fs::remove_file(root.join("new.txt")).unwrap();
+    w.handle(Input::Control('h'));
     diff(&mut w, ":e\n").await;
     assert!(
         frame(&mut w, 139, 20).contains("new untracked"),
@@ -425,6 +442,229 @@ async fn repo_tree_matches_unstaged_scope_and_directional_focus_selects_in_place
         !root.join("new.txt").exists(),
         "viewing must not recreate a file"
     );
+}
+
+#[tokio::test]
+async fn changes_tree_keys_do_not_act_on_the_comparison_buffer() {
+    let (_dir, root) = fixture();
+    let current = root.join("src/price.txt");
+    fs::write(&current, "other.txt\n").unwrap();
+    fs::write(root.join("another.txt"), "another\n").unwrap();
+    let mut w = Workspace::open(&current).unwrap();
+    diff(&mut w, ":gitdiffall --here\n").await;
+    frame(&mut w, 139, 20);
+    let check = |w: &mut Workspace, name: &str| {
+        let (screen, caret) = frame_with_cursor(w, 139, 20);
+        assert!(caret.x < 34);
+        assert!(screen.lines().nth(caret.y as usize).unwrap().contains(name));
+    };
+    assert!(keys(&mut w, "gggF").is_none());
+    check(&mut w, "another.txt");
+    assert!(keys(&mut w, "gf").is_none());
+    check(&mut w, "price.txt");
+    for input in ["]q", "gqdd"] {
+        assert!(keys(&mut w, input).is_none());
+        assert_eq!(w.document.snapshot().to_string(), "other.txt\n");
+        check(&mut w, "price.txt");
+    }
+}
+
+#[tokio::test]
+async fn changes_tree_counts_and_page_sizes_move_only_its_caret() {
+    let (_dir, root) = fixture();
+    for i in 1..=40 {
+        fs::write(root.join(format!("row-{i:02}.txt")), "new\n").unwrap();
+    }
+    let mut w = Workspace::open(&root.join("row-01.txt")).unwrap();
+    diff(&mut w, ":gitdiffall\n").await;
+    let check = |w: &mut Workspace, row: usize| {
+        let (screen, caret) = frame_with_cursor(w, 139, 12);
+        assert!(caret.x < 34);
+        assert!(
+            screen
+                .lines()
+                .nth(caret.y as usize)
+                .unwrap()
+                .contains(&format!("row-{row:02}.txt"))
+        );
+    };
+    check(&mut w, 1);
+    let document = w.active_document_id();
+    keys(&mut w, "2G");
+    check(&mut w, 2);
+    keys(&mut w, "3");
+    w.handle(Input::Control('d'));
+    check(&mut w, 5);
+    w.handle(Input::Control('u'));
+    check(&mut w, 2);
+    w.layout_panes(139, 5);
+    check(&mut w, 2);
+    w.handle(Input::Control('d'));
+    check(&mut w, 6);
+    keys(&mut w, "gg2");
+    w.handle(Input::Control('f'));
+    check(&mut w, 15);
+    assert_eq!(w.active_document_id(), document);
+}
+
+#[tokio::test]
+async fn changes_tree_enter_cannot_land_after_the_rows_are_hidden() {
+    let (_dir, root) = fixture();
+    let current = root.join("src/price.txt");
+    fs::write(root.join("added.txt"), "added\n").unwrap();
+    let mut w = Workspace::open(&current).unwrap();
+    keys(&mut w, "i!\x1b");
+    diff(&mut w, ":gitdiffall --here\n").await;
+    for (width, height) in [(23, 18), (139, 1)] {
+        w.layout_panes(139, 18);
+        keys(&mut w, "gg");
+        let pending = request(&mut w, "\n");
+        w.layout_panes(width, height);
+        w.finish_git_diff(pending.run().await);
+        assert_eq!(w.document.path(), Some(current.as_path()));
+        assert!(frame_with_cursor(&mut w, 139, 20).1.x < 34);
+    }
+    diff(&mut w, "\n").await;
+    assert_eq!(w.document.path(), Some(root.join("added.txt").as_path()));
+    assert!(frame_with_cursor(&mut w, 139, 20).1.x > 34);
+}
+
+#[tokio::test]
+async fn changes_tree_reload_rescans_without_switching_the_comparison() {
+    for options in [":gitdiffall --here\n", ":gitdiff --here --tree\n"] {
+        let (_dir, root) = fixture();
+        let current = root.join("src/price.txt");
+        fs::write(&current, "working change\n").unwrap();
+        fs::write(root.join("another.txt"), "another\n").unwrap();
+        let mut w = Workspace::open(&current).unwrap();
+        diff(&mut w, options).await;
+        frame(&mut w, 139, 20);
+        if options.contains("--tree") {
+            w.handle(Input::Control('h'));
+        }
+        keys(&mut w, "/another\n");
+        let (screen, caret) = frame_with_cursor(&mut w, 139, 20);
+        assert!(
+            screen
+                .lines()
+                .nth(caret.y as usize)
+                .unwrap()
+                .contains("another.txt")
+        );
+        let id = w.active_document_id();
+        git(&root, &["add", "src/price.txt"]);
+        fs::write(root.join("new.txt"), "new\n").unwrap();
+        let reload = request(&mut w, ":e\n");
+        assert!(w.diff_tree_loading());
+        assert!(keys(&mut w, "dd").is_none());
+        w.finish_git_diff(reload.run().await);
+        assert!(w.message.contains("current file is no longer listed"));
+        let (screen, caret) = frame_with_cursor(&mut w, 139, 20);
+        assert!(caret.x < 34);
+        assert!(
+            screen
+                .lines()
+                .nth(caret.y as usize)
+                .unwrap()
+                .contains("another.txt")
+        );
+        assert!(screen.contains("new.txt"));
+        assert_eq!(w.active_document_id(), id);
+        assert_eq!(w.document.snapshot().to_string(), "working change\n");
+    }
+}
+
+#[tokio::test]
+async fn hierarchical_changes_reload_keeps_a_visible_directory_highlight() {
+    let (_dir, root) = fixture();
+    let current = root.join("src/price.txt");
+    let mut w = Workspace::open(&current).unwrap();
+    keys(&mut w, "i!\x1b");
+    diff(&mut w, ":gitdiff --here --tree\n").await;
+    frame(&mut w, 139, 20);
+    w.handle(Input::Control('h'));
+    keys(&mut w, "gg");
+    let check = |w: &mut Workspace| {
+        let (screen, caret) = frame_with_cursor(w, 139, 20);
+        assert!(caret.x < 34);
+        let row: String = screen
+            .lines()
+            .nth(caret.y as usize)
+            .unwrap()
+            .chars()
+            .take(34)
+            .collect();
+        assert!(row.contains("src") && !row.contains("price.txt"), "{row}");
+    };
+    check(&mut w);
+    diff(&mut w, ":e\n").await;
+    check(&mut w);
+    assert!(
+        keys(&mut w, "\n").is_none(),
+        "Enter toggles the directory without opening a file"
+    );
+    check(&mut w);
+    assert_eq!(w.document.path(), Some(current.as_path()));
+}
+
+#[tokio::test]
+async fn hierarchical_changes_distinguishes_a_deleted_file_from_its_replacement_directory() {
+    let (_dir, root) = fixture();
+    let path = root.join("swap");
+    fs::write(&path, "removed file\n").unwrap();
+    git(&root, &["add", "swap"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "tracked swap",
+        ],
+    );
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("nested.txt"), "new nested file\n").unwrap();
+    let current = root.join("src/price.txt");
+    let mut w = Workspace::open(&current).unwrap();
+    keys(&mut w, "i!\x1b");
+    diff(&mut w, ":gitdiff --here --tree\n").await;
+    frame(&mut w, 139, 20);
+    w.handle(Input::Control('h'));
+    let caret_row = |w: &mut Workspace| -> String {
+        let (screen, caret) = frame_with_cursor(w, 139, 20);
+        assert!(caret.x < 34);
+        screen
+            .lines()
+            .nth(caret.y as usize)
+            .unwrap()
+            .chars()
+            .take(34)
+            .collect()
+    };
+    keys(&mut w, "/swap\n");
+    if caret_row(&mut w).contains('-') {
+        keys(&mut w, "n");
+    }
+    let directory = caret_row(&mut w);
+    assert!(
+        directory.contains("swap") && !directory.contains('-'),
+        "{directory}"
+    );
+    keys(&mut w, "/unmatched\x1b");
+    w.handle(Input::Control('c'));
+    assert_eq!(caret_row(&mut w), directory);
+    diff(&mut w, ":e\n").await;
+    assert_eq!(caret_row(&mut w), directory);
+    assert!(keys(&mut w, "\n").is_none());
+    assert!(frame(&mut w, 139, 20).contains("nested.txt"));
+    assert!(!caret_row(&mut w).contains('-'));
+    assert_eq!(w.document.path(), Some(current.as_path()));
 }
 
 #[tokio::test]
@@ -624,6 +864,47 @@ async fn gitdiffrefresh_can_fill_an_empty_view_and_an_empty_sidebar_can_be_shown
     assert!(frame(&mut w, 139, 20).contains("No file selected"));
     diff(&mut w, "]f").await;
     assert_eq!(w.document.path(), Some(added.as_path()));
+}
+
+#[tokio::test]
+async fn space_e_uses_changes_from_any_editor_split_in_the_diff_tab() {
+    let (_dir, root) = fixture();
+    let path = root.join("src/price.txt");
+    fs::write(&path, "saved change\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    let editor = w.active_pane();
+    diff(&mut w, ":gitdiffall --no-tree\n").await;
+    let comparison = w.active_pane();
+    frame(&mut w, 180, 20);
+    assert!(keys(&mut w, ":vsplit\n").is_none());
+    let split = w.active_pane();
+    assert_ne!(split, comparison);
+    assert_eq!(w.pane_count(), 2);
+    assert!(keys(&mut w, ":exploreleft\n").is_none());
+    assert!(w.message.contains("another tab"));
+    assert_eq!(w.active_pane(), split);
+
+    let pending = request(&mut w, " e");
+    assert_eq!(w.active_pane(), comparison);
+    w.handle(Input::Escape);
+    w.finish_git_diff(pending.run().await);
+    assert!(!frame(&mut w, 180, 20).contains("Changes"));
+    diff(&mut w, " e").await;
+    assert!(frame(&mut w, 180, 20).contains("Changes"));
+    assert_eq!(w.pane_count(), 2);
+    let left = frame_with_cursor(&mut w, 180, 20).1;
+    w.handle(Input::Control('l'));
+    assert!(frame_with_cursor(&mut w, 180, 20).1.x > left.x);
+    assert!(keys(&mut w, " e").is_none());
+    assert_eq!(frame_with_cursor(&mut w, 180, 20).1, left);
+
+    keys(&mut w, "gT");
+    assert_eq!(w.active_pane(), editor);
+    let Some(Effect::Explorer(open)) = keys(&mut w, " e") else {
+        panic!("expected the project explorer in the ordinary tab");
+    };
+    w.finish_explorer(open.run().await);
+    assert_eq!(w.pane_count(), 2);
 }
 
 #[tokio::test]

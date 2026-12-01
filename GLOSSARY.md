@@ -79,6 +79,20 @@ _Avoid_: Terminal Normal (as a separate mode name), scrollback mode
 **Outer terminal**:
 The terminal application that hosts Den's terminal frontend, such as Ghostty. It is distinct from the embedded emulator that maintains each terminal session's screen and scrollback.
 
+### Nest
+
+**Nest session**:
+A root conversation and its forks. `:nest` browses sessions; it does not change the attached branch until a choice is accepted.
+
+**Nest branch**:
+One conversation in a Nest session, identified by its stable ID. A Den instance attaches to one branch at a time; sends, steers, and draft/queue commands address that branch. A branch is not a Git branch.
+
+**Fork**:
+A new Nest branch that inherits conversation history through a chosen boundary. It shares the source checkout and does not restore files.
+
+**Draft**:
+Unsent, editable prompt text owned by one Nest branch. A **Visual annotation** is an editable snapshot of selected text inserted into a draft, not a submission or a live reference.
+
 ### Workspace and editing
 
 **Frontend**:
@@ -95,6 +109,10 @@ A deliberate departure from one document location to another, as distinct from r
 **Jumplist**:
 The sequence of buffer locations a window can revisit by going backward and forward through jumps.
 _Avoid_: Undo history (which records text changes)
+
+**Symbol occurrence**:
+A location in the current buffer that language tooling identifies as the same symbol as the one at the caret. In Rust, the validated occurrences form the `Ctrl-n` / `Ctrl-p` cycle and are the only locations eligible for idle occurrence highlighting.
+_Avoid_: Text match (which need not refer to the same symbol)
 
 **Symbol breadcrumbs**:
 The trail of enclosing code symbols at a **Window**’s caret, from the outermost scope to the innermost. It describes the current location, not the path through files or past jumps.

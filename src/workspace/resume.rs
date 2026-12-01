@@ -1,5 +1,6 @@
 //! Explicit project bookmarks and bounded discovery of projects to resume.
 use super::Workspace;
+use crate::project_path::{checkout, git_marker};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,18 +36,6 @@ pub(super) struct Bookmarks {
 pub(super) enum BookmarkEdit {
     Remove,
     Move(isize),
-}
-
-fn git_marker(dir: &Path) -> bool {
-    let marker = dir.join(".git");
-    marker.is_dir() || marker.is_file()
-}
-
-pub(super) fn checkout(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors()
-        .take(128)
-        .find(|dir| git_marker(dir))
-        .map(Path::to_owned)
 }
 
 impl Workspace {

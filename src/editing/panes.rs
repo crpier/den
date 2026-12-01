@@ -32,16 +32,24 @@ pub struct GitDiffOptions {
 }
 
 impl GitDiffOptions {
+    pub(super) fn new(all: bool) -> Self {
+        Self {
+            all,
+            here: false,
+            tree: all,
+            columns: DiffColumns::Auto,
+        }
+    }
+
     pub(super) fn parse(all: bool, flags: &str) -> Result<Self, String> {
-        let mut here = false;
+        let mut options = Self::new(all);
         let mut tree = None;
-        let mut columns = DiffColumns::Auto;
         for flag in flags.split_whitespace() {
             match flag {
-                "--here" => here = true,
+                "--here" => options.here = true,
                 "--tree" | "--no-tree" if tree.is_none() => tree = Some(flag == "--tree"),
-                "--unified" | "--side-by-side" if columns == DiffColumns::Auto => {
-                    columns = if flag == "--unified" {
+                "--unified" | "--side-by-side" if options.columns == DiffColumns::Auto => {
+                    options.columns = if flag == "--unified" {
                         DiffColumns::Unified
                     } else {
                         DiffColumns::SideBySide
@@ -53,12 +61,8 @@ impl GitDiffOptions {
                 _ => return Err(format!("Unknown Git diff option: {flag}")),
             }
         }
-        Ok(Self {
-            all,
-            here,
-            tree: tree.unwrap_or(all),
-            columns,
-        })
+        options.tree = tree.unwrap_or(options.tree);
+        Ok(options)
     }
 }
 
@@ -94,7 +98,9 @@ pub enum PaneCommand {
     Explorer {
         left: bool,
     },
-    ContextExplorer,
+    ContextExplorer {
+        left: bool,
+    },
     FollowFile {
         with_line: bool,
         count: usize,
@@ -128,6 +134,14 @@ pub enum NestCommand {
     Attach(u64),
     Create(Option<PathBuf>),
     Prompt,
+    Edit(u64),
+    Cancel(u64),
+    Branches,
+    Fork,
+    ForkCancel,
+    ForkRetry,
+    ForkQuote,
+    Annotate { fork: bool },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -188,6 +202,20 @@ impl PaneCommand {
                 )));
             }
             "nestprompt" if arg.is_empty() => return Some(Self::Nest(NestCommand::Prompt)),
+            "nestbranches" if arg.is_empty() => return Some(Self::Nest(NestCommand::Branches)),
+            "nestfork" if arg.is_empty() => return Some(Self::Nest(NestCommand::Fork)),
+            "nestforkcancel" if arg.is_empty() => return Some(Self::Nest(NestCommand::ForkCancel)),
+            "nestforkretry" if arg.is_empty() => return Some(Self::Nest(NestCommand::ForkRetry)),
+            "nestforkquote" if arg.is_empty() => return Some(Self::Nest(NestCommand::ForkQuote)),
+            "nestedit" | "nestcancel" => {
+                return arg.parse().ok().map(|number| {
+                    Self::Nest(if name == "nestedit" {
+                        NestCommand::Edit(number)
+                    } else {
+                        NestCommand::Cancel(number)
+                    })
+                });
+            }
             "gitdiffrefresh" if arg.is_empty() => return Some(Self::RefreshDiffList),
             "diffbase" if arg.is_empty() => return Some(Self::DiffStage(DiffStage::Base)),
             "diffours" if arg.is_empty() => return Some(Self::DiffStage(DiffStage::Ours)),

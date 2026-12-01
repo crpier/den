@@ -13,11 +13,16 @@ mod usage_store;
 
 use den::{
     document::{Document, is_web_url},
-    editing::Input,
+    editing::{
+        Command, Input,
+        panes::{NestCommand, PaneCommand},
+    },
     syntax::Syntax,
     terminal_ui::{self, FrontendEvent, TerminalSession},
     theme::Theme,
-    workspace::{Effect, OpenDocument, OpenedDocument, SearchWorker, Workspace},
+    workspace::{
+        Effect, NestReply, NestRequest, OpenDocument, OpenedDocument, SearchWorker, Workspace,
+    },
 };
 use lsp_runtime::LspRuntime;
 use std::{
@@ -36,6 +41,12 @@ fn spawn_open(request: OpenDocument, tx: mpsc::Sender<OpenedDocument>) {
     tokio::spawn(async move {
         let opened = request.load(history_dir()).await;
         let _ = tx.send(opened).await;
+    });
+}
+
+fn spawn_nest(request: NestRequest, tx: mpsc::Sender<NestReply>) {
+    tokio::spawn(async move {
+        let _ = tx.send(request.run().await).await;
     });
 }
 
@@ -131,9 +142,10 @@ async fn run() -> io::Result<()> {
         || first.as_deref() == Some(std::ffi::OsStr::new("-h"))
     {
         println!(
-            "Den — modal text editor\n\nUsage: den [--theme PATH] [FILE | URL | --last-file]\n\n\
+            "Den — modal text editor\n\nUsage: den [--theme PATH] [FILE | URL | --last-file | --agent]\n\n\
              URL: open an HTTP(S) document read-only, without writing a local copy\n\
-             --last-file: reopen the most recent available file from Den's history\n\n\
+             --last-file: reopen the most recent available file from Den's history\n\
+             --agent: create a Nest conversation for the current Git checkout (requires a running Nest daemon)\n\n\
              Config: ~/.config/den/config.toml (or under $XDG_CONFIG_HOME); terminal shells default to fish, then bash\n\
              Theme: Catppuccin Macchiato by default; override with ~/.config/den/theme.json or --theme PATH\n\n\
              Normal: h/j/k/l, 0/^/$, gg/G, w/b/e, W/B/E, f/F/t/T, d/c/y, p/P, r, J, .\n\
@@ -184,6 +196,7 @@ async fn run() -> io::Result<()> {
     let mut theme_path = None;
     let mut path = None;
     let mut last_file = false;
+    let mut agent = false;
     let mut options = true;
     while let Some(arg) = args.next() {
         if options && arg == "--" {
@@ -200,11 +213,20 @@ async fn run() -> io::Result<()> {
             if std::mem::replace(&mut last_file, true) {
                 return Err(io::Error::other("expected at most one --last-file"));
             }
+        } else if options && arg == "--agent" {
+            if std::mem::replace(&mut agent, true) {
+                return Err(io::Error::other("expected at most one --agent"));
+            }
         } else if path.replace(PathBuf::from(arg)).is_some() {
             return Err(io::Error::other(
                 "expected at most one file or URL; see --help",
             ));
         }
+    }
+    if agent && (last_file || path.is_some()) {
+        return Err(io::Error::other(
+            "--agent cannot be combined with a file, URL, or --last-file",
+        ));
     }
     if last_file && path.is_some() {
         return Err(io::Error::other(
@@ -367,6 +389,12 @@ async fn run() -> io::Result<()> {
     let mut last_checked = None;
     let mut file_tick = tokio::time::interval(Duration::from_secs(1));
     file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    if agent
+        && let Some(Effect::Nest(request)) =
+            workspace.execute(Command::Pane(PaneCommand::Nest(NestCommand::Create(None))))
+    {
+        spawn_nest(request, nest_tx.clone());
+    }
     let result: io::Result<()> = async {
         loop {
             if picker_reply.as_ref().is_some_and(|reply| !workspace.guarded_open_reply(reply)) {
@@ -409,6 +437,7 @@ async fn run() -> io::Result<()> {
             }
             if !picker_preview_running
                 && let Some(request) = queued_picker_preview.take().filter(|request| !request.canceled())
+                    .or_else(|| workspace.next_picker_rows())
             {
                 // A preview may be held on the same file as a canceled open.
                 // The single read-only thread should not delay runtime shutdown.
@@ -596,8 +625,7 @@ async fn run() -> io::Result<()> {
                 }
                 _ = file_tick.tick() => {
                     if let Some(request) = workspace.next_nest_update(Instant::now()) {
-                        let tx = nest_tx.clone();
-                        tokio::spawn(async move { let _ = tx.send(request.run().await).await; });
+                        spawn_nest(request, nest_tx.clone());
                     }
                     if !check_pending && let Some((id, request)) = workspace.next_file_check(last_checked) {
                         last_checked = Some(id);
@@ -747,10 +775,7 @@ async fn run() -> io::Result<()> {
                                 workspace.guard_command_open();
                                 spawn_open(request, open_tx.clone());
                             }
-                            Effect::Nest(request) => {
-                                let tx = nest_tx.clone();
-                                tokio::spawn(async move { let _ = tx.send(request.run().await).await; });
-                            }
+                            Effect::Nest(request) => spawn_nest(request, nest_tx.clone()),
                             Effect::GitDiff(request) => {
                                 if let Some(previous) = diff_task.take() { previous.abort(); }
                                 let tx = diff_tx.clone();

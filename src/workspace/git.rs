@@ -6,6 +6,7 @@ mod read;
 pub(super) mod viewer;
 use super::{DocumentId, Effect, GitPreviewLine, PreviewContent, Workspace, subprocess};
 use crop::Rope;
+pub(crate) use read::{BlameTable, FullBlame};
 pub use read::{GitRead, GitReadResult};
 use std::{
     collections::VecDeque,
@@ -109,7 +110,14 @@ pub struct GitRefresh {
 
 pub struct GitRefreshResult(GitSnapshot, Option<Arc<GitChanges>>);
 
-pub struct GitStage {
+pub struct GitStage(StageWork);
+
+enum StageWork {
+    Patch(PatchStage),
+    Project(PathBuf),
+}
+
+struct PatchStage {
     path: PathBuf,
     text: Rope,
     index: IndexEntry,
@@ -118,6 +126,12 @@ pub struct GitStage {
 
 #[derive(Clone, Copy)]
 enum StageScope {
+    Patch(PatchScope),
+    Project,
+}
+
+#[derive(Clone, Copy)]
+enum PatchScope {
     Hunk,
     All,
 }
@@ -257,28 +271,41 @@ impl Workspace {
     }
 
     pub(super) fn stage_git_hunk(&mut self) -> Option<Effect> {
-        self.stage_git(StageScope::Hunk)
+        self.stage_git(PatchScope::Hunk)
     }
 
     pub(super) fn stage_all_git_hunks(&mut self) -> Option<Effect> {
-        self.stage_git(StageScope::All)
+        self.stage_git(PatchScope::All)
     }
 
-    fn stage_git(&mut self, scope: StageScope) -> Option<Effect> {
+    pub(super) fn stage_git_project(&mut self) -> Option<Effect> {
+        if self.any_saving_buffers() || self.git.staging.is_some() || self.switching_branch {
+            self.message = "Wait for the save or Git operation before staging".into();
+            return None;
+        }
+        let Some(directory) = self.git_project_directory().map(Path::to_owned) else {
+            self.message = "No project directory for Git staging".into();
+            return None;
+        };
+        self.message = "Staging project changes from disk…".into();
+        Some(self.start_git_stage(StageScope::Project, StageWork::Project(directory)))
+    }
+
+    fn stage_git(&mut self, scope: PatchScope) -> Option<Effect> {
         if self.saving || self.git.staging.is_some() || self.switching_branch {
             self.message = "Wait for the save or Git operation before staging".into();
             return None;
         }
         if self.document.is_dirty() {
             self.message = match scope {
-                StageScope::Hunk => "Save before staging a Git hunk",
-                StageScope::All => "Save before staging all buffer hunks",
+                PatchScope::Hunk => "Save before staging a Git hunk",
+                PatchScope::All => "Save before staging all buffer hunks",
             }
             .into();
             return None;
         }
         let (changes, selection) = match scope {
-            StageScope::Hunk => {
+            PatchScope::Hunk => {
                 let Some((changes, hunk)) = self.git_hunk() else {
                     self.message = "No Git hunk on this line".into();
                     return None;
@@ -288,7 +315,7 @@ impl Workspace {
                     StageSelection::Hunk(changes.patch[hunk.patch.clone()].to_vec()),
                 )
             }
-            StageScope::All => {
+            PatchScope::All => {
                 let Some(changes) = self
                     .git_changes(self.active_document_id())
                     .filter(|changes| !changes.hunks.is_empty())
@@ -299,18 +326,22 @@ impl Workspace {
                 (changes.as_ref(), StageSelection::All(changes.clone()))
             }
         };
-        let request = GitStage {
+        let patch = PatchStage {
             path: self.document.path()?.to_owned(),
             text: self.document.snapshot(),
             index: changes.index.clone(),
             selection,
         };
-        self.git.staging = Some(scope);
-        self.git.generation = self.git.generation.wrapping_add(1);
-        Some(Effect::GitStage(request))
+        Some(self.start_git_stage(StageScope::Patch(scope), StageWork::Patch(patch)))
     }
 
-    pub(super) fn staging_git_hunk(&self) -> bool {
+    fn start_git_stage(&mut self, scope: StageScope, work: StageWork) -> Effect {
+        self.git.staging = Some(scope);
+        self.git.generation = self.git.generation.wrapping_add(1);
+        Effect::GitStage(GitStage(work))
+    }
+
+    pub(super) fn git_staging(&self) -> bool {
         self.git.staging.is_some()
     }
 
@@ -320,16 +351,24 @@ impl Workspace {
     }
 
     pub fn finish_git_stage(&mut self, result: Result<(), String>) {
-        let scope = self.git.staging.take();
+        let Some(scope) = self.git.staging.take() else {
+            return;
+        };
         self.git.cached.clear();
         if result.is_ok() {
             self.invalidate_diff_baseline();
         }
         self.message = match (scope, result) {
-            (Some(StageScope::All), Ok(())) => "All buffer hunks staged".into(),
-            (Some(StageScope::All), Err(error)) => format!("Cannot stage buffer hunks: {error}"),
-            (_, Ok(())) => "Git hunk staged".into(),
-            (_, Err(error)) => format!("Cannot stage Git hunk: {error}"),
+            (StageScope::Project, Ok(())) => "Project changes staged from disk".into(),
+            (StageScope::Project, Err(error)) => format!("Cannot stage project changes: {error}"),
+            (StageScope::Patch(PatchScope::All), Ok(())) => "All buffer hunks staged".into(),
+            (StageScope::Patch(PatchScope::All), Err(error)) => {
+                format!("Cannot stage buffer hunks: {error}")
+            }
+            (StageScope::Patch(PatchScope::Hunk), Ok(())) => "Git hunk staged".into(),
+            (StageScope::Patch(PatchScope::Hunk), Err(error)) => {
+                format!("Cannot stage Git hunk: {error}")
+            }
         };
     }
 }
@@ -444,11 +483,28 @@ impl GitRefresh {
 
 impl GitStage {
     pub async fn run(self) -> Result<(), String> {
-        tokio::time::timeout(Duration::from_secs(5), self.stage())
-            .await
-            .map_err(|_| "Git timed out".to_owned())?
+        let budget = match &self.0 {
+            StageWork::Patch(_) => Duration::from_secs(5),
+            StageWork::Project(_) => Duration::from_secs(30),
+        };
+        tokio::time::timeout(budget, async {
+            match self.0 {
+                StageWork::Patch(patch) => patch.stage().await,
+                // With no pathspec Git stages from the whole worktree, even
+                // when the project directory is a subdirectory.
+                StageWork::Project(directory) => {
+                    checked_git(&directory, &["add", "--all"], None, 64 * 1024)
+                        .await
+                        .map(|_| ())
+                }
+            }
+        })
+        .await
+        .map_err(|_| "Git timed out".to_owned())?
     }
+}
 
+impl PatchStage {
     async fn stage(self) -> Result<(), String> {
         let (parent, name) = location(&self.path)?;
         let root = checked_git(parent, &["rev-parse", "--show-toplevel"], None, 16 * 1024).await?;
@@ -944,6 +1000,71 @@ mod tests {
             one_edit(b"first\r\nlast\r\n", insertion).unwrap(),
             b"first\r\ninserted\r\nlast\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn project_stage_uses_saved_files_across_the_worktree_and_leaves_unsaved_text_alone() {
+        use crate::editing::Input;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        let subdir = root.join("src");
+        std::fs::create_dir(&subdir).unwrap();
+        let focus = subdir.join("active.txt");
+        std::fs::write(&focus, "baseline\n").unwrap();
+        std::fs::write(root.join("removed.txt"), "remove me\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "*.ignored\n").unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "--all"]);
+        let baseline = String::from_utf8(git(&["write-tree"])).unwrap();
+        let staged = || git(&["diff", "--cached", "--name-status", baseline.trim()]);
+
+        std::fs::write(&focus, "saved change\n").unwrap();
+        std::fs::remove_file(root.join("removed.txt")).unwrap();
+        std::fs::write(root.join("new.txt"), "new file\n").unwrap();
+        std::fs::write(root.join("local.ignored"), "ignored\n").unwrap();
+        let mut workspace = Workspace::open(&focus).unwrap();
+        workspace.handle(Input::Char('i'));
+        workspace.handle(Input::Paste("unsaved ".into()));
+        workspace.handle(Input::Escape);
+        let stage = |workspace: &mut Workspace| {
+            assert!(workspace.handle(Input::Char(' ')).is_none());
+            assert!(workspace.handle(Input::Char('g')).is_none());
+            workspace.handle(Input::Char('a'))
+        };
+        let Some(Effect::GitStage(request)) = stage(&mut workspace) else {
+            panic!("expected a project stage request")
+        };
+        assert!(
+            stage(&mut workspace).is_none(),
+            "do not start a second Git writer"
+        );
+        assert!(staged().is_empty());
+        let result = request.run().await;
+        assert_eq!(result, Ok(()));
+        workspace.finish_git_stage(result);
+        assert_eq!(workspace.message, "Project changes staged from disk");
+        assert_eq!(staged(), b"A\tnew.txt\nD\tremoved.txt\nM\tsrc/active.txt\n");
+        assert_eq!(git(&["show", ":src/active.txt"]), b"saved change\n");
+        assert_eq!(std::fs::read(&focus).unwrap(), b"saved change\n");
+        assert_eq!(
+            workspace.document.snapshot().to_string(),
+            "unsaved saved change\n"
+        );
+        assert!(workspace.document.is_dirty());
     }
 
     #[tokio::test]

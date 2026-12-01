@@ -1,7 +1,8 @@
-//! Local shortcut tips from completed interactive edits, not macro or dot replay.
+//! Local shortcut tips from interactive commands, not macro or dot replay.
 use super::{
     Command, DocumentId, Effect, Input, Mode, Motion, Operator, PaneId, Target, Workspace,
 };
+use crate::editing::panes::{Axis, DiffColumns, GitDiffOptions, NestCommand, PaneCommand};
 
 #[derive(Default)]
 pub(super) struct Coaching {
@@ -20,6 +21,37 @@ struct Position {
 impl Workspace {
     pub fn take_shortcut_tip(&mut self) -> Option<&'static str> {
         self.coaching.pending_tip.take()
+    }
+
+    pub(super) fn execute_ex_with_coaching(&mut self, command: Command) -> Option<Effect> {
+        let tip = if self.prompt_limit.is_none()
+            && self.modal.mode() == Mode::Normal
+            && !self.quickfix_focused()
+            && !self.diff_tool_focus()
+        {
+            match &command {
+                // These keys are contextual rather than parser-level aliases.
+                Command::Pane(PaneCommand::Explorer { left: false })
+                    if self.diff_viewer(self.active_pane()).is_none() =>
+                {
+                    Some("Tip: Space E opens Explorer here")
+                }
+                Command::Pane(PaneCommand::Nest(NestCommand::Prompt))
+                    if self.is_nest_conversation_pane(self.active_pane())
+                        && self.document.is_nest() =>
+                {
+                    Some("Tip: Enter in the Nest transcript focuses the draft")
+                }
+                command => ex_shortcut(command),
+            }
+        } else {
+            None
+        };
+        let effect = self.execute(command);
+        if tip.is_some() && self.message.is_empty() && !self.should_quit {
+            self.coaching.pending_tip = tip;
+        }
+        effect
     }
 
     fn coaching_position(&self) -> Position {
@@ -87,5 +119,111 @@ impl Workspace {
             self.coaching.pending_tip = Some("Tip: X deletes the character to your left");
         }
         effect
+    }
+}
+
+/// Match the parsed operation, not the command name: aliases share a tip,
+/// but flags, operands, or force modifiers can change what the command does.
+fn ex_shortcut(command: &Command) -> Option<&'static str> {
+    use Command::*;
+    use PaneCommand::*;
+
+    Some(match command {
+        Save => "Tip: Ctrl-s saves the file",
+        PickGitFiles { query: "" } => "Tip: sf finds Git files",
+        PickDocuments => "Tip: s then Space finds open buffers",
+        ClearSearchHighlight => "Tip: Esc clears search highlights",
+        Quit { force: false } => "Tip: Ctrl-w q closes the window or quits",
+        Quit { force: true } => "Tip: Q closes the window or quits without saving",
+        CloseBuffer { force: false } => "Tip: Space bd closes the buffer",
+        Pane(Split(Axis::Rows)) => "Tip: Ctrl-w s splits below",
+        Pane(Split(Axis::Columns)) => "Tip: Ctrl-w v splits right",
+        Pane(Close) => "Tip: Ctrl-w c closes the window",
+        Pane(Only) => "Tip: Ctrl-w o closes the other windows",
+        Pane(SwitchDocument {
+            backward: false,
+            count: 1,
+        }) => "Tip: ]b switches to the next buffer",
+        Pane(SwitchDocument {
+            backward: true,
+            count: 1,
+        }) => "Tip: [b switches to the previous buffer",
+        Pane(ToggleRenderedMarkdown) => "Tip: Space m toggles rendered Markdown",
+        Pane(Explorer { left: true }) => "Tip: Space e opens Explorer on the left",
+        Pane(GitDiff(GitDiffOptions {
+            all: true,
+            here: false,
+            tree: true,
+            columns: DiffColumns::Auto,
+        })) => "Tip: Space gd opens repository changes",
+        Pane(Nest(NestCommand::Branches)) => "Tip: Space nb opens Nest branches",
+        Pane(Nest(NestCommand::Fork)) => "Tip: Space nf opens the Nest fork picker",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editing::Modal;
+
+    #[test]
+    fn tips_point_to_keys_that_parse_to_the_same_command() {
+        use Input::{Char, Control, Escape};
+        let pairs: &[(&str, &[Input])] = &[
+            ("write", &[Control('s')]),
+            ("files", &[Char('s'), Char('f')]),
+            ("buffers", &[Char('s'), Char(' ')]),
+            ("nohlsearch", &[Escape]),
+            ("quit", &[Control('w'), Char('q')]),
+            ("quit!", &[Char('Q')]),
+            ("bdelete", &[Char(' '), Char('b'), Char('d')]),
+            ("sp", &[Control('w'), Char('s')]),
+            ("vs", &[Control('w'), Char('v')]),
+            ("close", &[Control('w'), Char('c')]),
+            ("only", &[Control('w'), Char('o')]),
+            ("bnext", &[Char(']'), Char('b')]),
+            ("bprevious", &[Char('['), Char('b')]),
+            ("render", &[Char(' '), Char('m')]),
+            ("gitdiffall", &[Char(' '), Char('g'), Char('d')]),
+            ("nestbranches", &[Char(' '), Char('n'), Char('b')]),
+            ("nestfork", &[Char(' '), Char('n'), Char('f')]),
+        ];
+        for (text, keys) in pairs {
+            let mut prompt = Modal::default();
+            prompt.handle(Char(':'));
+            let command = prompt.parse_prompt(text).unwrap();
+            assert!(ex_shortcut(&command).is_some(), ":{text}");
+            let mut normal = Modal::default();
+            let (last, prefix) = keys.split_last().unwrap();
+            for key in prefix {
+                assert_eq!(normal.handle(key.clone()), None, ":{text}");
+            }
+            assert_eq!(normal.handle(last.clone()), Some(command), ":{text}");
+        }
+        let mut prompt = Modal::default();
+        prompt.handle(Char(':'));
+        // Explorer's tip is conditional on a successful open in an ordinary
+        // tab. In a diff tab the shortcut and explicit command intentionally differ.
+        assert_eq!(
+            ex_shortcut(&prompt.parse_prompt("exploreleft").unwrap()),
+            Some("Tip: Space e opens Explorer on the left")
+        );
+        for text in [
+            "gitdiffall --here",
+            "gitdiffall --no-tree",
+            "gitdiffall --unified",
+            "sp other.txt",
+            "new",
+            "bd!",
+            "term",
+            "nest 42",
+        ] {
+            assert_eq!(
+                ex_shortcut(&prompt.parse_prompt(text).unwrap()),
+                None,
+                ":{text}"
+            );
+        }
     }
 }

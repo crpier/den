@@ -787,6 +787,9 @@ impl Workspace {
             {
                 self.panes.half_page.remove(id);
             }
+            if let Some(viewer) = self.panes.diffs.items.get_mut(id) {
+                viewer.reset_tree_scroll_on_resize(area.height);
+            }
             self.prepare_document_viewport(*id, *area);
         }
         if self.tree_search_prompt() && self.diff_tree_visible() != tree_was_visible {
@@ -1270,6 +1273,10 @@ impl Workspace {
         self.retire_startup_scratch();
     }
 
+    pub(super) fn any_saving_buffers(&self) -> bool {
+        self.saving || self.panes.documents.values().any(|slot| slot.saving)
+    }
+
     pub(super) fn has_unsaved_or_saving_buffers(&self) -> bool {
         self.document.is_dirty()
             || self.saving
@@ -1295,7 +1302,7 @@ impl Workspace {
             self.request_tab_close(force);
             return;
         }
-        if self.staging_git_hunk() {
+        if self.git_staging() {
             self.message = "Wait for Git staging to finish".into();
             return;
         }
@@ -1318,6 +1325,13 @@ impl Workspace {
     }
 
     pub(super) fn pane_command(&mut self, command: PaneCommand) -> Option<Effect> {
+        if self.history_selection.is_none()
+            && matches!(self.modal.mode(), Mode::Visual(_))
+            && let PaneCommand::Nest(action @ crate::editing::panes::NestCommand::Annotate { .. }) =
+                command
+        {
+            return self.nest_command(action);
+        }
         if self.modal.mode() != Mode::Normal || self.history_selection.is_some() {
             self.message = "Pane commands require normal mode".into();
             return None;
@@ -1425,7 +1439,7 @@ impl Workspace {
                 }
             }
             PaneCommand::Explorer { left } => return self.open_explorer(left),
-            PaneCommand::ContextExplorer => return self.open_explorer(false),
+            PaneCommand::ContextExplorer { left } => return self.open_explorer(left),
             PaneCommand::FollowFile { with_line, count } => {
                 if self.is_explorer(self.active_document_id()) {
                     if !with_line {
@@ -1862,6 +1876,7 @@ impl Workspace {
                 self.request_open(hit.path(), split, OpenIntent::At(hit.position()))
             }
             Target::Lookup(target) => self.accept_lookup(target, split),
+            Target::Nest { source, choice } => self.accept_nest_choice(*source, choice.value),
             Target::MarkdownHeading { origin, offset } => {
                 if *origin == self.lookup_origin() {
                     self.message.clear();

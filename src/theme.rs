@@ -63,6 +63,7 @@ pub struct Theme {
     pub completion_detail: ThemeColor,
     pub completion_scroll_thumb: ThemeColor,
     pub search_match: ThemeColor,
+    pub symbol_occurrence: ThemeColor,
     pub bracket_match: ThemeColor,
     pub syntax: SyntaxTheme,
     pub virtual_text: VirtualTextTheme,
@@ -229,6 +230,7 @@ impl Theme {
         completion_kind: rgb(0xa6da95),         // BlinkCmpKindText
         completion_scroll_thumb: rgb(0x6e738d), // BlinkCmpScrollBarThumb
         search_match: rgb(0x455c6d),            // Search
+        symbol_occurrence: rgb(0x494d64),       // LspReferenceRead
         bracket_match: rgb(0x3e4257),           // MatchParen
         syntax: SyntaxTheme {
             keyword: rgb(0xc6a0f6),

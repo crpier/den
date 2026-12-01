@@ -26,6 +26,7 @@ pub(in crate::workspace) struct FileLocation {
     pub(in crate::workspace) path: PathBuf,
     pub(in crate::workspace) at: (usize, usize),
     pub(super) text: String,
+    pub(super) code: bool,
 }
 
 impl Destination {
@@ -76,9 +77,16 @@ impl Destination {
             | Target::Keybinding(..)
             | Target::Branch { .. }
             | Target::Project(_)
-            | Target::MarkdownHeading { .. } => return None,
+            | Target::MarkdownHeading { .. }
+            | Target::Nest { .. } => return None,
         };
-        Some(Self::File(Arc::new(FileLocation { path, at, text })))
+        let code = matches!(target, Target::Lookup(hit) if hit.symbol.is_none());
+        Some(Self::File(Arc::new(FileLocation {
+            path,
+            at,
+            text,
+            code,
+        })))
     }
 
     fn text(&self) -> &str {

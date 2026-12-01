@@ -187,7 +187,8 @@ impl Workspace {
             Target::Branch { .. }
             | Target::Keybinding(..)
             | Target::Project(_)
-            | Target::MarkdownHeading { .. } => return None,
+            | Target::MarkdownHeading { .. }
+            | Target::Nest { .. } => return None,
         })
     }
 }

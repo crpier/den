@@ -671,6 +671,141 @@ fn search_overlay_does_not_cover_a_hit_starting_left_of_its_border() {
 }
 
 #[test]
+fn status_file_path_follows_the_effective_project_without_rewriting_the_buffer_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let source = root.join("src");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let path = source.join("example.rs");
+    std::fs::write(&path, "fn main() {}\n").unwrap();
+    let path = path.canonicalize().unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(120, 10)).unwrap();
+    let status = |terminal: &mut Terminal<TestBackend>, w: &mut Workspace| -> String {
+        terminal
+            .draw(|frame| terminal_ui::render(frame, w))
+            .unwrap();
+        (0..120)
+            .map(|x| terminal.backend().buffer()[(x, 9)].symbol())
+            .collect()
+    };
+    assert!(status(&mut terminal, &mut w).starts_with(" NORMAL  src/example.rs "));
+    let project = |w: &mut Workspace, command: String| {
+        w.handle(Input::Char(':'));
+        w.handle(Input::Paste(command));
+        assert!(w.handle(Input::Enter).is_none());
+    };
+    project(&mut w, format!("project {}", source.display()));
+    assert!(status(&mut terminal, &mut w).starts_with(" NORMAL  example.rs "));
+    let outside = dir.path().join("project-other");
+    std::fs::create_dir(&outside).unwrap();
+    project(&mut w, format!("project {}", outside.display()));
+    let outside_label = std::env::var_os("HOME")
+        .and_then(|home| path.strip_prefix(home).ok())
+        .map_or_else(
+            || path.clone(),
+            |relative| std::path::Path::new("~").join(relative),
+        );
+    assert!(
+        status(&mut terminal, &mut w)
+            .starts_with(&format!(" NORMAL  {} ", outside_label.display()))
+    );
+    project(&mut w, "project!".into());
+    assert!(status(&mut terminal, &mut w).starts_with(" NORMAL  src/example.rs "));
+    assert_eq!(w.document.path(), Some(path.as_path()));
+}
+
+#[test]
+fn pending_keys_use_the_status_slot_before_coordinates_until_completion_or_cancel() {
+    let mut w = Workspace::new(Document::from_text("alpha beta gamma delta"));
+    let mut terminal = Terminal::new(TestBackend::new(72, 10)).unwrap();
+    let row = |w: &mut Workspace, terminal: &mut Terminal<TestBackend>| -> String {
+        terminal
+            .draw(|frame| terminal_ui::render(frame, w))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, 9)].symbol())
+            .collect()
+    };
+    for (key, suffix) in [
+        ('2', "2 1:1"),
+        ('d', "2d 1:1"),
+        ('3', "2d3 1:1"),
+        ('i', "2d3i 1:1"),
+    ] {
+        w.handle(Input::Char(key));
+        assert!(row(&mut w, &mut terminal).ends_with(suffix));
+        assert_eq!(w.document.line(0), "alpha beta gamma delta");
+    }
+    terminal.backend_mut().resize(7, 10);
+    assert_eq!(row(&mut w, &mut terminal), "d3i 1:1");
+    w.handle(Input::Escape);
+    assert_eq!(row(&mut w, &mut terminal), " NO 1:1");
+
+    terminal.backend_mut().resize(72, 10);
+    w.handle(Input::Char('['));
+    assert!(row(&mut w, &mut terminal).ends_with("[ 1:1"));
+    w.handle(Input::Control('c'));
+    assert!(row(&mut w, &mut terminal).ends_with("  1:1"));
+    for key in ['2', 'd', 'w'] {
+        w.handle(Input::Char(key));
+    }
+    assert_eq!(w.document.line(0), "gamma delta");
+    assert!(row(&mut w, &mut terminal).ends_with("  1:1"));
+}
+
+#[test]
+fn pending_keys_follow_the_active_prompt_editor() {
+    let mut w = Workspace::new(Document::from_text("document"));
+    let mut terminal = Terminal::new(TestBackend::new(72, 10)).unwrap();
+    let status = |w: &mut Workspace, terminal: &mut Terminal<TestBackend>| -> String {
+        terminal
+            .draw(|frame| terminal_ui::render(frame, w))
+            .unwrap();
+        (0..72)
+            .map(|x| terminal.backend().buffer()[(x, 9)].symbol())
+            .collect()
+    };
+    w.handle(Input::Char(':'));
+    w.handle(Input::Paste("split".into()));
+    assert!(status(&mut w, &mut terminal).ends_with("  1:1"));
+    w.handle(Input::Escape);
+    w.handle(Input::Char('2'));
+    w.handle(Input::Char('d'));
+    assert!(status(&mut w, &mut terminal).ends_with("2d 1:1"));
+    assert_eq!(w.prompt().unwrap().text, "split");
+    w.handle(Input::Control('c'));
+    assert!(status(&mut w, &mut terminal).ends_with("  1:1"));
+    assert_eq!(w.document.line(0), "document");
+}
+
+#[test]
+fn status_coordinates_stay_at_the_edge_when_the_left_side_no_longer_fits() {
+    let mut w = Workspace::new(Document::from_text("one\n0123456789012345"));
+    for input in ['G', '$', 'i', 'x'] {
+        w.handle(Input::Char(input));
+    }
+    let mut terminal = Terminal::new(TestBackend::new(72, 10)).unwrap();
+    for width in [72, 20, 6, 4, 2] {
+        terminal.backend_mut().resize(width, 10);
+        terminal
+            .draw(|frame| terminal_ui::render(frame, &mut w))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let status: String = (0..width).map(|x| buffer[(x, 9)].symbol()).collect();
+        assert!(
+            status.ends_with(if width == 2 { "17" } else { "2:17" }),
+            "{status}"
+        );
+        if width == 72 {
+            assert!(status.contains("INSERT  [No Name] [+]"));
+        }
+    }
+}
+
+#[test]
 fn local_search_mode_uses_a_badge_or_compact_status_fallback() {
     use den::theme::Theme;
     use ratatui::style::{Color, Modifier};
@@ -699,7 +834,7 @@ fn local_search_mode_uses_a_badge_or_compact_status_fallback() {
         assert!(cell.modifier.contains(Modifier::ITALIC));
         assert!(row(23).starts_with(" SEARCH · INSERT  "));
         assert!(!row(23).contains(mode));
-        assert!(row(23).trim_end().ends_with("1/2"));
+        assert!(row(23).ends_with("1/2  1:5"), "{}", row(23));
         w.handle(Input::Control('u'));
         w.handle(Input::Control('t'));
     }
@@ -741,6 +876,7 @@ fn invalid_regex_feedback_remains_in_the_prompt_and_clears_on_correction() {
         .draw(|frame| terminal_ui::render(frame, &mut w))
         .unwrap();
     assert!(status(&terminal).contains("Regex: error @"));
+    assert!(status(&terminal).ends_with("1:1"));
     assert_eq!(w.prompt().unwrap().text, "[");
     w.handle(Input::Backspace);
     terminal
@@ -756,7 +892,7 @@ fn invalid_regex_feedback_remains_in_the_prompt_and_clears_on_correction() {
         .draw(|frame| terminal_ui::render(frame, &mut w))
         .unwrap();
     assert!(status(&terminal).starts_with("Regex INSERT"));
-    assert!(status(&terminal).trim_end().ends_with("1/1"));
+    assert!(status(&terminal).ends_with("1/1  2:1"));
 }
 
 #[test]

@@ -12,7 +12,7 @@ import time
 
 class Session:
     def __init__(self, path, extra_env=None, *, binary="target/debug/den", rows=12,
-                 columns=60, on_output=None, argument=None):
+                 columns=60, on_output=None, argument=None, cwd=None):
         self.master, self.slave = os.openpty()
         self.original = termios.tcgetattr(self.slave)
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
@@ -25,7 +25,7 @@ class Session:
             self.child = subprocess.Popen(
                 [str(Path(binary).resolve()), str(path) if argument is None else argument],
                 stdin=self.slave, stdout=self.slave,
-                stderr=self.slave, preexec_fn=controlling_terminal,
+                stderr=self.slave, preexec_fn=controlling_terminal, cwd=cwd,
                 env={**os.environ, "TERM": "xterm-256color",
                      "XDG_STATE_HOME": str(path.parent / "state"),
                      "XDG_CONFIG_HOME": str(path.parent / "config"), **(extra_env or {})},

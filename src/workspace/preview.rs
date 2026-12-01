@@ -1,5 +1,9 @@
 //! Read-only previews share focus and cursor behavior, not their content or layout.
-use super::{DiffHunk, Workspace, lookups::Origin};
+use super::{
+    DiffHunk, Workspace,
+    git::{BlameTable, FullBlame},
+    lookups::Origin,
+};
 use crate::editing::{Input, Mode};
 use std::{ops::Range, sync::Arc};
 
@@ -17,7 +21,8 @@ pub(crate) enum PreviewContent {
     Symbol(String),
     LinkDestination(String),
     Blame(String),
-    FullBlame(String),
+    FullBlame(FullBlame),
+    BlameFile(BlameTable),
 }
 
 pub(crate) struct GitPreviewLine {
@@ -84,6 +89,10 @@ impl PreviewCursor {
         }
     }
 
+    pub(crate) fn row(&self) -> usize {
+        self.row
+    }
+
     pub(crate) fn clamp_column(&mut self, column: usize) {
         self.column = column;
     }
@@ -97,6 +106,7 @@ impl PreviewContent {
             Self::Symbol(_) | Self::LinkDestination(_) => &['K'],
             Self::Blame(_) => &['g', 'l'],
             Self::FullBlame(_) => &['g', 'L'],
+            Self::BlameFile(_) => &[],
         }
     }
 }
@@ -110,6 +120,13 @@ impl Workspace {
             comparison_viewport: None,
             cursor: PreviewCursor::default(),
         });
+    }
+
+    pub(super) fn focus_preview_row(&mut self, row: usize) {
+        if let Some(preview) = &mut self.preview {
+            preview.cursor.focused = true;
+            preview.cursor.row = row;
+        }
     }
 
     pub(crate) fn preview(&self) -> Option<&Preview> {
@@ -156,7 +173,10 @@ impl Workspace {
             return None;
         }
         if preview.cursor.focused {
-            if matches!(preview.content, PreviewContent::ComparisonHunk { .. }) {
+            if matches!(
+                preview.content,
+                PreviewContent::ComparisonHunk { .. } | PreviewContent::BlameFile(_)
+            ) {
                 let pending_g = std::mem::take(&mut preview.prefix) == 1;
                 match input {
                     Input::Char('g') if pending_g => preview.cursor.row = 0,
@@ -170,7 +190,10 @@ impl Workspace {
             return None;
         }
         let binding = preview.content.binding();
-        if input == Input::Char(binding[preview.prefix]) {
+        if binding
+            .get(preview.prefix)
+            .is_some_and(|&key| input == Input::Char(key))
+        {
             preview.prefix += 1;
             preview.cursor.focused = preview.prefix == binding.len();
             if preview.cursor.focused {

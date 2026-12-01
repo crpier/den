@@ -356,7 +356,75 @@ def project_fixture(root):
             raise AssertionError(message)
 
 
+def occurrence_fixture(root):
+    from lsp_occurrences import RINGS, SOURCE
+
+    uri = (root / "src/main.rs").as_uri()
+    expected = SOURCE.replace("/*😀*/ 0", "/*😀*/ value").replace("\n", "\r\n")
+    rings = [tuple((row - 1, col - 1) for row, col in ring) for ring in RINGS]
+
+    def hit(line, col):
+        item = location(root / "src/main.rs", line, col)
+        item["range"]["end"] = {"line": line, "character": col + 5}
+        return item
+
+    held = {}
+    text = None
+    for message in messages():
+        method, params, request = message.get("method"), message.get("params"), message.get("id")
+        if method == "initialize":
+            send(id=request, result={"capabilities": {
+                "definitionProvider": True, "referencesProvider": True, "textDocumentSync": 1,
+            }})
+        elif method == "initialized":
+            send(method="experimental/serverStatus", params={"quiescent": True, "health": "ok"})
+        elif method == "textDocument/didOpen":
+            assert params["textDocument"]["uri"] == uri
+            text = params["textDocument"]["text"]
+        elif method == "textDocument/didChange":
+            text = params["contentChanges"][0]["text"]
+        elif method == "textDocument/references":
+            assert params["context"] == {"includeDeclaration": True}
+            assert params["textDocument"]["uri"] == uri
+            pos = params["position"]
+            point = (pos["line"], pos["character"])
+            ring = next((ring for ring in rings if point in ring), None)
+            if ring is None or text != expected:
+                send(id=request, result=None)
+                continue
+            result = [hit(*point) for point in reversed(ring)]
+            result += [result[0], {"uri": "file:///not-opened.rs", "range": "ignored"}]
+            control = root / "occurrence-control"
+            mode = control.read_text() if control.exists() else ""
+            if mode:
+                control.unlink()
+            if mode.startswith("hold-"):
+                held[request] = (mode, result)
+                (root / mode).touch()
+                continue
+            if mode == "malformed":
+                result += [hit(11, 15)]  # Middle of the emoji's UTF-16 surrogate pair.
+            if mode == "unanchored":
+                result = [hit(*point) for point in ring if point != (pos["line"], pos["character"])]
+            send(id=request, result=result)
+            if mode:
+                (root / mode).touch()
+        elif method == "$/cancelRequest":
+            mode, result = held.pop(params["id"])
+            send(id=params["id"], result=result)  # Deliberately reply after cancellation.
+            (root / f"canceled-{mode}").touch()
+        elif method == "shutdown":
+            send(id=request, result=None)
+        elif method == "exit":
+            return
+        else:
+            raise AssertionError(message)
+
+
 root = Path.cwd().resolve()
+if root.name.startswith("den-occurrences-"):
+    occurrence_fixture(root)
+    sys.exit(0)
 if sys.argv[1:] == ["--project-pool"]:
     project_fixture(root)
     sys.exit()
@@ -451,6 +519,9 @@ for message in messages():
             result = None
         send(id=request, result=result)
     elif method == "textDocument/references":
+        if parameters["context"] == {"includeDeclaration": True}:
+            send(id=request, result=None)  # This fixture only specifies picker results.
+            continue
         assert parameters == {"textDocument": {"uri": main.as_uri()},
                               "position": {"line": 0, "character": 7}, "context": {"includeDeclaration": False}}
         assert "!first_unsaved" in opened[first.as_uri()]

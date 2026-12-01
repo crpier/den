@@ -21,6 +21,7 @@ use tokio::{
 const SYNC_DELAY: Duration = Duration::from_millis(120);
 const COMPLETION_DELAY: Duration = Duration::from_millis(55);
 const OUTLINE_DELAY: Duration = Duration::from_millis(240);
+const OCCURRENCE_PREVIEW_DELAY: Duration = Duration::from_millis(150);
 const QUIT_GRACE: Duration = Duration::from_millis(300);
 
 type EventStream = watch::Receiver<Events>;
@@ -36,6 +37,7 @@ pub(super) struct LspRuntime {
     warmup_attempted: bool,
     sync_after: Instant,
     outline_after: Instant,
+    occurrence_preview_after: Instant,
     lookup: Option<LookupRequest>,
     refactor: Option<RefactorRequest>,
     completion: Option<(CompletionRequest, Instant)>,
@@ -53,6 +55,11 @@ enum Worker {
 
 enum Work {
     Other,
+    Occurrence {
+        id: u64,
+        preview: bool,
+        cancel: Option<oneshot::Sender<()>>,
+    },
     Semantic {
         target: (DocumentId, u64),
         cancel: oneshot::Sender<()>,
@@ -105,6 +112,7 @@ impl LspRuntime {
             warmup_attempted: false,
             sync_after: Instant::now(),
             outline_after: Instant::now() + OUTLINE_DELAY,
+            occurrence_preview_after: Instant::now() + OCCURRENCE_PREVIEW_DELAY,
             lookup: None,
             refactor: None,
             completion: None,
@@ -135,6 +143,7 @@ impl LspRuntime {
     pub(super) fn input(&mut self, now: Instant) {
         self.sync_after = now + SYNC_DELAY;
         self.outline_after = now + OUTLINE_DELAY;
+        self.occurrence_preview_after = now + OCCURRENCE_PREVIEW_DELAY;
         self.lookup = None;
     }
 
@@ -257,6 +266,22 @@ impl LspRuntime {
                 self.wake_at(self.outline_after);
             }
         }
+        if self.completion.is_none()
+            && let Worker::Idle(client) = &self.worker
+            && let Some((path, revision)) = workspace.occurrence_preview_target()
+            && client.can_preview_occurrences(path, revision)
+        {
+            if let Some(mut ready) = client.outline_readiness()
+                && *ready.borrow_and_update() == Some(false)
+            {
+                self.outline_ready = Some(ready);
+            } else if now < self.occurrence_preview_after {
+                self.wake_at(self.occurrence_preview_after);
+            } else if let Some(request) = workspace.request_occurrence_preview() {
+                self.start_lookup(request);
+                return;
+            }
+        }
         if let Worker::Idle(client) = &mut self.worker {
             self.semantic_refresh = client.semantic_refresh().cloned();
         }
@@ -282,6 +307,15 @@ impl LspRuntime {
         };
         if stale {
             self.cancel_background();
+        }
+        if let Worker::Running {
+            kind: Work::Occurrence { id, cancel, .. },
+            ..
+        } = &mut self.worker
+            && !workspace.occurrence_lookup_pending(*id)
+            && let Some(cancel) = cancel.take()
+        {
+            let _ = cancel.send(());
         }
         if self
             .completion
@@ -325,10 +359,12 @@ impl LspRuntime {
                 (client, Reply::Refactor(response))
             });
         } else if let Some(request) = self.lookup.take() {
-            self.start(Work::Other, move |mut client| async move {
-                let response = client.lookup(request).await;
-                (client, Reply::Lookup(response))
-            });
+            if request
+                .occurrence_id()
+                .is_none_or(|id| workspace.occurrence_lookup_pending(id))
+            {
+                self.start_lookup(request);
+            }
         } else if !self.warmup_attempted
             && let Some(path) = workspace
                 .document
@@ -350,6 +386,26 @@ impl LspRuntime {
                 (client, Reply::Warmed { document, warning })
             });
         }
+    }
+
+    fn start_lookup(&mut self, request: LookupRequest) {
+        let (work, canceled) = if let Some(id) = request.occurrence_id() {
+            let (cancel, canceled) = oneshot::channel();
+            (
+                Work::Occurrence {
+                    id,
+                    preview: request.is_occurrence_preview(),
+                    cancel: Some(cancel),
+                },
+                Some(canceled),
+            )
+        } else {
+            (Work::Other, None)
+        };
+        self.start(work, move |mut client| async move {
+            let response = client.lookup(request, canceled).await;
+            (client, Reply::Lookup(response))
+        });
     }
 
     fn start_completion(&mut self, workspace: &mut Workspace) {
@@ -389,6 +445,19 @@ impl LspRuntime {
     }
 
     fn cancel_background(&mut self) {
+        if let Worker::Running {
+            kind:
+                Work::Occurrence {
+                    preview: true,
+                    cancel,
+                    ..
+                },
+            ..
+        } = &mut self.worker
+            && let Some(cancel) = cancel.take()
+        {
+            let _ = cancel.send(());
+        }
         if let Worker::Running { kind, .. } = &mut self.worker
             && matches!(kind, Work::Semantic { .. } | Work::Outline { .. })
             && let Work::Semantic { cancel, .. } | Work::Outline { cancel, .. } =
@@ -517,13 +586,13 @@ impl LspRuntime {
         let Worker::Running { task, kind } = &mut self.worker else {
             return;
         };
-        let completion = matches!(kind, Work::Completion { .. });
-        let cancel = match std::mem::replace(kind, Work::Other) {
+        let work = std::mem::replace(kind, Work::Other);
+        let graceful = !matches!(work, Work::Other);
+        let cancel = match work {
             Work::Semantic { cancel, .. } | Work::Outline { cancel, .. } => Some(cancel),
-            Work::Completion { cancel, .. } => cancel,
+            Work::Completion { cancel, .. } | Work::Occurrence { cancel, .. } => cancel,
             Work::Other => None,
         };
-        let graceful = cancel.is_some() || completion;
         if let Some(cancel) = cancel {
             let _ = cancel.send(());
         }

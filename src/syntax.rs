@@ -1,6 +1,9 @@
 //! Bundled Tree-sitter grammars and revision-keyed highlighting for visible documents.
 use crate::{
-    document::{Document, Splice, rendered_markdown::CodeFence},
+    document::{
+        Document, Splice,
+        rendered_markdown::{CodeFence, MarkdownHeading, source_headings_in},
+    },
     lsp::{SemanticRequest, SemanticResponse, Source},
     workspace::DocumentId,
 };
@@ -411,6 +414,13 @@ pub(crate) fn preview_highlights(path: &Path, text: &Rope) -> Vec<Span> {
         .unwrap_or_default()
 }
 
+/// Result-list snippets are already captured source lines, not file reads.
+pub(crate) fn snippet_highlights(path: &Path, text: &str) -> Vec<Span> {
+    Language::for_path(path)
+        .and_then(|language| highlight(language, text, &AtomicUsize::new(0)))
+        .unwrap_or_default()
+}
+
 fn highlight(language: Language, text: &str, cancel: &AtomicUsize) -> Option<Vec<Span>> {
     let mut highlighter = Highlighter::new();
     let mut stack = Vec::new();
@@ -574,11 +584,16 @@ pub struct Request {
 pub struct Response {
     key: Key,
     spans: Vec<Span>,
+    markdown_headings: Option<Vec<MarkdownHeading>>,
 }
 
 impl Request {
     pub fn run(self, cancel: &AtomicUsize) -> Response {
         let text = self.text.to_string();
+        let markdown_headings = match self.key.kind {
+            SyntaxKind::File(Language::Markdown) => source_headings_in(&text).ok(),
+            _ => None,
+        };
         let spans = match self.key.kind {
             SyntaxKind::File(language) => highlight(language, &text, cancel),
             SyntaxKind::Fences => self
@@ -590,6 +605,7 @@ impl Request {
         Response {
             key: self.key,
             spans,
+            markdown_headings,
         }
     }
 }
@@ -620,6 +636,7 @@ struct Entry {
     key: Key,
     pending: Option<Request>,
     spans: Vec<Span>,
+    markdown_headings: Option<Vec<MarkdownHeading>>,
     semantic: Option<SemanticLayer>,
     visible: bool,
 }
@@ -679,6 +696,7 @@ impl Syntax {
             key,
             pending: Some(request()),
             spans: Vec::new(),
+            markdown_headings: None,
             semantic: Source::from_document(doc).map(SemanticLayer::new),
             visible: true,
         };
@@ -705,6 +723,7 @@ impl Syntax {
                 entry.spans.clear();
             }
             entry.semantic = semantic;
+            entry.markdown_headings = None;
             entry.key = key;
             entry.pending = Some(request());
         }
@@ -713,6 +732,16 @@ impl Syntax {
             syntax: &entry.spans,
             semantic: entry.semantic.as_ref().map_or(&[], |layer| &layer.spans),
         }
+    }
+
+    pub(crate) fn markdown_headings(
+        &self,
+        id: DocumentId,
+        revision: u64,
+    ) -> Option<&[MarkdownHeading]> {
+        let entry = self.entries.get(&id)?;
+        (entry.key.revision == revision).then_some(())?;
+        entry.markdown_headings.as_deref()
     }
 
     pub fn refresh_semantics(&mut self, supports: impl Fn(&Path) -> bool) {
@@ -822,6 +851,7 @@ impl Syntax {
             // this matching response also satisfies its newly queued request.
             entry.pending = None;
             entry.spans = response.spans;
+            entry.markdown_headings = response.markdown_headings;
         }
     }
 }

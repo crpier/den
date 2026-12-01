@@ -1,19 +1,19 @@
 //! On-demand Git reads. These operations do not write Git or disk state.
+mod blame;
 mod link;
 use super::{
-    IndexEntry, SOURCE_LIMIT, Workspace, added_rows, changed_text, checked_git, compare, hunk_edit,
-    hunk_span, index_blob, location,
+    IndexEntry, SOURCE_LIMIT, Workspace, changed_text, checked_git, hunk_edit, index_blob, location,
 };
 use crate::{
     editing::selection::Selection,
     workspace::{Effect, Mode, PreviewContent, lookups::Origin},
 };
+use blame::BlameTarget;
+pub(crate) use blame::{BlameTable, FullBlame};
 use crop::Rope;
 use std::{
-    ffi::{OsStr, OsString},
     ops::{Range, RangeInclusive},
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -33,6 +33,8 @@ pub struct GitRead {
 enum Kind {
     CopyLink(Option<RangeInclusive<usize>>),
     Blame { row: usize, full: bool },
+    BlameFile { row: usize },
+    BlameParent(BlameTarget),
     Reset { index: IndexEntry, hunk: Vec<u8> },
     ResetAll(IndexEntry),
 }
@@ -41,7 +43,9 @@ pub struct GitReadResult(u64, Result<Output, String>);
 
 enum Output {
     Link(String),
-    Blame { text: String, full: bool },
+    Blame(String),
+    FullBlame(FullBlame, bool),
+    BlameFile(BlameTable, usize),
     Reset(Range<usize>, String, ResetScope),
 }
 
@@ -86,6 +90,46 @@ impl Workspace {
             return None;
         }
         self.git_read(Kind::Blame { row, full })
+    }
+
+    pub(in crate::workspace) fn blame_git_file(&mut self) -> Option<Effect> {
+        if self.modal.mode() != Mode::Normal {
+            return None;
+        }
+        if self.document.path().is_none() || self.document.len() > SOURCE_LIMIT {
+            self.message = "Git blame requires a named buffer up to 1 MiB".into();
+            return None;
+        }
+        self.git_read(Kind::BlameFile {
+            row: self.cursor_line(),
+        })
+    }
+
+    pub(in crate::workspace) fn blame_preview_active(&self) -> bool {
+        self.preview().is_some_and(|preview| {
+            matches!(
+                preview.content,
+                PreviewContent::FullBlame(_) | PreviewContent::BlameFile(_)
+            )
+        })
+    }
+
+    pub(in crate::workspace) fn blame_git_parent(&mut self) -> Option<Effect> {
+        let preview = self.preview()?;
+        let target = match &preview.content {
+            PreviewContent::FullBlame(blame) => blame.target.as_ref(),
+            PreviewContent::BlameFile(table) => table
+                .rows
+                .get(preview.cursor.row().min(table.rows.len().saturating_sub(1)))?
+                .target
+                .as_ref(),
+            _ => return None,
+        };
+        let Some(target) = target.cloned() else {
+            self.message = "An uncommitted line has no parent commit".into();
+            return None;
+        };
+        self.git_read(Kind::BlameParent(target))
     }
 
     pub(in crate::workspace) fn reset_git_hunk(&mut self) -> Option<Effect> {
@@ -153,11 +197,17 @@ impl Workspace {
         self.cancel_git_read();
         match result {
             Ok(Output::Link(url)) => return self.copy_to_clipboard(url),
-            Ok(Output::Blame { text, full }) => self.show_preview(if full {
-                PreviewContent::FullBlame(text)
-            } else {
-                PreviewContent::Blame(text)
-            }),
+            Ok(Output::Blame(text)) => self.show_preview(PreviewContent::Blame(text)),
+            Ok(Output::FullBlame(blame, focused)) => {
+                self.show_preview(PreviewContent::FullBlame(blame));
+                if focused {
+                    self.focus_preview_row(0);
+                }
+            }
+            Ok(Output::BlameFile(table, row)) => {
+                self.show_preview(PreviewContent::BlameFile(table));
+                self.focus_preview_row(row);
+            }
             Ok(Output::Reset(range, text, scope)) => {
                 let snapshot = self.document.snapshot();
                 if !self.can_reset_git_hunks() {
@@ -242,261 +292,11 @@ impl GitRead {
                     ResetScope::All,
                 ))
             }
-            Kind::Blame { row, full } => {
-                let text = blame(parent, name, row, self.text.to_string(), full).await?;
-                Ok(Output::Blame { text, full })
-            }
+            Kind::Blame { row, full } => blame::line(parent, name, &self.text, row, full).await,
+            Kind::BlameFile { row } => blame::file(parent, name, &self.text, row).await,
+            Kind::BlameParent(target) => blame::first_parent(parent, target).await,
         }
     }
-}
-
-async fn blame(
-    parent: &Path,
-    name: &OsStr,
-    row: usize,
-    text: String,
-    full: bool,
-) -> Result<String, String> {
-    let head = checked_git(parent, &["rev-parse", "--verify", "HEAD"], None, 1024).await?;
-    let oid = std::str::from_utf8(&head)
-        .map_err(|_| "invalid HEAD")?
-        .trim_end();
-    if !commit_id(oid) {
-        return Err("invalid HEAD".into());
-    }
-    let mut blob = OsString::from(format!("{oid}:./"));
-    blob.push(name);
-    let baseline = checked_git(
-        parent,
-        &[OsStr::new("cat-file"), OsStr::new("blob"), &blob],
-        None,
-        SOURCE_LIMIT,
-    )
-    .await
-    .map_err(|error| format!("cannot read this path at HEAD: {error}"))?;
-    // Use an explicit commit for git blame, not --contents (which can invoke
-    // working-tree conversion filters). Map surviving snapshot rows to HEAD.
-    let old_row = if baseline == text.as_bytes() {
-        row
-    } else {
-        let patch = compare(baseline, move |_| Ok(text.into_bytes()), "--unified=0").await?;
-        let Some(old_row) = committed_row(&patch, row)? else {
-            return Ok("Uncommitted line".into());
-        };
-        old_row
-    };
-    let n = old_row + 1;
-    let line = format!("{n},{n}");
-    let args = [
-        "-c",
-        "core.quotePath=true",
-        "blame",
-        "--no-textconv",
-        "--encoding=UTF-8",
-        "--line-porcelain",
-        "-L",
-        &line,
-        oid,
-        "--",
-    ]
-    .map(OsStr::new);
-    let args: Vec<_> = args.into_iter().chain([name]).collect();
-    let result = checked_git(parent, &args, None, SOURCE_LIMIT + 16 * 1024).await?;
-    let text = String::from_utf8_lossy(&result);
-    let mut lines = text.lines();
-    let mut header = lines
-        .next()
-        .ok_or("invalid blame result")?
-        .split_whitespace();
-    let hash = header
-        .next()
-        .filter(|hash| commit_id(hash))
-        .ok_or("invalid blame result")?;
-    let original_row = header
-        .next()
-        .and_then(|line| line.parse::<usize>().ok())
-        .and_then(|line| line.checked_sub(1))
-        .ok_or("invalid original blame line")?;
-    let mut author = None;
-    let mut summary = None;
-    let mut filename = None;
-    let mut previous = None;
-    for line in lines.take_while(|line| !line.starts_with('\t')) {
-        if let Some(value) = line.strip_prefix("author ") {
-            author = Some(value);
-        }
-        if let Some(value) = line.strip_prefix("summary ") {
-            summary = Some(value);
-        } else if let Some(value) = line.strip_prefix("filename ") {
-            filename = Some(value);
-        } else if let Some(value) = line.strip_prefix("previous ") {
-            previous = Some(value);
-        }
-    }
-    let author: String = author
-        .unwrap_or("Unknown author")
-        .chars()
-        .take(200)
-        .collect();
-    if full {
-        let message = checked_git(
-            parent,
-            &[
-                "show",
-                "-s",
-                "--no-notes",
-                "--no-show-signature",
-                "--encoding=UTF-8",
-                "--format=%B",
-                hash,
-                "--",
-            ],
-            None,
-            SOURCE_LIMIT,
-        )
-        .await?;
-        let message = String::from_utf8_lossy(&message);
-        let mut preview = format!("{hash} · {author}\n{}", preview_excerpt(message.trim_end()));
-        let historical = match (filename, previous) {
-            (Some(filename), Some(previous)) => {
-                historical_hunk(parent, (hash, filename), previous, original_row).await
-            }
-            (_, None) => Ok("No parent hunk available".into()),
-            _ => Err("missing blame filename".into()),
-        };
-        preview.push_str("\n\n");
-        match historical {
-            Ok(hunk) => preview.push_str(&hunk),
-            Err(error) => preview.push_str(&format!("Historical hunk unavailable: {error}")),
-        }
-        return Ok(preview);
-    }
-    let summary: String = summary
-        .unwrap_or("No commit subject")
-        .chars()
-        .take(512)
-        .collect();
-    Ok(format!("{} · {author}\n{summary}", &hash[..8]))
-}
-
-fn commit_id(hash: &str) -> bool {
-    matches!(hash.len(), 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn preview_excerpt(text: &str) -> String {
-    const MAX_CHARS: usize = 8192;
-    let Some((end, _)) = text.char_indices().nth(MAX_CHARS) else {
-        return text.into();
-    };
-    format!("{}\n… truncated", &text[..end])
-}
-
-async fn historical_hunk(
-    parent: &Path,
-    current: (&str, &str),
-    previous: &str,
-    row: usize,
-) -> Result<String, String> {
-    let (old_hash, old_name) = previous.split_once(' ').ok_or("invalid blame parent")?;
-    let old = historical_blob(parent, old_hash, old_name).await?;
-    let new = historical_blob(parent, current.0, current.1).await?;
-    let patch = compare(old, move |_| Ok(new), "--unified=0").await?;
-    let mut matching = None;
-    for (offset, line) in patch
-        .split_inclusive(|&b| b == b'\n')
-        .scan(0, |offset, line| {
-            let start = *offset;
-            *offset += line.len();
-            Some((start, line))
-        })
-    {
-        if !line.starts_with(b"@@ ") {
-            continue;
-        }
-        if let Some(start) = matching {
-            return Ok(preview_excerpt(
-                String::from_utf8_lossy(&patch[start..offset]).trim_end_matches('\n'),
-            ));
-        }
-        if added_rows(line).is_some_and(|rows| rows.contains(&row)) {
-            matching = Some(offset);
-        }
-    }
-    matching
-        .map(|start| {
-            preview_excerpt(String::from_utf8_lossy(&patch[start..]).trim_end_matches('\n'))
-        })
-        .ok_or_else(|| "no parent diff hunk contains the blamed line".into())
-}
-
-async fn historical_blob(parent: &Path, hash: &str, filename: &str) -> Result<Vec<u8>, String> {
-    if !commit_id(hash) {
-        return Err("invalid blame commit".into());
-    }
-    let mut spec = OsString::from(format!("{hash}:"));
-    let path = blame_path(filename).ok_or("invalid quoted blame path")?;
-    spec.push(OsStr::from_bytes(&path));
-    checked_git(
-        parent,
-        &[OsStr::new("cat-file"), OsStr::new("blob"), &spec],
-        None,
-        SOURCE_LIMIT,
-    )
-    .await
-}
-
-// Git's porcelain quotes special path bytes with C escapes, not UTF-8 escapes.
-fn blame_path(path: &str) -> Option<Vec<u8>> {
-    let Some(quoted) = path.strip_prefix('"') else {
-        return Some(path.as_bytes().to_vec());
-    };
-    let mut bytes = quoted.strip_suffix('"')?.bytes();
-    let mut path = Vec::new();
-    while let Some(byte) = bytes.next() {
-        path.push(if byte == b'\\' {
-            match bytes.next()? {
-                b'\\' => b'\\',
-                b'"' => b'"',
-                b'a' => 7,
-                b'b' => 8,
-                b't' => b'\t',
-                b'n' => b'\n',
-                b'v' => 11,
-                b'f' => 12,
-                b'r' => b'\r',
-                first @ b'0'..=b'3' => {
-                    let second = bytes.next()?.checked_sub(b'0').filter(|&b| b < 8)?;
-                    let third = bytes.next()?.checked_sub(b'0').filter(|&b| b < 8)?;
-                    (first - b'0') * 64 + second * 8 + third
-                }
-                _ => return None,
-            }
-        } else {
-            byte
-        });
-    }
-    Some(path)
-}
-
-fn committed_row(patch: &[u8], row: usize) -> Result<Option<usize>, String> {
-    let (mut old_end, mut new_end) = (0usize, 0usize);
-    for hunk in patch
-        .split(|&b| b == b'\n')
-        .filter(|line| line.starts_with(b"@@ "))
-    {
-        let mut fields = hunk.split(|&b| b == b' ').skip(1);
-        let invalid = || "invalid hunk coordinates".to_string();
-        let old = hunk_span(fields.next().ok_or_else(invalid)?, b"-").ok_or_else(invalid)?;
-        let new = hunk_span(fields.next().ok_or_else(invalid)?, b"+").ok_or_else(invalid)?;
-        if row < new.start {
-            break;
-        }
-        if new.contains(&row) {
-            return Ok(None);
-        }
-        (old_end, new_end) = (old.end, new.end);
-    }
-    Ok(Some(old_end + row - new_end))
 }
 
 #[cfg(test)]
@@ -686,6 +486,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_blame_follows_the_selected_line_to_its_first_parent_without_editing() {
+        let (repo, original) = fixture();
+        let commit = |subject| {
+            git(repo.path(), &["add", "--all"]);
+            git(
+                repo.path(),
+                &[
+                    "-c",
+                    "user.name=Test Author",
+                    "-c",
+                    "user.email=den@example.invalid",
+                    "commit",
+                    "-qm",
+                    subject,
+                ],
+            );
+        };
+        let base = format!(
+            "base line\r\n{}last",
+            "long unchanged context\r\n".repeat(10)
+        );
+        fs::write(&original, &base).unwrap();
+        commit("Previous content");
+        let previous = String::from_utf8(git(repo.path(), &["rev-parse", "HEAD"])).unwrap();
+        let renamed = original.with_file_name("renamed [é]\t.txt");
+        fs::rename(&original, &renamed).unwrap();
+        let changed = base.replace("base line", "new line");
+        fs::write(&renamed, &changed).unwrap();
+        commit("Change and rename");
+
+        let mut w = Workspace::open(&renamed).unwrap();
+        keys(&mut w, "Ounsaved");
+        w.handle(Input::Escape);
+        keys(&mut w, ":blame");
+        let Some(Effect::GitRead(read)) = w.handle(Input::Enter) else {
+            panic!("expected a file blame request: {}", w.message);
+        };
+        w.finish_git_read(read.run().await);
+        let Some(PreviewContent::BlameFile(table)) = w.preview().map(|p| &p.content) else {
+            panic!("expected file blame: {}", w.message);
+        };
+        assert_eq!(table.rows[0].author, "Uncommitted");
+        assert_eq!(table.rows[1].text, "new line");
+        assert_eq!(table.rows[1].author, "Test Author");
+        assert!(w.handle(Input::Char('~')).is_none());
+        assert!(w.message.contains("uncommitted"));
+        w.handle(Input::Char('j'));
+        let Some(Effect::GitRead(parent)) = w.handle(Input::Char('~')) else {
+            panic!("expected a parent request: {}", w.message);
+        };
+        w.finish_git_read(parent.run().await);
+        let Some(PreviewContent::FullBlame(detail)) = w.preview().map(|p| &p.content) else {
+            panic!("expected parent blame: {}", w.message);
+        };
+        assert!(
+            detail
+                .text
+                .contains(&format!("First parent · {}", previous.trim())),
+            "{}",
+            detail.text
+        );
+        assert!(
+            detail.text.contains("Previous content") && detail.text.contains("+base line"),
+            "{}",
+            detail.text
+        );
+        assert!(w.preview().unwrap().cursor.focused);
+
+        let Some(Effect::GitRead(stale)) = w.handle(Input::Char('~')) else {
+            panic!("expected an older parent request");
+        };
+        w.handle(Input::Char('q'));
+        w.finish_git_read(stale.run().await);
+        assert!(w.preview().is_none());
+        assert_eq!(w.cursor_line(), 0);
+        assert!(w.document.snapshot().to_string().starts_with("unsaved"));
+        assert_eq!(fs::read_to_string(renamed).unwrap(), changed);
+    }
+
+    #[tokio::test]
+    async fn first_parent_still_shows_its_commit_when_a_line_was_inserted() {
+        let (repo, path) = fixture();
+        fs::write(&path, "inserted\r\noriginal\r\nunchanged\r\nlast").unwrap();
+        git(repo.path(), &["add", "--all"]);
+        git(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Test Author",
+                "-c",
+                "user.email=den@example.invalid",
+                "commit",
+                "-qm",
+                "Insert a line",
+            ],
+        );
+        let mut w = Workspace::open(&path).unwrap();
+        let request = request(&mut w, 'L');
+        w.finish_git_read(request.run().await);
+        let Some(Effect::GitRead(parent)) = w.handle(Input::Char('~')) else {
+            panic!("expected a first-parent request from gL");
+        };
+        w.finish_git_read(parent.run().await);
+        let Some(PreviewContent::FullBlame(detail)) = w.preview().map(|p| &p.content) else {
+            panic!("expected parent details: {}", w.message);
+        };
+        assert!(detail.text.contains("Initial fixture"));
+        assert!(detail.text.contains("No unambiguous corresponding line"));
+        let Some(Effect::GitRead(root)) = w.handle(Input::Char('~')) else {
+            panic!("expected a request to check for a parent");
+        };
+        w.finish_git_read(root.run().await);
+        assert!(w.message.contains("no first parent"));
+        assert!(
+            w.preview().is_some(),
+            "keep the current commit view at the root"
+        );
+    }
+
+    #[tokio::test]
     async fn full_blame_shows_the_commit_body_and_only_the_hunk_for_the_line() {
         let (repo, path) = fixture();
         let renamed = path.with_file_name("bracket[é]\t.txt");
@@ -727,9 +647,10 @@ mod tests {
         let mut w = Workspace::open(&renamed).unwrap();
         let read = request(&mut w, 'L');
         w.finish_git_read(read.run().await);
-        let Some(PreviewContent::FullBlame(text)) = w.preview().map(|p| &p.content) else {
+        let Some(PreviewContent::FullBlame(blame)) = w.preview().map(|p| &p.content) else {
             panic!("{}", w.message);
         };
+        let text = &blame.text;
         assert!(
             text.contains("Test Author\nChange fixture\n\nFull commit body"),
             "{text}"
@@ -893,7 +814,7 @@ mod tests {
         let read = request(&mut w, 'L');
         w.finish_git_read(read.run().await);
         assert!(
-            matches!(w.preview().map(|p| &p.content), Some(PreviewContent::FullBlame(text)) if text == "Uncommitted line")
+            matches!(w.preview().map(|p| &p.content), Some(PreviewContent::FullBlame(blame)) if blame.text == "Uncommitted line")
         );
     }
 }

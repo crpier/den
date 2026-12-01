@@ -63,6 +63,7 @@ use block::BlockInput;
 pub use completion::PathCompletionRequest;
 pub use file_positions::SavedFilePosition;
 pub use format::{FormatRequest, FormatResponse};
+pub(crate) use git::BlameTable;
 pub(crate) use git::viewer::{
     Change as DiffChange, ContextLine as DiffContextLine, DiffHunk, DiffLine,
 };
@@ -232,6 +233,7 @@ pub struct Workspace {
     terminals: terminals::TerminalBuffers,
     nest: panes::Nest,
     project_root: Option<std::path::PathBuf>,
+    launch_directory: Option<std::path::PathBuf>,
 }
 
 impl Workspace {
@@ -286,6 +288,7 @@ impl Workspace {
             terminals: terminals::TerminalBuffers::default(),
             nest: panes::Nest::default(),
             project_root: None,
+            launch_directory: std::env::current_dir().ok(),
         }
     }
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -309,8 +312,9 @@ impl Workspace {
     pub fn handle(&mut self, input: Input) -> Option<Effect> {
         // A reply must never consume a newer key or land after a context
         // changed and then returned to the same cursor and mode.
+        self.fence_occurrences(&input);
         self.cancel_clipboard_paste();
-        if self.discard_rejected_insert_input(&input) {
+        if self.release_nest_navigation(&input) || self.discard_rejected_insert_input(&input) {
             return None;
         }
         if self.direct_search_feedback().is_some() {
@@ -359,6 +363,9 @@ impl Workspace {
             return None;
         }
         self.cancel_pending_refactor();
+        if input == Input::Char('~') && self.blame_preview_active() {
+            return self.blame_git_parent();
+        }
         let input = self.preview_input(input)?;
         if self.picker_opening() {
             return self.picker_input(input);
@@ -2255,7 +2262,9 @@ impl Workspace {
                 | GitPreview
                 | GitStage
                 | GitStageAll
+                | GitStageProject
                 | GitBlame { .. }
+                | GitBlameFile
                 | GitReset
                 | GitResetAll
                 | PickQuickfix
@@ -2572,7 +2581,9 @@ impl Workspace {
             GitPreview => self.show_git_hunk(),
             GitStage => return self.stage_git_hunk(),
             GitStageAll => return self.stage_all_git_hunks(),
+            GitStageProject => return self.stage_git_project(),
             GitBlame { full } => return self.blame_git_line(full),
+            GitBlameFile => return self.blame_git_file(),
             GitReset => return self.reset_git_hunk(),
             GitResetAll => return self.reset_all_git_hunks(),
             DiagnosticDetails => self.open_diagnostic_details(),
@@ -2923,7 +2934,8 @@ impl Workspace {
             Reload { discard_edits } => return self.start_reload(discard_edits),
             Save | SaveQuit => {
                 if self.document.is_nest_draft() {
-                    self.message = "Nest drafts stay in memory; Ctrl-s sends".into();
+                    self.message =
+                        "Nest drafts stay in memory; Ctrl-s follow-up, Ctrl-g steer".into();
                     return None;
                 }
                 if self.is_reloading(self.active_document_id()) {

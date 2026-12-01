@@ -259,7 +259,7 @@ fn paint_tree(
             .data
             .selected
             .as_ref()
-            .is_some_and(|file| file.path == item.path);
+            .is_some_and(|file| item.change.is_some() && file.path == item.path);
         if selected && focused || current {
             let color = if selected && focused {
                 theme.picker_selection

@@ -2,7 +2,7 @@
 use super::{DocumentId, Effect, PaneId, Position, Workspace};
 use crate::{
     editing::{
-        Command, Input, Mode, Motion,
+        Command, Input, Mode, Motion, PageSize,
         panes::{DiffColumns, DiffStage, Direction, GitDiffOptions, PaneCommand},
     },
     workspace::{
@@ -61,6 +61,7 @@ pub(crate) struct DiffViewer {
     pub(crate) tree_rows: Vec<TreeRow>,
     pub(crate) selected_row: usize,
     tree_top: usize,
+    tree_half_page: Option<(usize, usize)>,
     tree_query: Option<TreeQuery>,
     pub(crate) tree_focus: bool,
     pub(crate) hunk: usize,
@@ -75,9 +76,37 @@ pub(crate) struct TreeRow {
     pub(crate) expanded: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeRowKind {
+    File,
+    Directory,
+}
+
+struct TreeLocation {
+    path: PathBuf,
+    kind: TreeRowKind,
+}
+
+impl TreeRow {
+    fn kind(&self) -> TreeRowKind {
+        if self.change.is_some() {
+            TreeRowKind::File
+        } else {
+            TreeRowKind::Directory
+        }
+    }
+
+    fn location(&self) -> TreeLocation {
+        TreeLocation {
+            path: self.path.clone(),
+            kind: self.kind(),
+        }
+    }
+}
+
 pub(in crate::workspace) struct TreeSearchOrigin {
     pane: PaneId,
-    path: Option<PathBuf>,
+    location: Option<TreeLocation>,
     row: usize,
     top: usize,
 }
@@ -176,6 +205,7 @@ impl DiffViewer {
             tree_rows: Vec::new(),
             selected_row: 0,
             tree_top: 0,
+            tree_half_page: None,
             tree_query: None,
             tree_focus: options.tree && options.all,
             hunk: 0,
@@ -252,10 +282,23 @@ impl DiffViewer {
                     .map(Path::to_path_buf),
             );
         }
-        self.rebuild_tree(selected.as_deref());
+        self.rebuild_tree(
+            selected
+                .map(|path| TreeLocation {
+                    path,
+                    kind: TreeRowKind::File,
+                })
+                .as_ref(),
+        );
     }
 
-    fn rebuild_tree(&mut self, select: Option<&Path>) {
+    fn row_index(&self, location: &TreeLocation) -> Option<usize> {
+        self.tree_rows
+            .iter()
+            .position(|row| row.path == location.path && row.kind() == location.kind)
+    }
+
+    fn rebuild_tree(&mut self, select: Option<&TreeLocation>) {
         if self.options.all {
             self.tree_rows = self
                 .data
@@ -272,7 +315,7 @@ impl DiffViewer {
             self.rebuild_hierarchy();
         }
         self.selected_row = select
-            .and_then(|path| self.tree_rows.iter().position(|row| row.path == path))
+            .and_then(|location| self.row_index(location))
             .unwrap_or(0);
     }
 
@@ -355,6 +398,59 @@ impl DiffViewer {
     fn move_tree_cursor(&mut self, row: usize, height: u16) {
         self.tree_top = self.tree_top(height);
         self.selected_row = row;
+        self.tree_top = self.tree_top(height);
+    }
+
+    pub(super) fn reset_tree_scroll_on_resize(&mut self, height: u16) {
+        let rows = usize::from(height.saturating_sub(1).max(1));
+        if self
+            .tree_half_page
+            .is_some_and(|(old_rows, _)| old_rows != rows)
+        {
+            self.tree_half_page = None;
+        }
+    }
+
+    fn scroll_tree(&mut self, down: bool, size: PageSize, count: Option<usize>, height: u16) {
+        self.reset_tree_scroll_on_resize(height);
+        let rows = usize::from(height.saturating_sub(1).max(1));
+        let last = self.tree_rows.len().saturating_sub(1);
+        let top = self.tree_top(height);
+        let (top, row) = match size {
+            PageSize::Half => {
+                let distance = if let Some(count) = count {
+                    let distance = count.clamp(1, rows);
+                    self.tree_half_page = Some((rows, distance));
+                    distance
+                } else {
+                    self.tree_half_page
+                        .map_or((rows / 2).max(1), |(_, distance)| distance)
+                };
+                (
+                    step(top, down, distance, last),
+                    step(self.selected_row, down, distance, last),
+                )
+            }
+            PageSize::Full => {
+                let distance =
+                    super::super::scroll::page_stride(top, rows, self.tree_rows.len(), down)
+                        .saturating_mul(count.unwrap_or(1));
+                let next = step(top, down, distance, last);
+                if next == top {
+                    return;
+                }
+                (
+                    next,
+                    if down {
+                        next
+                    } else {
+                        (next + rows - 1).min(last)
+                    },
+                )
+            }
+        };
+        self.selected_row = row;
+        self.tree_top = top;
         self.tree_top = self.tree_top(height);
     }
 
@@ -474,10 +570,10 @@ impl Workspace {
         let viewer = self.diff_viewer(pane)?;
         Some(TreeSearchOrigin {
             pane,
-            path: viewer
+            location: viewer
                 .tree_rows
                 .get(viewer.selected_row)
-                .map(|row| row.path.clone()),
+                .map(TreeRow::location),
             row: viewer.selected_row,
             top: viewer.tree_top(self.active_pane_area().height),
         })
@@ -486,9 +582,9 @@ impl Workspace {
     pub(in crate::workspace) fn restore_diff_tree_search(&mut self, origin: &TreeSearchOrigin) {
         if let Some(viewer) = self.panes.diffs.items.get_mut(&origin.pane) {
             viewer.selected_row = origin
-                .path
+                .location
                 .as_ref()
-                .and_then(|path| viewer.tree_rows.iter().position(|row| &row.path == path))
+                .and_then(|location| viewer.row_index(location))
                 .unwrap_or_else(|| origin.row.min(viewer.tree_rows.len().saturating_sub(1)));
             viewer.tree_top = origin.top;
         }
@@ -793,10 +889,10 @@ impl Workspace {
             let cursor = viewer
                 .tree_rows
                 .get(viewer.selected_row)
-                .map(|row| row.path.clone());
+                .map(TreeRow::location);
             viewer.data.selected = data.selected;
             viewer.compared_revision = Some(pending.revision);
-            viewer.rebuild_tree(cursor.as_deref());
+            viewer.rebuild_tree(cursor.as_ref());
             return;
         }
         if let Load::Select { from_tree } = pending.kind
@@ -806,11 +902,13 @@ impl Workspace {
                 };
                 if from_tree {
                     viewer.tree_focus
-                        && viewer.layout(self.active_pane_area().width).0 != 0
+                        && self.diff_tree_visible()
                         && viewer
                             .tree_rows
                             .get(viewer.selected_row)
-                            .is_some_and(|row| selected.path == row.path)
+                            .is_some_and(|row| {
+                                row.kind() == TreeRowKind::File && selected.path == row.path
+                            })
                 } else {
                     viewer.options.all
                         && !viewer.tree_focus
@@ -921,7 +1019,8 @@ impl Workspace {
                 }
                 viewer.document = document;
                 viewer.editable = editable;
-                viewer.tree_focus &= viewer.options.tree;
+                viewer.tree_focus &= viewer.options.tree
+                    && !matches!(pending.kind, Load::Select { from_tree: true });
                 viewer.hunk = 0;
                 viewer.offset = 0;
                 viewer.horizontal = 0;
@@ -964,10 +1063,7 @@ impl Workspace {
     }
 
     fn finish_diff_list_refresh(&mut self, pending: Pending, data: DiffData) {
-        let Some(viewer) = self
-            .diff_viewer(pending.pane)
-            .filter(|viewer| viewer.options.all)
-        else {
+        let Some(viewer) = self.diff_viewer(pending.pane) else {
             return;
         };
         if viewer.data.root != data.root {
@@ -986,19 +1082,28 @@ impl Workspace {
         let Some(viewer) = self.panes.diffs.items.get_mut(&pending.pane) else {
             return;
         };
-        let current = viewer.data.selected.as_ref().map(|file| &file.path);
-        let current_unlisted = current.is_some_and(|path| !data.changes.contains_key(path));
+        let current = viewer.data.selected.as_ref().map(|file| TreeLocation {
+            path: file.path.clone(),
+            kind: TreeRowKind::File,
+        });
+        let current_unlisted = current
+            .as_ref()
+            .is_some_and(|file| !data.changes.contains_key(&file.path));
         let cursor = viewer
             .tree_rows
             .get(viewer.selected_row)
-            .map(|row| &row.path)
-            .filter(|path| data.changes.contains_key(*path))
-            .or(current)
-            .cloned();
+            .map(TreeRow::location);
         viewer.data.changes = data.changes;
         viewer.data.renames = data.renames;
         viewer.data.counts = data.counts;
-        viewer.rebuild_tree(cursor.as_deref());
+        viewer.rebuild_tree(current.as_ref());
+        // Directory rows are synthesized from changed files, so only the
+        // rebuilt rows can tell whether the old cursor path is still visible.
+        if let Some(location) = cursor
+            && let Some(row) = viewer.row_index(&location)
+        {
+            viewer.selected_row = row;
+        }
         self.message = if current_unlisted {
             "List refreshed; current file is no longer listed".into()
         } else {
@@ -1089,10 +1194,10 @@ impl Workspace {
         let pane = self.active_pane();
         let viewer = self.panes.diffs.items.get_mut(&pane)?;
         let row = viewer.tree_rows.get(viewer.selected_row)?;
-        if row.change.is_none() {
-            let path = row.path.clone();
-            tree_listing::toggle(&mut viewer.expanded, &path);
-            viewer.rebuild_tree(Some(&path));
+        if row.kind() == TreeRowKind::Directory {
+            let location = row.location();
+            tree_listing::toggle(&mut viewer.expanded, &location.path);
+            viewer.rebuild_tree(Some(&location));
             return None;
         }
         let start = viewer.data.root.clone();
@@ -1104,21 +1209,16 @@ impl Workspace {
         self.completion = None;
         match input {
             Input::Enter if self.modal.mode() == Mode::Normal => {
-                let area = self.active_pane_area();
-                if let Some(visible) = self
-                    .diff_viewer(self.active_pane())
-                    .filter(|v| v.tree_focus)
-                    .map(|v| area.height >= 2 && v.layout(area.width).0 != 0)
-                {
+                if self.diff_tree_focused() {
                     self.modal.cancel_pending();
-                    if visible {
+                    if self.diff_tree_visible() {
                         return self.enter_diff_tree();
                     }
                     self.message = "Resize to see the Changes tree".into();
                 }
                 None
             }
-            Input::Char('q') if self.modal.mode() == Mode::Normal => {
+            Input::Char('q') if self.modal.is_idle_normal() => {
                 self.modal.cancel_pending();
                 self.execute(Command::Quit { force: false })
             }
@@ -1126,16 +1226,65 @@ impl Workspace {
         }
     }
 
+    fn tab_diff_pane(&self) -> Option<PaneId> {
+        let active = self.active_pane();
+        if self.diff_viewer(active).is_some() {
+            return Some(active);
+        }
+        self.panes
+            .ids()
+            .into_iter()
+            .find(|&pane| self.diff_viewer(pane).is_some())
+    }
+
+    fn show_or_focus_changes(&mut self, pane: PaneId) -> Option<Effect> {
+        if pane != self.active_pane() {
+            self.focus_existing_pane(pane);
+            self.prepare_active_viewport();
+        }
+        let viewer = self.panes.diffs.items.get_mut(&pane)?;
+        if viewer.options.tree {
+            viewer.tree_focus = true;
+            return None;
+        }
+        let options = GitDiffOptions {
+            tree: true,
+            ..viewer.options
+        };
+        let root = viewer.data.root.clone();
+        let path = viewer
+            .data
+            .selected
+            .as_ref()
+            .map(|selected| selected.path.clone());
+        Some(self.diff_request(root, path, true, false, Load::ShowTree(options)))
+    }
+
     pub(in crate::workspace) fn route_diff_command(
         &mut self,
         command: &Command,
     ) -> Option<Option<Effect>> {
+        if let Command::Pane(
+            action @ (PaneCommand::ContextExplorer { .. } | PaneCommand::Explorer { .. }),
+        ) = command
+            && self.modal.mode() == Mode::Normal
+            && self.history_selection.is_none()
+            && !self.quickfix_focused()
+            && let Some(pane) = self.tab_diff_pane()
+        {
+            if matches!(action, PaneCommand::ContextExplorer { .. }) {
+                return Some(self.show_or_focus_changes(pane));
+            }
+            self.message =
+                "Open the project explorer in another tab; Space e focuses Changes here".into();
+            return Some(None);
+        }
         let pane = self.active_pane();
         self.diff_viewer(pane)?;
         let area = self.active_pane_area();
         let quickfix_focused = self.quickfix_focused();
+        let tree_visible = self.diff_tree_visible();
         let viewer = self.panes.diffs.items.get_mut(&pane)?;
-        let tree_visible = viewer.layout(area.width).0 != 0;
         let tree_focus = viewer.tree_focus && !quickfix_focused;
         let (count, command) = match command {
             Command::Counted { count, command } => (*count, command.as_ref()),
@@ -1166,8 +1315,12 @@ impl Workspace {
                     Load::Conflict(*stage),
                 )));
             }
-            Command::Pane(PaneCommand::RefreshDiffList)
-                if !quickfix_focused && viewer.options.all =>
+            Command::Pane(PaneCommand::RefreshDiffList) | Command::Reload { .. }
+                if !quickfix_focused
+                    && match command {
+                        Command::Reload { .. } => tree_focus,
+                        _ => viewer.options.all,
+                    } =>
             {
                 let root = viewer.data.root.clone();
                 self.invalidate_macro_recording();
@@ -1178,28 +1331,6 @@ impl Workspace {
                     false,
                     Load::RefreshList,
                 )));
-            }
-            Command::Pane(PaneCommand::ContextExplorer) if !quickfix_focused => {
-                if !viewer.options.tree {
-                    let options = GitDiffOptions {
-                        tree: true,
-                        ..viewer.options
-                    };
-                    let root = viewer.data.root.clone();
-                    let path = viewer
-                        .data
-                        .selected
-                        .as_ref()
-                        .map(|selected| selected.path.clone());
-                    return Some(Some(self.diff_request(
-                        root,
-                        path,
-                        true,
-                        false,
-                        Load::ShowTree(options),
-                    )));
-                }
-                viewer.tree_focus = true;
             }
             Command::Pane(PaneCommand::Focus(direction, _)) if !quickfix_focused => match direction
             {
@@ -1301,11 +1432,32 @@ impl Workspace {
                 prefix: '/' | '?', ..
             } if tree_focus => return None,
             Command::OpenPrompt { prefix: ':', .. } => return None,
-            Command::Move(_) | Command::RepeatSearch { .. } | Command::ScrollPage { .. }
-                if tree_focus && (!tree_visible || area.height < 2) =>
+            Command::Move(_)
+            | Command::RepeatSearch { .. }
+            | Command::ScrollPage { .. }
+            | Command::Pane(PaneCommand::FollowFile { .. })
+                if tree_focus && !tree_visible =>
             {
                 self.message = "Resize to see the Changes tree".into();
             }
+            Command::Pane(PaneCommand::FollowFile {
+                with_line: false, ..
+            }) if tree_focus => {
+                if viewer
+                    .data
+                    .selected
+                    .as_ref()
+                    .is_some_and(|file| viewer.data.changes.contains_key(&file.path))
+                {
+                    viewer.reveal_selected();
+                    viewer.tree_top = viewer.tree_top(area.height);
+                } else {
+                    self.message = "The compared file is not listed".into();
+                }
+            }
+            Command::Pane(PaneCommand::FollowFile {
+                with_line: true, ..
+            }) if tree_focus => {}
             Command::RepeatSearch { reverse, count } if tree_focus => {
                 let result = viewer
                     .tree_query
@@ -1357,6 +1509,15 @@ impl Workspace {
                     };
                     viewer.offset = 0;
                 }
+            }
+            Command::Move(Motion::Line(row)) if tree_focus => {
+                viewer.move_tree_cursor(
+                    (*row).min(viewer.tree_rows.len().saturating_sub(1)),
+                    area.height,
+                );
+            }
+            Command::ScrollPage { down, size, count } if tree_focus => {
+                viewer.scroll_tree(*down, *size, *count, area.height);
             }
             Command::ScrollPage { down, .. } => viewer.step(
                 *down,

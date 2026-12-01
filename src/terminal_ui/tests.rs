@@ -6,6 +6,147 @@ use ratatui::{
 use std::{fs, sync::atomic::AtomicUsize};
 
 #[test]
+fn markdown_breadcrumbs_follow_live_source_and_the_saved_reader_independently() {
+    use crate::workspace::Effect;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guide.md");
+    let saved = "Intro\r\n\r\n# Guide\r\n\r\n![Photo](missing.png)\r\n\r\n**Install**\r\n-----------\r\n\r\n#### Linux\r\n\r\nLinux body with emoji 🐧.\r\n\r\n```md\r\n# Not a section\r\n```\r\n\r\n### macOS\r\n\r\nApple body.\r\n\r\n# Next\r\n\r\nNext body.";
+    fs::write(&path, saved).unwrap();
+    let mut workspace = Workspace::open(&path).unwrap();
+    let mut syntax = Syntax::default();
+    let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
+    let status = |terminal: &Terminal<TestBackend>| -> String {
+        (0..120)
+            .map(|x| terminal.backend().buffer()[(x, 13)].symbol())
+            .collect()
+    };
+    let caret_at = |workspace: &mut Workspace, needle: &str| {
+        workspace.view.cursor = workspace
+            .document
+            .snapshot()
+            .to_string()
+            .find(needle)
+            .unwrap();
+    };
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    let stale = syntax.next_request().unwrap().run(&AtomicUsize::new(0));
+    caret_at(&mut workspace, "#### Linux");
+    workspace.handle(Input::Char('A'));
+    workspace.handle(Input::Paste(" live".into()));
+    workspace.handle(Input::Escape);
+    caret_at(&mut workspace, "Linux body");
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    syntax.finish(stale);
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    assert!(!status(&terminal).contains("# Linux"));
+    let current = syntax.next_request().unwrap().run(&AtomicUsize::new(0));
+    syntax.finish(current);
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    assert!(
+        status(&terminal).contains("# Guide > # Install > # Linux live"),
+        "{}",
+        status(&terminal)
+    );
+
+    workspace.handle(Input::Char(' '));
+    let Some(Effect::Open(request)) = workspace.handle(Input::Char('m')) else {
+        panic!("expected a Markdown reader request");
+    };
+    workspace.finish_open(request.read(None));
+    for (needle, trail) in [
+        ("Intro", None),
+        ("Install", Some("# Guide > # Install")),
+        ("Linux body", Some("# Guide > # Install > # Linux")),
+        ("# Not a section", Some("# Guide > # Install > # Linux")),
+        ("Apple body", Some("# Guide > # Install > # macOS")),
+        ("Next body", Some("# Next")),
+    ] {
+        caret_at(&mut workspace, needle);
+        terminal
+            .draw(|frame| render(frame, &mut workspace))
+            .unwrap();
+        let row = status(&terminal);
+        assert!(row.contains("[Rendered]"), "{row}");
+        assert!(
+            !row.contains("Linux live") && !row.contains("Not a section"),
+            "{row}"
+        );
+        match trail {
+            Some(trail) => assert!(row.contains(trail), "{row}"),
+            None => assert!(!row.contains("# Guide"), "{row}"),
+        }
+        assert!(
+            row.ends_with(&format!("{}:1", workspace.cursor_line() + 1)),
+            "{row}"
+        );
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), saved);
+}
+
+#[test]
+fn occurrence_background_marks_only_the_motion_ring_and_never_uses_a_stale_reply() {
+    use crate::lsp::{LookupResponse, LookupResult};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scope.rs");
+    let text = "fn f(value: i32) {\n    let _ = value + value;\n    let value = 2; // value\n}\n";
+    fs::write(&path, text).unwrap();
+    let mut workspace = Workspace::open(&path).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(54, 10)).unwrap();
+    let ranges: Vec<_> = text
+        .match_indices("value")
+        .take(3)
+        .map(|(start, word)| start..start + word.len())
+        .collect();
+    let reply = |id| LookupResponse {
+        id,
+        result: Ok(LookupResult::OccurrenceRing(ranges.clone())),
+    };
+    let marks = |terminal: &mut Terminal<TestBackend>, workspace: &mut Workspace| -> Vec<_> {
+        terminal.draw(|frame| render(frame, workspace)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..5)
+            .map(|y| {
+                (0..54)
+                    .filter(|&x| {
+                        buffer[(x, y)].bg == Color::from(Theme::MACCHIATO.symbol_occurrence)
+                    })
+                    .count()
+            })
+            .collect()
+    };
+
+    workspace.view.cursor = ranges[0].start + 1;
+    let request = workspace.request_occurrence_preview().unwrap();
+    workspace.handle(Input::Char('l'));
+    workspace.handle(Input::Char('h'));
+    workspace.finish_lookup(reply(request.id));
+    assert_eq!(marks(&mut terminal, &mut workspace), [0; 5]);
+
+    let request = workspace.request_occurrence_preview().unwrap();
+    workspace.finish_lookup(reply(request.id));
+    assert_eq!(marks(&mut terminal, &mut workspace), [5, 10, 0, 0, 0]);
+    for &expected in &[ranges[1].start, ranges[2].start, ranges[0].start] {
+        assert!(workspace.handle(Input::Control('n')).is_none());
+        assert_eq!(workspace.view.cursor, expected);
+        assert_eq!(marks(&mut terminal, &mut workspace), [5, 10, 0, 0, 0]);
+    }
+    assert!(workspace.handle(Input::Control('p')).is_none());
+    assert_eq!(workspace.view.cursor, ranges[2].start);
+    workspace.handle(Input::Char(':'));
+    assert_eq!(marks(&mut terminal, &mut workspace), [0; 5]);
+    assert!(workspace.request_occurrence_preview().is_none());
+    workspace.handle(Input::Control('c'));
+    let request = workspace.request_occurrence_preview().unwrap();
+    workspace.handle(Input::Char('i'));
+    workspace.handle(Input::Char('x'));
+    workspace.handle(Input::Escape);
+    workspace.finish_lookup(reply(request.id));
+    assert_eq!(marks(&mut terminal, &mut workspace), [0; 5]);
+}
+
+#[test]
 fn active_guide_waits_for_a_stable_block_without_holding_the_caret() {
     let mut workspace = Workspace::new(Document::from_text(
         "root\n  outer\n    transient\n  shallow\n    deep\n    same block\nroot",

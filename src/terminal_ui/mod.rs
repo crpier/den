@@ -1,7 +1,7 @@
 //! Ratatui presentation and Termina input. No document mutations live here.
 use crate::{
     document::{Document, Severity},
-    editing::{Input, Mode, columns::cell_width, motions::visible_bracket_pair},
+    editing::{Input, Mode, columns::cell_width, motions::visible_bracket_pair, showcmd},
     lsp::Progress,
     syntax::{self, Syntax},
     theme::{Theme, ThemeColor},
@@ -429,10 +429,17 @@ fn render_frame_with_decorations(
     let reading_diff = workspace.diff_tool_focus();
     let diff_tree = workspace.diff_tree_focused();
     let tree_search = workspace.tree_search_prompt();
+    let position = (quickfix || (!shell_input && !reading_diff)).then(|| {
+        let owner = workspace.quickfix_buffer().unwrap_or(workspace);
+        format!("{}:{}", owner.cursor_line() + 1, owner.cursor_column() + 1)
+    });
+    let status_width = position.as_ref().map_or(area.width, |at| {
+        area.width.saturating_sub(at.len() as u16 + 1)
+    });
     let label = if shell_input {
         "TERMINAL INPUT"
     } else if let Some(picker) = workspace.picker() {
-        input_mode_label(picker.query_view().mode, area.width)
+        input_mode_label(picker.query_view().mode, status_width)
     } else if let Some(label) = report_label {
         label
     } else if history.is_some() {
@@ -448,14 +455,14 @@ fn render_frame_with_decorations(
             workspace
                 .quickfix_buffer()
                 .map_or(Mode::Normal, |buffer| buffer.modal.mode()),
-            area.width,
+            status_width,
         )
     } else if diff_tree && mode == Mode::Normal {
         "CHANGES"
     } else if reading_diff && mode == Mode::Normal {
         "GIT DIFF"
     } else {
-        input_mode_label(mode, area.width)
+        input_mode_label(mode, status_width)
     };
     let label = workspace
         .prompt()
@@ -463,8 +470,8 @@ fn render_frame_with_decorations(
         .map_or_else(
             || label.to_owned(),
             |prompt| {
-                let mode = input_mode_label(prompt.mode, area.width);
-                if usize::from(area.width) < label.len() + mode.len() + 4 {
+                let mode = input_mode_label(prompt.mode, status_width);
+                if usize::from(status_width) < label.len() + mode.len() + 4 {
                     mode.to_owned()
                 } else {
                     format!("{label} · {mode}")
@@ -473,7 +480,12 @@ fn render_frame_with_decorations(
         );
     let filter_mode = workspace.picker().map(|picker| picker.filter_mode());
     let label = if let Some(filter) = filter_mode {
-        format!("{label} · {filter}")
+        let full = format!("{label} · {filter}");
+        if display_width(&full, 0) < usize::from(status_width) {
+            full
+        } else {
+            filter.to_owned()
+        }
     } else {
         label
     };
@@ -492,7 +504,7 @@ fn render_frame_with_decorations(
         None
     };
     let mut label = if let Some(name) = recording {
-        if usize::from(area.width) > display_width(&label, 0) + 10 {
+        if usize::from(status_width) > display_width(&label, 0) + 10 {
             format!("{label} [rec @{name}]")
         } else {
             format!("@{name} {label}")
@@ -605,6 +617,11 @@ fn render_frame_with_decorations(
                     highlights,
                     git: git.as_deref(),
                     spelling: spelling.as_deref().unwrap_or_default(),
+                    occurrences: if focused {
+                        workspace.occurrence_highlights()
+                    } else {
+                        &[]
+                    },
                     focused,
                     explorer: explorer.then_some((&*workspace, document_id)),
                     guide,
@@ -670,19 +687,27 @@ fn render_frame_with_decorations(
         let document = workspace.active_document_id();
         let terminal = workspace.terminal_label(document);
         let path = if workspace.document.is_nest_draft() {
-            "Nest prompt · Ctrl-s sends".into()
+            format!(
+                "Nest {} · Ctrl-s follow-up · Ctrl-g steer",
+                workspace.nest_identity()
+            )
+        } else if workspace.document.is_nest() && !workspace.nest_identity().is_empty() {
+            format!("Nest {}", workspace.nest_identity())
         } else {
             workspace.item_label(document).unwrap_or_else(|| {
                 let document = &workspace.document;
                 if let Some(url) = document.web_label() {
                     return url.into();
                 }
-                if let Some(label) = document.rendered_label() {
-                    return label;
+                if let Some(mut path) = workspace.status_file_path() {
+                    if document.rendered_markdown().is_some() {
+                        path.push_str(" [Rendered]");
+                    }
+                    return path;
                 }
                 document
-                    .path()
-                    .map_or_else(|| "[No Name]".into(), |path| path.display().to_string())
+                    .rendered_label()
+                    .unwrap_or_else(|| "[No Name]".into())
             })
         };
         let modified = if workspace.document.is_dirty() {
@@ -694,7 +719,62 @@ fn render_frame_with_decorations(
         let search_feedback = search_prompt
             .then(|| search_owner.search_prompt_feedback())
             .flatten();
-        let mut position = None;
+        let row = Rect::new(area.x, body.bottom(), area.width, 1);
+        let style = Style::default()
+            .fg(theme.status_foreground.into())
+            .bg(theme.status_background.into());
+        let mut left = row;
+        if let Some(at) = position {
+            let width = row.width.min(at.len() as u16);
+            left.width -= width;
+            frame.render_widget(
+                Paragraph::new(&at[at.len() - usize::from(width)..]).style(style),
+                Rect::new(left.right(), row.y, width, 1),
+            );
+            // Keep a gap even when the status to the left is clipped.
+            if left.width > 0 {
+                left.width -= 1;
+                frame
+                    .buffer_mut()
+                    .set_style(Rect::new(left.right(), row.y, 1, 1), style);
+            }
+        }
+        let pending_keys = if shell_input
+            || report_label.is_some()
+            || history.is_some()
+            || workspace.picker_opening()
+            || workspace.command_opening()
+            || workspace.diff_tree_loading()
+            || workspace.confirming_buffer_close()
+            || workspace.reviewing_refactor()
+            || workspace.explorer_review().is_some()
+            || search_owner.direct_search_feedback().is_some()
+            || search_owner.search_submission_pending()
+        {
+            ""
+        } else if let Some(picker) = workspace.picker() {
+            picker.query_view().pending_keys
+        } else if let Some(prompt) = workspace.prompt() {
+            prompt.pending_keys
+        } else {
+            search_owner.modal.pending_keys()
+        };
+        let pending_keys = showcmd::suffix(pending_keys, usize::from(left.width));
+        if !pending_keys.is_empty() {
+            let width = display_width(pending_keys, 0) as u16;
+            left.width -= width;
+            frame.render_widget(
+                Paragraph::new(pending_keys).style(style),
+                Rect::new(left.right(), row.y, width, 1),
+            );
+            if left.width > 0 {
+                left.width -= 1;
+                frame
+                    .buffer_mut()
+                    .set_style(Rect::new(left.right(), row.y, 1, 1), style);
+            }
+        }
+        let mut path_status = false;
         let status = if workspace.picker_opening() || workspace.command_opening() {
             "Esc: cancel open".into()
         } else if workspace.diff_tree_loading() {
@@ -716,7 +796,7 @@ fn render_frame_with_decorations(
                 .and_then(|detail| detail.split_once(':'))
                 .map(|(offset, _)| format!("{prefix}: error @{offset}"));
             let full = format!("{prefix}: {feedback}");
-            if display_width(&full, 0) > usize::from(area.width) {
+            if display_width(&full, 0) > usize::from(left.width) {
                 short.unwrap_or(full)
             } else {
                 full
@@ -724,7 +804,7 @@ fn render_frame_with_decorations(
         } else if search_rect.is_some_and(|rect| rect.height < 3 || rect.width < 8) {
             let mode = workspace
                 .prompt()
-                .map_or("", |prompt| input_mode_label(prompt.mode, area.width));
+                .map_or("", |prompt| input_mode_label(prompt.mode, status_width));
             format!(
                 "{} {mode}",
                 if tree_search {
@@ -748,30 +828,13 @@ fn render_frame_with_decorations(
             });
             format!(" {label}  {}", path.as_deref().unwrap_or_default())
         } else if quickfix {
-            let at = format!(
-                "{}:{}",
-                search_owner.cursor_line() + 1,
-                search_owner.cursor_column() + 1
-            );
-            let text = format!(" {label}  [Quickfix List] [-]  {at}");
-            position = Some(at);
-            text
+            format!(" {label}  [Quickfix List] [-]")
         } else if shell_input || reading_diff {
             format!(" {label}  {path}")
         } else {
-            let at = format!(
-                "{}:{}",
-                workspace.cursor_line() + 1,
-                workspace.cursor_column() + 1
-            );
-            let text = format!(" {label}  {path}{modified}  {at}");
-            position = Some(at);
-            text
+            path_status = true;
+            format!(" {label}  {path}{modified}")
         };
-        let row = Rect::new(area.x, body.bottom(), area.width, 1);
-        let style = Style::default()
-            .fg(theme.status_foreground.into())
-            .bg(theme.status_background.into());
         let search = (!shell_input && !diff_tree)
             .then(|| {
                 search_owner
@@ -783,11 +846,15 @@ fn render_frame_with_decorations(
                 Some(hit) => format!("  {hit}/{total} "),
                 None => format!("  –/{total} "),
             });
-        // Reserve the right edge for the count without clipping the mode label.
-        let mut left = row;
+        // Search feedback may use spare room before the coordinates, never after them.
         if let Some(search) = search {
             let width = display_width(&search, 0) as u16;
-            if usize::from(row.width) >= usize::from(width) + display_width(&label, 0) + 2 {
+            let minimum = if path_status || quickfix && !search_prompt {
+                display_width(&label, 0) + 2
+            } else {
+                display_width(&status, 0)
+            };
+            if usize::from(left.width) >= usize::from(width) + minimum {
                 left.width -= width;
                 frame.render_widget(
                     Paragraph::new(search).style(style),
@@ -796,16 +863,27 @@ fn render_frame_with_decorations(
             }
         }
         let mut status = safe_text(&status);
-        if let Some(at) = position {
+        if path_status {
             let width = usize::from(left.width);
             let mut occupied = display_width(&status, 0);
-            if occupied > width {
-                let fixed = display_width(&format!(" {label}  {modified}  {at}"), 0);
+            if occupied > width
+                && !workspace.nest_identity().is_empty()
+                && (workspace.document.is_nest() || workspace.document.is_nest_draft())
+            {
+                let id = workspace
+                    .nest_identity()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default();
+                status = format!(" {id} {label}");
+                occupied = display_width(&status, 0);
+            } else if occupied > width {
+                let fixed = display_width(&format!(" {label}  {modified}"), 0);
                 status = if width <= fixed {
-                    format!(" {label} {at}{modified}")
+                    format!(" {label}{modified}")
                 } else {
                     let path = buffer_row::identity_suffix(&safe_text(&path), width - fixed);
-                    format!(" {label}  {path}{modified}  {at}")
+                    format!(" {label}  {path}{modified}")
                 };
                 occupied = display_width(&status, 0);
             }
@@ -815,7 +893,7 @@ fn render_frame_with_decorations(
                 && !quickfix
                 && !diff_tree
                 && terminal.is_none()
-                && let Some(crumbs) = breadcrumb_label(workspace.breadcrumbs(), budget)
+                && let Some(crumbs) = breadcrumbs_for_status(workspace, syntax.as_deref(), budget)
             {
                 status.push_str("  ");
                 status.push_str(&crumbs);
@@ -1038,12 +1116,25 @@ fn render_frame_with_decorations(
                     &mut preview.cursor,
                     theme,
                 ),
+                PreviewContent::BlameFile(table) => preview::paint_file_blame(
+                    frame,
+                    focused_rect,
+                    table,
+                    &mut preview.cursor,
+                    theme,
+                ),
+                PreviewContent::FullBlame(blame) => completion::paint_read_only_help(
+                    frame,
+                    focused_rect,
+                    cursor,
+                    ("Full Git blame · ~ parent", &blame.text),
+                    &mut preview.cursor,
+                    theme,
+                ),
                 PreviewContent::Symbol(text)
                 | PreviewContent::LinkDestination(text)
-                | PreviewContent::Blame(text)
-                | PreviewContent::FullBlame(text) => {
+                | PreviewContent::Blame(text) => {
                     let title = match preview.content {
-                        PreviewContent::FullBlame(_) => "Full Git blame",
                         PreviewContent::Blame(_) => "Git blame",
                         PreviewContent::LinkDestination(_) => "Link destination",
                         _ => "Symbol help",
@@ -1445,10 +1536,13 @@ fn input_mode_label(mode: Mode, width: u16) -> &'static str {
     if width <= 12
         && let Mode::Visual(kind) = mode
     {
-        return match kind {
-            SelectionKind::Characterwise => "V-CHAR",
-            SelectionKind::Linewise => "V-LINE",
-            SelectionKind::Blockwise => "V-BLOCK",
+        return match (kind, width <= 7) {
+            (SelectionKind::Characterwise, true) => "VC",
+            (SelectionKind::Linewise, true) => "VL",
+            (SelectionKind::Blockwise, true) => "VB",
+            (SelectionKind::Characterwise, false) => "V-CHAR",
+            (SelectionKind::Linewise, false) => "V-LINE",
+            (SelectionKind::Blockwise, false) => "V-BLOCK",
         };
     }
     match mode {
@@ -1668,23 +1762,58 @@ fn paint_command_prompt(
     frame.set_cursor_position(cursor);
 }
 
-fn breadcrumb_label(scopes: Vec<&crate::lsp::SymbolScope>, budget: usize) -> Option<String> {
+fn breadcrumbs_for_status(
+    workspace: &Workspace,
+    syntax: Option<&Syntax>,
+    budget: usize,
+) -> Option<String> {
+    use crate::document::rendered_markdown::heading_trail;
+
+    let document = &workspace.document;
+    if !document.is_nest()
+        && let Some(headings) = document
+            .rendered_markdown()
+            .map(|rendered| rendered.headings.as_slice())
+            .or_else(|| {
+                syntax?.markdown_headings(workspace.active_document_id(), document.revision())
+            })
+    {
+        return breadcrumb_label(
+            heading_trail(headings, workspace.view.cursor)
+                .into_iter()
+                .map(|heading| ("#", heading.title.as_str())),
+            budget,
+        );
+    }
+    breadcrumb_label(
+        workspace
+            .breadcrumbs()
+            .into_iter()
+            .map(|scope| (symbol_icon(scope.kind), scope.name.as_str())),
+        budget,
+    )
+}
+
+fn symbol_icon(kind: u8) -> &'static str {
     const ICONS: [&str; 27] = [
         "", "󰈙", "", "󰌗", "", "󰌗", "󰆧", "", "", "", "󰕘", "󰕘", "󰊕", "󰆧", "󰏿", "󰀬", "󰎠", "◩",
         "󰅪", "󰅩", "󰌋", "󰟢", "", "󰌗", "", "󰆕", "󰊄",
     ];
-    if budget < 3 || scopes.is_empty() {
-        return None;
+    if kind == 255 {
+        "󰉨"
+    } else {
+        ICONS.get(usize::from(kind)).copied().unwrap_or("")
     }
-    let labels: Vec<_> = scopes
+}
+
+fn breadcrumb_label<'a>(
+    crumbs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    budget: usize,
+) -> Option<String> {
+    let labels: Vec<_> = crumbs
         .into_iter()
-        .map(|scope| {
-            let icon = if scope.kind == 255 {
-                "󰉨"
-            } else {
-                ICONS.get(usize::from(scope.kind)).copied().unwrap_or("")
-            };
-            let name = safe_text(&scope.name);
+        .map(|(icon, name)| {
+            let name = safe_text(name);
             if icon.is_empty() {
                 name
             } else {
@@ -1836,6 +1965,7 @@ struct DocumentStyle<'a> {
     bracket_mode: Option<Mode>,
     git: Option<&'a GitChanges>,
     spelling: &'a [std::ops::Range<usize>],
+    occurrences: &'a [std::ops::Range<usize>],
     argument: Option<std::ops::Range<usize>>,
     yank: Option<&'a crate::workspace::YankShape>,
     surround: Option<&'a std::ops::Range<usize>>,
@@ -1954,6 +2084,7 @@ fn paint_quickfix(
             bracket_mode: None,
             git: None,
             spelling: &[],
+            occurrences: &[],
             argument: None,
             yank: None,
             surround: None,
@@ -2058,6 +2189,7 @@ fn paint_document(
         bracket_mode,
         git,
         spelling,
+        occurrences,
         argument,
         yank,
         surround,
@@ -2436,6 +2568,11 @@ fn paint_document(
                 search_style
             } else if paired {
                 bracket_style
+            } else if occurrences
+                .get(occurrences.partition_point(|range| range.end <= at))
+                .is_some_and(|range| range.contains(&at))
+            {
+                Style::default().bg(theme.symbol_occurrence.into())
             } else if guide && (column..column + cells).contains(&GUIDE_COLUMN) {
                 guide_style
             } else {

@@ -57,7 +57,7 @@ pub(super) fn paint(frame: &mut Frame, area: Rect, picker: &mut Picker, theme: &
         }
     }
     if rect.is_empty() {
-        picker.set_results_visible(false);
+        picker.set_results_viewport(0, 0);
         return rect;
     }
     let wide = area.width >= WIDE;
@@ -80,7 +80,13 @@ pub(super) fn paint(frame: &mut Frame, area: Rect, picker: &mut Picker, theme: &
         (rect, None)
     };
     let inner = if bordered {
-        panel(frame, main, &picker.heading(), picker.title_badge(), theme)
+        panel(
+            frame,
+            main,
+            &picker.heading(),
+            Some(picker.title_badge()),
+            theme,
+        )
     } else {
         clear_overlay(frame, main, theme);
         main
@@ -470,9 +476,9 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
     } else {
         None
     };
-    picker.set_results_visible(!area.is_empty());
     let rows = usize::from(area.height);
     let start = picker.first_visible_row(rows);
+    picker.set_results_viewport(start, rows);
     let muted = Style::default().fg(theme.picker_muted.into());
     let has_marks = picker.marked_count() != 0;
     let keymap_columns = KeymapColumns::new(area.width, picker.shows_all_keymaps());
@@ -541,6 +547,17 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
                 let (glyph, style) = icon(label, theme);
                 spans.push(Span::styled(format!(" {glyph} "), style));
                 path_spans(&mut spans, label, path_budget.into(), theme, &mut matches);
+            }
+            PickerRowKind::Nest(current) => {
+                spans.push(Span::styled(
+                    if current { "* " } else { "  " },
+                    Style::default().fg(theme.picker_accent.into()),
+                ));
+                matches.push(&mut spans, &safe_text(label), |_| Style::default());
+                if !detail.is_empty() {
+                    spans.push(Span::raw("  "));
+                    matches.push(&mut spans, &safe_text(detail), |_| muted);
+                }
             }
             PickerRowKind::Branch(current) => {
                 spans.push(Span::styled(if current { "* " } else { "  " }, muted));
@@ -649,20 +666,30 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
                 }
                 if !detail.is_empty() && !matches!(other, PickerRowKind::Changed(_)) {
                     spans.push(Span::raw(" "));
-                    let detail = grep.map_or_else(
-                        || clipped(detail, 300),
+                    let source = detail;
+                    let (display, start) = grep.map_or_else(
+                        || (clipped(source, 300), 0),
                         |(_, _, column)| {
-                            grep_excerpt(detail, column - 1, usize::from(area.width / 2).max(8))
+                            grep_excerpt_at(source, column - 1, usize::from(area.width / 2).max(8))
                         },
                     );
-                    let detail = safe_text(&detail);
-                    let hits = literal_hits(&detail, picker.literal_match());
-                    matches.push(&mut spans, &detail, |byte| {
+                    let display = safe_text(&display);
+                    let hits = literal_hits(&display, picker.literal_match());
+                    let colors = picker.row_colors(row);
+                    let prefix = if start == 0 { 0 } else { '…'.len_utf8() };
+                    matches.push(&mut spans, &display, |byte| {
+                        let style = Style::default();
                         if hits.iter().any(|hit| hit.contains(&byte)) {
-                            Style::default().fg(theme.picker_accent.into())
-                        } else {
-                            Style::default()
+                            return style.fg(theme.picker_accent.into());
                         }
+                        byte.checked_sub(prefix)
+                            .map(|column| start + column)
+                            .filter(|&offset| {
+                                source.as_bytes().get(offset) == display.as_bytes().get(byte)
+                            })
+                            .and_then(|offset| crate::syntax::role_at(colors, offset))
+                            .and_then(|role| theme.syntax.color(role))
+                            .map_or(style, |color| style.fg(color.into()))
                     });
                 }
             }
@@ -1058,16 +1085,17 @@ fn grep_path(path: &str, width: usize) -> String {
     }
 }
 
-fn grep_excerpt(text: &str, mut hit: usize, width: usize) -> String {
+fn grep_excerpt(text: &str, hit: usize, width: usize) -> String {
+    grep_excerpt_at(text, hit, width).0
+}
+
+fn grep_excerpt_at(text: &str, mut hit: usize, width: usize) -> (String, usize) {
     hit = hit.min(text.len());
     while !text.is_char_boundary(hit) {
         hit -= 1;
     }
-    if hit < width / 2 {
-        return clipped(text, width);
-    }
-    if width < 2 {
-        return clipped(text, width);
+    if hit < width / 2 || width < 2 {
+        return (clipped(text, width), 0);
     }
     let start = text[..hit]
         .grapheme_indices(true)
@@ -1075,9 +1103,9 @@ fn grep_excerpt(text: &str, mut hit: usize, width: usize) -> String {
         .nth(width / 8)
         .map_or(0, |(byte, _)| byte);
     if start == 0 {
-        return clipped(text, width);
+        return (clipped(text, width), 0);
     }
-    format!("…{}", clipped(&text[start..], width - 1))
+    (format!("…{}", clipped(&text[start..], width - 1)), start)
 }
 
 fn clipped(text: &str, width: usize) -> String {

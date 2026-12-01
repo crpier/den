@@ -1,8 +1,9 @@
 use super::{DocumentId, Effect, Mode, PaneId, PreviewContent, Workspace, picker::Picker};
 use crate::{
-    editing::LookupKind,
-    lsp::{LookupRequest, LookupResponse, LookupResult, LookupTarget, Source},
+    editing::{Input, LookupKind},
+    lsp::{Language, LookupRequest, LookupResponse, LookupResult, LookupTarget, Source},
 };
+use std::{ops::Range, path::Path};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Origin {
@@ -23,6 +24,8 @@ pub(super) struct LookupState {
     serial: u64,
     pub(super) pending: Option<(u64, Origin, LookupKind)>,
     pub(super) picker_origin: Option<(Origin, LookupKind)>,
+    // An empty ring records a settled miss so idle scheduling doesn't retry it.
+    occurrences: Option<(Origin, Vec<Range<usize>>)>,
 }
 
 impl LookupKind {
@@ -30,6 +33,7 @@ impl LookupKind {
         match self {
             Self::Definition => "Definitions",
             Self::References => "References",
+            Self::OccurrencePreview | Self::Occurrences { .. } => "Symbol occurrences",
             Self::Implementations => "Implementations",
             Self::Symbols => "Document symbols",
             Self::Hover => "Symbol help",
@@ -47,7 +51,137 @@ impl Workspace {
         }
     }
 
+    fn occurrence_editor_focused(&self) -> bool {
+        self.modal.mode() == Mode::Normal
+            && self.prompt_limit.is_none()
+            && self.prompt.is_none()
+            && self.preview().is_none()
+            && self.picker.is_none()
+            && !self.picker_opening()
+            && self.direct_search_feedback().is_none()
+            && !self.command_opening()
+            && !self.has_refactor_input()
+            && self.history_selection.is_none()
+            && !self.quickfix_focused()
+            && !self.diff_tool_focus()
+            && !self.terminal_input_mode()
+    }
+
+    pub fn occurrence_lookup_pending(&self, id: u64) -> bool {
+        matches!(self.lookups.pending, Some((pending, origin, kind))
+            if kind.is_occurrence() && pending == id && origin == self.lookup_origin())
+            && self.occurrence_editor_focused()
+    }
+
+    pub(super) fn fence_occurrences(&mut self, input: &Input) {
+        if matches!(self.lookups.pending, Some((_, _, kind)) if kind.is_occurrence()) {
+            self.lookups.pending = None;
+        }
+        if !matches!(input, Input::Control('n' | 'p') | Input::Char('0'..='9')) {
+            self.lookups.occurrences = None;
+        }
+    }
+
+    // Both rendering and motion read this one validated list, never a fresh
+    // server reply midway through a highlighted cycle.
+    pub(crate) fn occurrence_highlights(&self) -> &[Range<usize>] {
+        self.lookups
+            .occurrences
+            .as_ref()
+            .filter(|(origin, _)| {
+                *origin == self.lookup_origin() && self.occurrence_editor_focused()
+            })
+            .map_or(&[], |(_, ranges)| ranges)
+    }
+
+    pub fn occurrence_preview_target(&self) -> Option<(&Path, u64)> {
+        if self.lookups.pending.is_some()
+            || !self.modal.is_idle_normal()
+            || !self.occurrence_editor_focused()
+            || self
+                .lookups
+                .occurrences
+                .as_ref()
+                .is_some_and(|(origin, _)| *origin == self.lookup_origin())
+            || self.document.len() > crate::lsp::occurrences::MAX_BYTES
+        {
+            return None;
+        }
+        let path = self
+            .document
+            .path()
+            .filter(|path| Language::for_path(path) == Some(Language::Rust))?;
+        let cursor = self.view.cursor;
+        if cursor >= self.document.len() {
+            return None;
+        }
+        // A cheap skip for punctuation/whitespace, not a symbol resolver.
+        let text = self
+            .document
+            .slice(cursor..self.document.next_grapheme(cursor));
+        text.starts_with(|ch: char| ch == '_' || ch.is_alphanumeric() || !ch.is_ascii())
+            .then_some((path, self.document.revision()))
+    }
+
+    pub fn request_occurrence_preview(&mut self) -> Option<LookupRequest> {
+        self.occurrence_preview_target()?;
+        let source = Source::from_document(&self.document)?;
+        Some(self.begin_lookup(LookupKind::OccurrencePreview, source, Vec::new()))
+    }
+
+    fn jump_occurrence(&mut self, backward: bool, count: usize) {
+        let ring = self.occurrence_highlights();
+        let Some(origin) = ring
+            .iter()
+            .position(|range| range.contains(&self.view.cursor))
+        else {
+            return;
+        };
+        let len = ring.len();
+        let distance = count % len;
+        if distance == 0 {
+            return;
+        }
+        let index = if backward {
+            (origin + len - distance) % len
+        } else {
+            (origin + distance) % len
+        };
+        let offset = ring[index].start;
+        let departure = self.current_location();
+        self.land_at(offset);
+        self.record_jump(departure);
+        self.view.forget_search_hit();
+        let origin = self.lookup_origin();
+        if let Some((cached_origin, _)) = &mut self.lookups.occurrences {
+            *cached_origin = origin;
+        }
+    }
+
     pub(super) fn request_lookup(&mut self, kind: LookupKind) -> Option<Effect> {
+        if let LookupKind::Occurrences { backward, count } = kind {
+            if !self.occurrence_editor_focused() {
+                return None;
+            }
+            if self
+                .document
+                .path()
+                .and_then(crate::lsp::Language::for_path)
+                != Some(crate::lsp::Language::Rust)
+            {
+                self.message =
+                    "Symbol occurrence jumps require rust-analyzer in a Rust buffer".into();
+                return None;
+            }
+            if self.document.len() > crate::lsp::occurrences::MAX_BYTES {
+                self.message = "Rust buffer is too large for symbol occurrence jumps".into();
+                return None;
+            }
+            if !self.occurrence_highlights().is_empty() {
+                self.jump_occurrence(backward, count);
+                return None;
+            }
+        }
         if kind == LookupKind::Hover
             && let Some(reader) = self.document.rendered_markdown()
         {
@@ -80,21 +214,36 @@ impl Workspace {
             };
             return None;
         }
-        self.lookups.serial = self.lookups.serial.wrapping_add(1);
-        let id = self.lookups.serial;
-        self.lookups.pending = Some((id, self.lookup_origin(), kind));
         self.message = if kind == LookupKind::Definition {
             "Looking up definition…".into()
+        } else if matches!(kind, LookupKind::Occurrences { .. }) {
+            String::new()
         } else {
             format!("Looking up {}…", title.to_lowercase())
         };
-        Some(Effect::Lookup(LookupRequest {
+        Some(Effect::Lookup(self.begin_lookup(
+            kind,
+            source,
+            self.other_lsp_sources(),
+        )))
+    }
+
+    fn begin_lookup(
+        &mut self,
+        kind: LookupKind,
+        source: Source,
+        other_sources: Vec<Source>,
+    ) -> LookupRequest {
+        self.lookups.serial = self.lookups.serial.wrapping_add(1);
+        let id = self.lookups.serial;
+        self.lookups.pending = Some((id, self.lookup_origin(), kind));
+        LookupRequest {
             id,
             kind,
             source,
-            other_sources: self.other_lsp_sources(),
+            other_sources,
             cursor: self.view.cursor,
-        }))
+        }
     }
 
     pub fn finish_lookup(&mut self, response: LookupResponse) -> Option<Effect> {
@@ -102,7 +251,11 @@ impl Workspace {
         if id != response.id {
             return None;
         }
+        let owned = !kind.is_occurrence() || self.occurrence_lookup_pending(id);
         self.lookups.pending = None;
+        if !owned {
+            return None;
+        }
         if origin != self.lookup_origin() || self.modal.mode() != Mode::Normal {
             self.message = lookup_canceled(kind);
             return None;
@@ -112,7 +265,16 @@ impl Workspace {
             Err(error) if kind == LookupKind::Definition => {
                 self.message = format!("Definition lookup failed: {error}")
             }
+            Err(_) if kind == LookupKind::OccurrencePreview => {
+                self.lookups.occurrences = Some((origin, Vec::new()));
+            }
             Err(error) => self.message = format!("{title} lookup failed: {error}"),
+            Ok(LookupResult::OccurrenceRing(ring)) => {
+                self.lookups.occurrences = Some((origin, ring));
+                if let LookupKind::Occurrences { backward, count } = kind {
+                    self.jump_occurrence(backward, count);
+                }
+            }
             Ok(LookupResult::Hover(text)) if text.is_empty() => {
                 self.message = "No symbol help here".into();
             }

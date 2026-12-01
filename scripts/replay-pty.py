@@ -163,6 +163,9 @@ def highlighting(binary, root, trace, output):
             cells = screen.cells(2 + len("// fn "), 1, len("main"))
             return all(cell.bg == SEARCH for cell in cells)
 
+        def search_count_at_edge():
+            return screen.display[-1].endswith("1/1  2:7")
+
         match_x = 2 + len("// fn ")
         upper_rows = screen.display[2:4]
         send("partial search preview", b"0/mai")
@@ -172,11 +175,11 @@ def highlighting(binary, root, trace, output):
                            and "/mai" in screen.display[4]
                            and "Search  Exact" in screen.display[3]
                            and screen.display[-1].startswith(" SEARCH · INSERT  ")
-                           and screen.display[-1].endswith("1/1 "),
+                           and search_count_at_edge(),
                            "partial match highlight and preview caret before Enter")
         send("leave search Insert but keep preview", b"\x1b[27u")
         session.wait_until(lambda: screen.display[-1].startswith(" SEARCH · NORMAL  ")
-                           and screen.display[-1].endswith("1/1 "), "search prompt Normal mode")
+                           and search_count_at_edge(), "search prompt Normal mode")
         send("cancel search preview", b"\x1b[27u")
         session.wait_until(lambda: (screen.cursor.x, screen.cursor.y) == (2, 1)
                            and all(cell.bg != SEARCH for cell in screen.cells(match_x, 1, 4)),
@@ -185,15 +188,15 @@ def highlighting(binary, root, trace, output):
         send("search highlight", b"\x1b[27u/main\r")
         session.wait_until(lambda: match_is_highlighted()
                            and screen.display[-1].startswith(" NORMAL")
-                           and screen.display[-1].endswith("1/1 "),
+                           and search_count_at_edge(),
                            "complete search highlight and count in the bottom status row")
         assert screen.display[2:4] == upper_rows, "search must not show a toast"
         send("escape clears search", b"\x1b[27u")
         session.wait_until(lambda: is_colored("// fn main() {}xy", 1), "syntax restored after Escape")
         assert not match_is_highlighted()
-        assert not screen.display[-1].endswith("1/1 ")
+        assert not search_count_at_edge()
         send("repeat restores search", b"n")
-        session.wait_until(lambda: match_is_highlighted() and screen.display[-1].endswith("1/1 "),
+        session.wait_until(lambda: match_is_highlighted() and search_count_at_edge(),
                            "search highlight and status count restored by n")
         send("shift the match during Insert", b"0i!")
         session.wait_until(lambda: screen.display[1][2:].startswith("!// fn main")
@@ -203,12 +206,22 @@ def highlighting(binary, root, trace, output):
         send("restore original match coordinates", b"\x7f\x1b[27u")
         session.wait_until(match_is_highlighted, "search highlights refresh after backspace")
 
+        position = screen.display[-1].split()[-1]
+        for seq, pending in [(b"2", "2"), (b"d", "2d"), (b"3i", "2d3i"),
+                             (b"\x1b[27u", " "), (b"[", "["), (b"\x03", " ")]:
+            send(f"showcmd: {seq!r}", seq)
+            session.wait_until(lambda: screen.display[-1].endswith(f"{pending} {position}"),
+                               f"pending keys {pending!r} before unchanged coordinates")
+
         # The edit changes row 1; compare the other toast rows to their pre-search state.
         send("shortcut toast", b"0llhx")
         session.wait_until(lambda: "Tip: X deletes" in screen.display[2], "shortcut toast at top right")
         session.wait_until(lambda: screen.display[2:4] == upper_rows, "toast expires without input")
         send("repeat shortcut toast", b"0llhx")
         session.wait_until(lambda: "Tip: X deletes" in screen.display[2], "toast returns after another hx")
+        send("submit the Ex alias for clearing search highlights", b":nohlsearch\r")
+        session.wait_until(lambda: "Tip: Esc clears search highlights" in screen.display[2],
+                           "Ex shortcut coaching replaces the previous toast")
         send("exit", b"Q")
         session.finish()
         missing = {"single edit", "rapid edit burst", "syntax change"} - observed
@@ -861,6 +874,7 @@ def embedded_shells(binary, root, trace, output):
     session = Session(first, binary=binary, rows=30, columns=100, on_output=receive,
                       extra_env={'ENV': '', 'BASH_ENV': ''})
     leave_input = b'\x1b[47;5u'
+    editor_status = f'NORMAL  {first.name} '
 
     def wait(text):
         session.wait_until(lambda: any(text in row for row in screen.display), text)
@@ -892,7 +906,7 @@ def embedded_shells(binary, root, trace, output):
         session.wait_for(b'\x1b[2 q', since=before)
         assert any('DENPTY>' in row for row in screen.display[:-1])
         send('focus the editor', b'\x1b[107;5u')
-        wait('NORMAL  ' + str(first))
+        wait(editor_status)
         before = len(session.output)
         send('refocus the shell and type without a separate i',
              b"\x1b[106;5uprintf 'AUTO-%s\\n' \"$BOTTOM\"\r")
@@ -900,7 +914,7 @@ def embedded_shells(binary, root, trace, output):
         wait_line('AUTO-RETAINED')
         wait('TERMINAL INPUT')
         send('hide the bottom shell while the top editor has focus', b'\x1b[107;5u' + leave_input)
-        session.wait_until(lambda: str(first) in screen.display[-1]
+        session.wait_until(lambda: editor_status in screen.display[-1]
                            and not any('DENPTY>' in row for row in screen.display[:-1]), 'bottom shell hidden')
         send('show the same shell using legacy Ctrl-underscore', b'\x1f')
         wait_line('START-RETAINED')
@@ -908,7 +922,7 @@ def embedded_shells(binary, root, trace, output):
         send('type without i after reopening', b"printf 'STILL-%s\\n' \"$BOTTOM\"\r")
         wait_line('STILL-RETAINED')
         send('leave input and then hide the bottom shell', leave_input * 2)
-        wait('NORMAL  ' + str(first))
+        wait(editor_status)
         send('open a shell buffer in the same window', b':term\r')
         wait('TERMINAL INPUT  [Shell')
         wait('DENPTY>')
@@ -941,7 +955,7 @@ def embedded_shells(binary, root, trace, output):
         assert screen.buffer[row][0].bg != styled.bg
         assert screen.buffer[row][9].bg == styled.bg
         send('yank the same selection and switch to the file buffer', b'y:bn\r')
-        wait('NORMAL  ' + str(first))
+        wait(editor_status)
         send('put the terminal yank into the file', b'p')
         wait('ASELECTMELPHA EDITOR')
         send('undo the test put and switch back to the shell buffer', b'u:bp\r')
@@ -966,7 +980,7 @@ def embedded_shells(binary, root, trace, output):
         send('confirm the PTY uses the pane size below the buffer row', b'stty size\r')
         wait_line('20 90')
         send('close the buffer and its shell', leave_input + b':bd\r')
-        wait('NORMAL  ' + str(first))
+        wait(editor_status)
         def closed():
             try:
                 os.kill(int(pid_file.read_text()), 0)
@@ -981,7 +995,7 @@ def embedded_shells(binary, root, trace, output):
         send('set project-local state', b"PROJ=ALPHA; printf 'SLOT-%s\\n' \"$PROJ\"\r")
         wait_line('SLOT-ALPHA')
         send('open the bookmarked source in the same window', leave_input + b'ma')
-        wait('NORMAL  ' + str(first))
+        wait(editor_status)
         wait('ALPHA EDITOR')
         send('reopen the project shell without starting a new one', b'mg')
         wait('TERMINAL INPUT')
@@ -990,7 +1004,7 @@ def embedded_shells(binary, root, trace, output):
         session.wait_until(lambda: screen.display[screen.cursor.y].strip() == 'DENPTY>',
                            'cursor at the empty project shell prompt')
         send('exit the project shell with Ctrl-D at its prompt', b'\x04')
-        wait('NORMAL  ' + str(first))
+        wait(editor_status)
         wait('ALPHA EDITOR')
         send('confirm the exited shell is no longer the alternate buffer', b'\x1e')
         wait('No alternate buffer')

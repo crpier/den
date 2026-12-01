@@ -237,7 +237,7 @@ impl Workspace {
             self.panes.rejected_navigation = true;
             return;
         }
-        if self.staging_git_hunk() {
+        if self.git_staging() {
             self.message = "Wait for Git staging to finish".into();
             return;
         }

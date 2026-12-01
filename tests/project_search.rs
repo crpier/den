@@ -787,7 +787,6 @@ fn literal_search_filters_one_snapshot_by_path_or_matching_line_and_previews_in_
         "matches either field, not a fresh search"
     );
     input(&mut w, Input::Control('t'));
-    input(&mut w, Input::Control('t'));
     input(&mut w, Input::Paste(r"^λ a\.b cobalt$".into()));
     assert_eq!(w.picker().unwrap().len(), 1);
     assert_eq!(w.picker().unwrap().label(0), Some("alpha.txt:2"));
@@ -820,6 +819,61 @@ fn literal_search_filters_one_snapshot_by_path_or_matching_line_and_previews_in_
     assert_eq!(
         w.document.path(),
         Some(odd.canonicalize().unwrap().as_path())
+    );
+}
+
+#[test]
+fn visible_code_results_get_worker_colors_without_losing_the_match_accent() {
+    let repo = tempfile::tempdir().unwrap();
+    git_init(repo.path());
+    let path = repo.path().join("example.rs");
+    fs::write(&path, "fn main() {\n    let x=\"marker\";\n}\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    grep(&mut w, "marker");
+    assert!(
+        w.next_picker_rows().is_none(),
+        "do not parse undrawn results"
+    );
+    let mut terminal = Terminal::new(TestBackend::new(160, 25)).unwrap();
+    let colors = |terminal: &Terminal<TestBackend>| {
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .as_chunks::<160>()
+            .0
+            .iter()
+            .find_map(|row| {
+                let text: String = row.iter().map(|cell| cell.symbol()).collect();
+                let start = row.windows(6).position(|cells| {
+                    cells
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .eq(["l", "e", "t", " ", "x", "="])
+                })?;
+                text.contains("example.rs:")
+                    .then(|| (row[start].fg, row[start + 6].fg, row[start + 7].fg))
+            })
+            .expect("visible code result")
+    };
+    terminal
+        .draw(|frame| terminal_ui::render(frame, &mut w))
+        .unwrap();
+    let initial = colors(&terminal);
+    let response = w.next_picker_rows().unwrap().run();
+    w.finish_picker_preview(response);
+    terminal
+        .draw(|frame| terminal_ui::render(frame, &mut w))
+        .unwrap();
+    let theme = den::theme::Theme::MACCHIATO;
+    let (keyword, quote, matched) = colors(&terminal);
+    assert_ne!(initial.0, keyword);
+    assert_eq!(keyword, theme.syntax.keyword.into());
+    assert_eq!(quote, theme.syntax.string.into());
+    assert_eq!(matched, theme.picker_accent.into());
+    assert!(
+        w.next_picker_rows().is_none(),
+        "cached rows should not reparse"
     );
 }
 

@@ -7,6 +7,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from pty_session import Session
+from lsp_occurrences import run as run_occurrences
 
 
 def send_wait(keys, marker):
@@ -54,8 +55,9 @@ with TemporaryDirectory(prefix="den-lsp-") as directory:
         session.send(b"/return_marker\r")
         send_wait(b"\x14", b"ORIGIN")  # Ctrl-t ignores the intervening search jump.
         send_wait(b"j0gd", b"Definitions")
-        send_wait(b"\x14", b"Fuzzy")  # Ctrl-t cycles filters inside the picker.
-        send_wait(b"\x14", b"Regex")
+        send_wait(b"\x14", b"Regex")  # Ctrl-t advances from default Fuzzy.
+        send_wait(b"\x14", b"Exact")
+        send_wait(b"\x14", b"Fuzzy")
         session.send(b"\x03")  # Dismiss without recording a definition origin.
         send_wait(b"\x14", b"earlier")
         send_wait(b"gd", b"Definitions")
@@ -367,4 +369,5 @@ with TemporaryDirectory(prefix="den-lsp-projects-") as directory:
     finally:
         session.close()
 
-print("LSP PTY: Rust, Python, JS/TS and Angular startup, roots and eligibility, warm reuse and eviction, unsaved sync, navigation, stale replies, shutdown, optional-tool warnings, Ruff cleanup/lint and explicit Prettier OK")
+run_occurrences(sys.argv[1], scripted=True)
+print("LSP PTY: Rust occurrence jumps and cancellation; Rust, Python, JS/TS and Angular startup, roots and eligibility, warm reuse and eviction, unsaved sync, navigation, stale replies, shutdown, optional-tool warnings, Ruff cleanup/lint and explicit Prettier OK")

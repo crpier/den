@@ -119,6 +119,7 @@ struct MarkdownOutline {
 pub struct Document {
     text: Rope,
     path: Option<PathBuf>,
+    checkout_root: Option<PathBuf>,
     web_url: Option<url::Url>,
     nest_draft: bool,
     rendered_markdown: Option<rendered_markdown::RenderedMarkdown>,
@@ -265,6 +266,7 @@ impl Document {
         Self {
             text: Rope::from(text),
             path: None,
+            checkout_root: None,
             web_url: None,
             nest_draft: false,
             rendered_markdown: None,
@@ -354,6 +356,7 @@ impl Document {
     fn from_disk_text(path: PathBuf, text: Option<String>, history_dir: Option<&Path>) -> Self {
         let mut doc = Self::from_text(text.as_deref().unwrap_or_default());
         let bytes = text.map(String::into_bytes);
+        doc.checkout_root = path.parent().and_then(crate::project_path::checkout);
         doc.path = Some(path);
         if bytes.is_none() {
             doc.saved = None;
@@ -467,6 +470,18 @@ impl Document {
         self.rendered_markdown
             .as_ref()
             .is_some_and(|rendered| rendered.source == rendered_markdown::Source::Nest)
+    }
+
+    pub(crate) fn local_source_path(&self) -> Option<&Path> {
+        self.path()
+            .or_else(|| match &self.rendered_markdown()?.source {
+                rendered_markdown::Source::Local(path) => Some(path.as_path()),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn checkout_root(&self) -> Option<&Path> {
+        self.checkout_root.as_deref()
     }
 
     pub(crate) fn rendered_label(&self) -> Option<String> {

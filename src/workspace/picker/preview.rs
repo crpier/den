@@ -4,8 +4,10 @@ use crate::{document::Severity, editing::LookupKind, syntax};
 use crop::Rope;
 use rustix::fs::OFlags;
 use std::{
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Read},
+    ops::Range,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
@@ -16,6 +18,36 @@ use std::{
 };
 
 const MAX_BYTES: usize = 256 * 1024;
+const ROW_BATCH: usize = 16;
+const ROW_CACHE: usize = 256;
+const ROW_BYTES: usize = 1024;
+
+#[derive(Default)]
+pub(super) struct RowSyntax {
+    pub viewport: Range<usize>,
+    pending: Option<Arc<AtomicBool>>,
+    cache: BTreeMap<usize, Vec<syntax::Span>>,
+}
+
+impl RowSyntax {
+    pub(super) fn colors(&self, index: usize) -> &[syntax::Span] {
+        self.cache.get(&index).map_or(&[], Vec::as_slice)
+    }
+}
+
+impl Drop for RowSyntax {
+    fn drop(&mut self) {
+        if let Some(token) = &self.pending {
+            token.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+struct CodeRow {
+    index: usize,
+    path: PathBuf,
+    text: String,
+}
 
 #[derive(Default)]
 pub(super) struct Selection {
@@ -55,6 +87,7 @@ enum Input {
     Buffer(Rope, Option<PathBuf>, Option<usize>),
     Directory(PathBuf),
     Diff(PathBuf, String),
+    Rows(Vec<CodeRow>),
 }
 
 pub struct PickerPreviewRequest {
@@ -64,6 +97,7 @@ pub struct PickerPreviewRequest {
 
 pub struct PickerPreviewResponse {
     preview: Option<Preview>,
+    rows: Option<Vec<(usize, Vec<syntax::Span>)>>,
     token: Arc<AtomicBool>,
 }
 
@@ -76,6 +110,7 @@ pub(crate) enum RowKind<'a> {
     },
     Project,
     Branch(bool),
+    Nest(bool),
     Bookmark(&'a str),
     Changed(&'a str),
     Diagnostic(Severity, Option<&'a str>),
@@ -96,6 +131,7 @@ impl Picker {
             },
             Target::Project(_) => RowKind::Project,
             Target::Branch { current, .. } => RowKind::Branch(*current),
+            Target::Nest { choice, .. } => RowKind::Nest(choice.current),
             Target::SavedPath(_) if self.source == Source::Bookmarks => {
                 RowKind::Bookmark(self.label(row)?.split_once("  ")?.0)
             }
@@ -214,6 +250,12 @@ impl Workspace {
                         Some(self.document.line_of(*offset)),
                     );
                 }
+                Target::Nest { choice, .. } => {
+                    return choice
+                        .preview
+                        .as_ref()
+                        .map(|text| Input::Buffer(Rope::from(text.as_str()), None, None));
+                }
                 Target::Keybinding(..) | Target::Branch { .. } => return None,
             })
         });
@@ -230,8 +272,71 @@ impl Workspace {
         })
     }
 
+    pub fn next_picker_rows(&mut self) -> Option<PickerPreviewRequest> {
+        let picker = self.picker.as_mut()?;
+        if picker.row_syntax.pending.is_some() || picker.pending.is_some() {
+            return None;
+        }
+        let rows: Vec<_> = picker
+            .row_syntax
+            .viewport
+            .clone()
+            .filter_map(|row| {
+                let index = *picker.matches.get(row)?;
+                if picker.row_syntax.cache.contains_key(&index) {
+                    return None;
+                }
+                let (path, text) = match picker.target(row)? {
+                    Target::Grep(hit) => (hit.path(), hit.text()),
+                    Target::Lookup(hit) if hit.symbol.is_none() => (hit.path.clone(), hit.text()),
+                    Target::Pinned(location) if location.code => {
+                        (location.path.clone(), location.text.as_str())
+                    }
+                    _ => return None,
+                };
+                if text.is_empty() || text.len() > ROW_BYTES || text.chars().any(char::is_control) {
+                    return None;
+                }
+                Some(CodeRow {
+                    index,
+                    path,
+                    text: text.to_owned(),
+                })
+            })
+            .take(ROW_BATCH)
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let token = Arc::new(AtomicBool::new(false));
+        picker.row_syntax.pending = Some(token.clone());
+        Some(PickerPreviewRequest {
+            input: Input::Rows(rows),
+            token,
+        })
+    }
+
     pub fn finish_picker_preview(&mut self, response: PickerPreviewResponse) {
         let mut picker = self.picker.as_mut();
+        if let Some(rows) = response.rows {
+            while let Some(active) = picker {
+                if active
+                    .row_syntax
+                    .pending
+                    .as_ref()
+                    .is_some_and(|token| Arc::ptr_eq(token, &response.token))
+                {
+                    active.row_syntax.pending = None;
+                    if active.row_syntax.cache.len() + rows.len() > ROW_CACHE {
+                        active.row_syntax.cache.clear();
+                    }
+                    active.row_syntax.cache.extend(rows);
+                    return;
+                }
+                picker = active.previous_picker_mut();
+            }
+            return;
+        }
         let matches = |picker: &Picker| {
             picker
                 .preview
@@ -259,6 +364,7 @@ impl PickerPreviewRequest {
         if self.canceled() {
             return PickerPreviewResponse {
                 preview: None,
+                rows: None,
                 token: self.token,
             };
         }
@@ -279,9 +385,23 @@ impl PickerPreviewRequest {
             Input::Buffer(text, path, line) => Ok(text_preview(text, path.as_deref(), line)),
             Input::Directory(path) => directory(&path, &self.token).map(Preview::Directory),
             Input::Diff(path, status) => diff(&path, &status, &self.token).map(Preview::Diff),
+            Input::Rows(rows) => {
+                return PickerPreviewResponse {
+                    preview: None,
+                    rows: Some(
+                        rows.into_iter()
+                            .map(|row| {
+                                (row.index, syntax::snippet_highlights(&row.path, &row.text))
+                            })
+                            .collect(),
+                    ),
+                    token: self.token,
+                };
+            }
         };
         PickerPreviewResponse {
             preview: preview.ok(),
+            rows: None,
             token: self.token,
         }
     }

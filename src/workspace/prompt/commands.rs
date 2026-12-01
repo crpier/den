@@ -62,7 +62,8 @@ impl History {
         selected: Option<usize>,
         visual: bool,
     ) -> PromptSuggestions<'a> {
-        let mut suggestions = self.suggestions(filter, selected);
+        let mut suggestions =
+            self.filtered_suggestions(selected, |entry| entry != filter && entry.contains(filter));
         if filter.is_empty() || filter.contains(char::is_whitespace) {
             return suggestions;
         }
@@ -91,11 +92,19 @@ impl History {
         filter: &str,
         selected: Option<usize>,
     ) -> PromptSuggestions<'a> {
+        self.filtered_suggestions(selected, |entry| entry.contains(filter))
+    }
+
+    fn filtered_suggestions(
+        &self,
+        selected: Option<usize>,
+        matches: impl Fn(&str) -> bool,
+    ) -> PromptSuggestions<'_> {
         let rows: Vec<_> = self
             .0
             .iter()
             .map(String::as_str)
-            .filter(|entry| entry.contains(filter))
+            .filter(|entry| matches(entry))
             .collect();
         PromptSuggestions {
             selected: selected.filter(|&index| index < rows.len()),

@@ -6,6 +6,7 @@ pub mod objects;
 pub mod panes;
 pub mod registers;
 pub mod selection;
+pub(crate) mod showcmd;
 pub(crate) mod usage;
 use objects::{ObjectKind, TextObject};
 use panes::{Axis, Direction, PaneCommand};
@@ -235,11 +236,13 @@ pub enum Command {
     GitPreview,
     GitStage,
     GitStageAll,
+    GitStageProject,
     GitReset,
     GitResetAll,
     GitBlame {
         full: bool,
     },
+    GitBlameFile,
     ShiftLastChange(bool),
     SwapStructure {
         function: bool,
@@ -448,9 +451,17 @@ impl Command {
 pub enum LookupKind {
     Definition,
     References,
+    OccurrencePreview,
+    Occurrences { backward: bool, count: usize },
     Implementations,
     Symbols,
     Hover,
+}
+
+impl LookupKind {
+    pub(crate) fn is_occurrence(self) -> bool {
+        matches!(self, Self::OccurrencePreview | Self::Occurrences { .. })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -477,6 +488,8 @@ enum PickerPrefix {
     Search,
     FileType,
     Git,
+    GitLeader,
+    NestLeader,
     Tree,
     Swap,
 }
@@ -507,6 +520,7 @@ pub struct Modal {
     pending_replace: bool,
     recording: bool,
     usage_prefix: String,
+    pending_keys: String,
 }
 
 impl Default for Modal {
@@ -536,6 +550,7 @@ impl Default for Modal {
             pending_replace: false,
             recording: false,
             usage_prefix: String::new(),
+            pending_keys: String::new(),
         }
     }
 }
@@ -628,8 +643,13 @@ impl Modal {
         }
     }
 
+    pub fn pending_keys(&self) -> &str {
+        &self.pending_keys
+    }
+
     pub fn cancel_pending(&mut self) {
         self.usage_prefix.clear();
+        self.pending_keys.clear();
         self.count = None;
         self.count_overflow = false;
         self.operator = None;
@@ -778,6 +798,7 @@ impl Modal {
             "copy" => CopyClipboard,
             "copypath" => CopyPath,
             "copylink" => CopyLink,
+            "blame" | "gitblame" | "Git blame" => GitBlameFile,
             "paste" => PasteClipboard,
             "q" | "quit" => Quit { force: false },
             "q!" | "quit!" => Quit { force: true },
@@ -812,6 +833,34 @@ impl Modal {
         if self.discard_rejected_insert_input(&input) {
             return None;
         }
+        let show_keys = matches!(self.mode, Mode::Normal | Mode::Visual(_));
+        let mut bytes = [0; 4];
+        let label = if show_keys {
+            showcmd::label(&input, &mut bytes)
+        } else {
+            ""
+        };
+        // Some multi-step bindings reset the parser before arming another
+        // prefix. Keep the entered keys across that internal transition.
+        let mut keys = std::mem::take(&mut self.pending_keys);
+        let command = self.handle_key(input);
+        if show_keys
+            && matches!(self.mode, Mode::Normal | Mode::Visual(_))
+            && (command.is_none() || self.count_overflow)
+            && (self.count.is_some()
+                || self.pending_register
+                || self.register.is_some()
+                || self.has_usage_prefix())
+        {
+            keys.push_str(label);
+            let start = keys.len() - showcmd::suffix(&keys, showcmd::SHOWCMD_COLUMNS).len();
+            keys.drain(..start);
+            self.pending_keys = keys;
+        }
+        command
+    }
+
+    fn handle_key(&mut self, input: Input) -> Option<Command> {
         let surrounding = self.surround_target;
         let was_overflow = self.count_overflow;
         let previous_find = self.last_find;
@@ -918,11 +967,7 @@ impl Modal {
             && let K::Char(key @ ('e' | 'E')) = input
         {
             self.cancel_pending();
-            return Some(Pane(if key == 'E' {
-                PaneCommand::ContextExplorer
-            } else {
-                PaneCommand::Explorer { left: true }
-            }));
+            return Some(Pane(PaneCommand::ContextExplorer { left: key == 'e' }));
         }
         if leader && self.mode == Mode::Normal && input == K::Char('m') {
             self.cancel_pending();
@@ -938,6 +983,16 @@ impl Modal {
             self.cancel_pending();
             self.count = count;
             self.pending_picker = Some(PickerPrefix::Tree);
+            return None;
+        }
+        if leader && input == K::Char('n') {
+            self.cancel_pending();
+            self.pending_picker = Some(PickerPrefix::NestLeader);
+            return None;
+        }
+        if leader && self.mode == Mode::Normal && input == K::Char('g') {
+            self.cancel_pending();
+            self.pending_picker = Some(PickerPrefix::GitLeader);
             return None;
         }
         if leader && self.mode == Mode::Normal && input == K::Char('l') {
@@ -1009,7 +1064,24 @@ impl Modal {
                 }
                 (PickerPrefix::Git, K::Char('c')) => Some(PickChangedFiles),
                 (PickerPrefix::Git, K::Char('b')) => Some(PickBranches),
+                (PickerPrefix::GitLeader, K::Char('a')) => Some(GitStageProject),
+                (PickerPrefix::GitLeader, K::Char('d')) => {
+                    Some(Pane(PaneCommand::GitDiff(panes::GitDiffOptions::new(true))))
+                }
                 (PickerPrefix::LazyGit, K::Char('g')) => Some(LazyGit),
+                (PickerPrefix::NestLeader, K::Char('b')) if self.mode == Mode::Normal => {
+                    Some(Pane(PaneCommand::Nest(panes::NestCommand::Branches)))
+                }
+                (PickerPrefix::NestLeader, K::Char('f')) if self.mode == Mode::Normal => {
+                    Some(Pane(PaneCommand::Nest(panes::NestCommand::Fork)))
+                }
+                (PickerPrefix::NestLeader, K::Char(key @ ('a' | 'f')))
+                    if matches!(self.mode, Mode::Visual(_)) =>
+                {
+                    Some(Pane(PaneCommand::Nest(panes::NestCommand::Annotate {
+                        fork: key == 'f',
+                    })))
+                }
                 (PickerPrefix::FileType, K::Char('o')) => Some(PickTodos),
                 (PickerPrefix::Search, K::Char(key @ ('/' | '?'))) => Some(OpenPrompt {
                     prefix: if key == '?' { '+' } else { '*' },
@@ -1711,6 +1783,10 @@ impl Modal {
         let command = match input {
             K::Control('6' | '^') => Pane(PaneCommand::AlternateDocument),
             K::Control('t') => DefinitionBack,
+            K::Control(key @ ('n' | 'p')) => Lookup(LookupKind::Occurrences {
+                backward: key == 'p',
+                count: count.unwrap_or(1),
+            }),
             K::Char('K') => Lookup(LookupKind::Hover),
             K::Control(key @ ('o' | 'i')) => {
                 return Some(TraverseJumps {

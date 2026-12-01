@@ -491,7 +491,7 @@ fn wrapped_block_does_not_highlight_the_unused_cell_before_a_wide_glyph() {
     assert_eq!(frame.buffer[(2, 1)].symbol(), "界");
     assert_eq!(frame.buffer[(2, 1)].bg, Color::Rgb(0x49, 0x4d, 0x64));
     let label: String = (0..8).map(|x| frame.buffer[(x, 5)].symbol()).collect();
-    assert!(label.contains("V-BLOCK"));
+    assert!(label.contains("VB") && label.ends_with("1:6"), "{label}");
 }
 
 #[test]
@@ -501,7 +501,7 @@ fn narrow_command_prompt_shows_its_active_visual_mode() {
     let mut terminal = Terminal::new(TestBackend::new(8, 6)).unwrap();
     let frame = terminal.draw(|f| terminal_ui::render(f, &mut w)).unwrap();
     let label: String = (0..8).map(|x| frame.buffer[(x, 5)].symbol()).collect();
-    assert!(label.contains("V-CHAR"));
+    assert!(label.contains("VC") && label.ends_with("1:1"), "{label}");
 }
 
 #[test]
