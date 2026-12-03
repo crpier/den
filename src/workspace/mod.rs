@@ -1999,7 +1999,7 @@ impl Workspace {
         &mut self,
         offset: usize,
         line: usize,
-        syntax_until: std::time::Instant,
+        budget: &mut auto_indent::SyntaxBudget,
         leader: &str,
     ) {
         let mut text = self.document.newline().to_owned();
@@ -2007,7 +2007,7 @@ impl Workspace {
             &self.document,
             line,
             offset,
-            syntax_until,
+            budget,
         ));
         text.push_str(leader);
         let after = offset + text.len();
@@ -2031,7 +2031,7 @@ impl Workspace {
             text.push_str(self.document.newline());
             self.edit(offset..offset, text, after);
         } else {
-            self.insert_newline(end, line, auto_indent::syntax_deadline(), leader);
+            self.insert_newline(end, line, &mut auto_indent::SyntaxBudget::new(), leader);
         }
     }
 
@@ -2078,7 +2078,7 @@ impl Workspace {
             self.message = "Counted insert expansion exceeds the per-command limit".into();
             return;
         }
-        let syntax_until = auto_indent::syntax_deadline();
+        let mut budget = auto_indent::SyntaxBudget::new();
         for _ in 0..repeats {
             for (command, leader) in open
                 .then_some((&Command::Newline, leader.as_str()))
@@ -2089,7 +2089,7 @@ impl Workspace {
                     return;
                 }
                 if *command == Command::Newline && self.block_insert.is_none() {
-                    self.insert_newline(self.view.cursor, self.cursor_line(), syntax_until, leader);
+                    self.insert_newline(self.view.cursor, self.cursor_line(), &mut budget, leader);
                 } else {
                     self.execute_inner(command.clone());
                 }
@@ -2736,7 +2736,7 @@ impl Workspace {
                 self.insert_newline(
                     self.view.cursor,
                     self.cursor_line(),
-                    auto_indent::syntax_deadline(),
+                    &mut auto_indent::SyntaxBudget::new(),
                     "",
                 );
             }
