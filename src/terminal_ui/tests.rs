@@ -132,6 +132,10 @@ fn markdown_breadcrumbs_follow_live_source_and_the_saved_reader_independently() 
     let saved = "Intro\r\n\r\n# Guide\r\n\r\n![Photo](missing.png)\r\n\r\n**Install**\r\n-----------\r\n\r\n#### Linux\r\n\r\nLinux body with emoji 🐧.\r\n\r\n```md\r\n# Not a section\r\n```\r\n\r\n### macOS\r\n\r\nApple body.\r\n\r\n# Next\r\n\r\nNext body.";
     fs::write(&path, saved).unwrap();
     let mut workspace = Workspace::open(&path).unwrap();
+    // Keep the breadcrumb budget independent of the platform's temp path.
+    workspace.handle(Input::Char(':'));
+    workspace.handle(Input::Paste(format!("project {}", dir.path().display())));
+    workspace.handle(Input::Enter);
     let mut syntax = Syntax::default();
     let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
     let status = |terminal: &Terminal<TestBackend>| -> String {

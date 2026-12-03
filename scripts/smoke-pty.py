@@ -37,10 +37,15 @@ for accept in (b"\r", b"\x13", b"\x16"):
             session.send(b"iDIRTY \x1b[27usF")
             session.send(b"\x1b[200~target.txt\x1b[201~")
             session.wait_for(b"target.txt")
+            before = len(session.output)
             session.send(accept + b"ddQ", drain=False)
-            session.drain(0.2)
+            session.wait_for(b"TARGET_FIRST", since=before)
             assert session.child.poll() is None, session.output[-3000:]
             session.send(b"iAFTER \x1b[27u:w\r")
+            session.wait_until(
+                lambda: target.read_text() == "AFTER TARGET_FIRST\ntarget second\n",
+                "save the first intentional edit after the picker handoff",
+            )
             session.send(b":qa!\r")
             session.finish()
             assert origin.read_text() == "ORIGIN_FIRST\norigin second\n"

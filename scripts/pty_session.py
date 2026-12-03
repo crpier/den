@@ -77,7 +77,7 @@ class Session:
         deadline = time.monotonic() + 8
         while self.child.poll() is None and time.monotonic() < deadline:
             self.drain(0.05)
-        assert self.child.poll() is not None, "Editor did not exit"
+        assert self.child.poll() is not None, f"Editor did not exit; output: {self.output[-3000:]!r}"
         self.drain()
         assert self.child.returncode == expected, self.output[-3000:]
         assert termios.tcgetattr(self.slave) == self.original, "Terminal attributes not restored"
