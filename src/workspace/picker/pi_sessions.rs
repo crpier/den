@@ -182,7 +182,7 @@ fn session_label(path: &Path, home: Option<&Path>) -> io::Result<Option<String>>
     else {
         return Ok(None);
     };
-    if header["type"] != "session" || !header["id"].as_str().is_some_and(|id| !id.is_empty()) {
+    if header["type"] != "session" || header["id"].as_str().is_none_or(str::is_empty) {
         return Ok(None);
     }
     let mut name = None;

@@ -21,6 +21,15 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
           components: rustfmt, clippy
+      # Zig 0.15.2 cannot link against the macOS 26.4+ SDK (ziglang/zig#31669).
+      - name: Select Xcode 26.3 for Zig 0.15.2
+        if: runner.os == 'macOS'
+        run: |
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
       - uses: mlugg/setup-zig@v2
         with:
           version: '0.15.2'
