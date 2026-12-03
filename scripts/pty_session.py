@@ -4,8 +4,10 @@ import fcntl
 import os
 from pathlib import Path
 import select
+import signal
 import struct
 import subprocess
+import sys
 import termios
 import time
 
@@ -21,9 +23,14 @@ class Session:
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
+        argv = [str(Path(binary).resolve()), str(path) if argument is None else argument]
+        if sys.platform == "darwin":
+            # Darwin revokes the slave when the controlling session leader
+            # exits. Let a supervisor outlive Den long enough to check it.
+            argv = [sys.executable, str(Path(__file__).resolve()), *argv]
         try:
             self.child = subprocess.Popen(
-                [str(Path(binary).resolve()), str(path) if argument is None else argument],
+                argv,
                 stdin=self.slave, stdout=self.slave,
                 stderr=self.slave, preexec_fn=controlling_terminal, cwd=cwd,
                 env={**os.environ, "TERM": "xterm-256color",
@@ -80,7 +87,8 @@ class Session:
         assert self.child.poll() is not None, f"Editor did not exit; output: {self.output[-3000:]!r}"
         self.drain()
         assert self.child.returncode == expected, self.output[-3000:]
-        assert termios.tcgetattr(self.slave) == self.original, "Terminal attributes not restored"
+        if sys.platform != "darwin":
+            assert termios.tcgetattr(self.slave) == self.original, "Terminal attributes not restored"
         assert b"\x1b[?1049l" in self.output, "Alternate screen not restored"
         assert b"\x1b[?2004l" in self.output, "Paste mode not restored"
         assert b"\x1b[<u" in self.output, "Keyboard flags not restored"
@@ -88,7 +96,30 @@ class Session:
 
     def close(self):
         if self.child.poll() is None:
-            self.child.kill()
+            if sys.platform == "darwin":
+                os.killpg(self.child.pid, signal.SIGKILL)
+            else:
+                self.child.kill()
             self.child.wait()
         os.close(self.master)
         os.close(self.slave)
+
+
+def supervise(argv):
+    original = termios.tcgetattr(0)
+    editor = subprocess.Popen(argv)
+
+    def forward(signum, _):
+        editor.send_signal(signum)
+
+    for signum in (signal.SIGTERM, signal.SIGWINCH):
+        signal.signal(signum, forward)
+    status = editor.wait()
+    if termios.tcgetattr(0) != original:
+        print("Terminal attributes not restored", file=sys.stderr)
+        return 125
+    return status if status >= 0 else 128 - status
+
+
+if __name__ == "__main__":
+    sys.exit(supervise(sys.argv[1:]))
