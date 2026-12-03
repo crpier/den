@@ -415,6 +415,19 @@ impl DocumentView {
         picture_rows: u8,
         wrap_prose: bool,
     ) -> Layout {
+        self.wrap_viewport(document, width, height, picture_rows, wrap_prose, false)
+            .expect("following the caret always fits")
+    }
+
+    pub(super) fn wrap_viewport(
+        &self,
+        document: &Document,
+        width: usize,
+        height: usize,
+        picture_rows: u8,
+        wrap_prose: bool,
+        keep_top: bool,
+    ) -> Option<Layout> {
         let Around { mut rows, cursor } = around(
             document,
             self.cursor,
@@ -438,10 +451,17 @@ impl DocumentView {
                 column: 0,
                 picture_row: 0,
             });
-        let index = rows
-            .partition_point(|row| row.start <= old)
-            .saturating_sub(1)
-            .clamp(earliest, latest);
+        let index = if keep_top {
+            let index = rows.binary_search_by_key(&old, |row| row.start).ok()?;
+            if cursor < index || cursor - index >= height {
+                return None;
+            }
+            index
+        } else {
+            rows.partition_point(|row| row.start <= old)
+                .saturating_sub(1)
+                .clamp(earliest, latest)
+        };
         let caret_column = if wrap_prose {
             caret_cell(document, self, rows[cursor])
         } else {
@@ -449,11 +469,11 @@ impl DocumentView {
         };
         rows.truncate(index + height);
         rows.drain(..index);
-        Layout {
+        Some(Layout {
             rows,
             caret_row: cursor - index,
             caret_column,
-        }
+        })
     }
 }
 

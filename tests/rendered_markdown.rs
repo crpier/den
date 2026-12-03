@@ -1,7 +1,11 @@
 use den::{
     editing::{Input, Mode},
-    workspace::{Effect, Workspace},
+    terminal_ui,
+    theme::Theme,
+    workspace::{Effect, GitRefresh, Workspace},
 };
+use ratatui::{Terminal, backend::TestBackend};
+use std::{path::Path, process::Command};
 
 fn keys(w: &mut Workspace, text: &str) -> Option<Effect> {
     let mut effect = None;
@@ -21,6 +25,146 @@ fn open(w: &mut Workspace, command: &str) {
         panic!("expected a rendered open: {}", w.message);
     };
     w.finish_open(request.read(None));
+}
+
+fn git(root: &Path, args: &[&str]) -> Vec<u8> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{:?}: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn git_request(w: &Workspace) -> GitRefresh {
+    w.git_refresh(w.git_snapshot().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn reader_signs_and_counted_jumps_use_saved_index_diff_not_dirty_source() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let path = root.join("guide.md");
+    git(root, &["init", "-q"]);
+    let staged = "Gone at top\n\n# Intro\n\n**First**\nuntouched\nlast\n\n```txt\nold code\n```\n\n[ref]: ./one\n\nDeletion anchor\nremoved below\n\n# End\n";
+    std::fs::write(&path, staged).unwrap();
+    git(root, &["add", "--", "guide.md"]);
+    let saved = "# Intro\n\n**Updated**\nuntouched\nnew last\n\n```text\nold code\n```\n\n[ref]: ./two\n\nDeletion anchor\n\n# End\n\nAdded paragraph\n";
+    std::fs::write(&path, saved).unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    keys(&mut w, "Gounsaved source edit");
+    w.handle(Input::Escape);
+    let source = w.active_document_id();
+    let source_position = w.view.cursor;
+    open(&mut w, " m");
+    let reader = w.active_document_id();
+    let request = git_request(&w);
+    w.finish_git_refresh(request.run().await);
+    let line = |w: &Workspace| w.document.line(w.cursor_line());
+
+    let mut terminal = Terminal::new(TestBackend::new(72, 22)).unwrap();
+    terminal
+        .draw(|frame| terminal_ui::render(frame, &mut w))
+        .unwrap();
+    let signs: Vec<_> = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .filter_map(|cell| {
+            matches!(cell.symbol(), "▔" | "▁" | "┃" | "~").then_some((cell.symbol(), cell.fg))
+        })
+        .collect();
+    assert_eq!(
+        signs,
+        [
+            ("▔", Theme::MACCHIATO.git.deleted.into()),
+            ("┃", Theme::MACCHIATO.git.changed.into()),
+            ("▁", Theme::MACCHIATO.git.deleted.into()),
+            ("┃", Theme::MACCHIATO.git.added.into()),
+        ]
+    );
+    keys(&mut w, "]c");
+    assert_eq!(line(&w), "Updated untouched new last");
+    keys(&mut w, "2]c");
+    assert_eq!(line(&w), "Added paragraph");
+    keys(&mut w, "2[c");
+    assert_eq!(line(&w), "Updated untouched new last");
+    keys(&mut w, "[c");
+    assert_eq!(line(&w), "Intro");
+    keys(&mut w, "[c");
+    assert_eq!(line(&w), "Added paragraph");
+    assert_eq!(w.cursor_column(), 0);
+    for key in ["g.", "g,", "g/", "dih", ":w\n"] {
+        assert!(keys(&mut w, key).is_none());
+        assert_eq!(w.message, "Rendered Markdown is read-only");
+        assert_eq!(line(&w), "Added paragraph");
+    }
+    assert_eq!(git(root, &["show", ":guide.md"]), staged.as_bytes());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+
+    // A changed index replaces signs for the very same reader revision.
+    git(root, &["add", "--", "guide.md"]);
+    let request = git_request(&w);
+    w.finish_git_refresh(request.run().await);
+    keys(&mut w, "]c");
+    assert_eq!(w.message, "No Git hunks in this buffer");
+    assert_eq!(line(&w), "Added paragraph");
+    assert!(keys(&mut w, " m").is_none());
+    assert_eq!(w.active_document_id(), source);
+    assert_eq!(w.view.cursor, source_position);
+    assert!(w.document.is_dirty());
+    assert!(
+        w.document
+            .snapshot()
+            .to_string()
+            .contains("unsaved source edit")
+    );
+    open(&mut w, " m");
+    assert_eq!(w.active_document_id(), reader);
+    assert_eq!(line(&w), "Added paragraph");
+}
+
+#[tokio::test]
+async fn reader_discards_stale_signs_after_same_text_is_reprojected() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let path = root.join("guide.md");
+    git(root, &["init", "-q"]);
+    let staged = "First\n\n**Same**\n";
+    std::fs::write(&path, staged).unwrap();
+    git(root, &["add", "--", "guide.md"]);
+    std::fs::write(&path, "First\n\n__Same__\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    open(&mut w, " m");
+    let reader = w.active_document_id();
+    let old_snapshot = w.git_snapshot().unwrap();
+    let stale = git_request(&w).run().await;
+    std::fs::write(&path, staged).unwrap();
+
+    // The open reader does not reread disk when Git polls the index.
+    let request = git_request(&w);
+    w.finish_git_refresh(request.run().await);
+    keys(&mut w, "]c");
+    assert_eq!(w.document.line(w.cursor_line()), "Same");
+    let text = w.document.snapshot();
+    assert!(keys(&mut w, " m").is_none());
+    open(&mut w, " m");
+    assert_eq!(w.active_document_id(), reader);
+    assert_eq!(w.document.snapshot(), text);
+    assert!(w.git_refresh(old_snapshot).is_none());
+    let request = git_request(&w);
+    w.finish_git_refresh(request.run().await);
+    w.finish_git_refresh(stale);
+    keys(&mut w, "gg]c");
+    assert_eq!(w.cursor_line(), 0);
+    assert_eq!(w.message, "No Git hunks in this buffer");
 }
 
 #[test]

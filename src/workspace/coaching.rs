@@ -2,7 +2,7 @@
 use super::{
     Command, DocumentId, Effect, Input, Mode, Motion, Operator, PaneId, Target, Workspace,
 };
-use crate::editing::panes::{Axis, DiffColumns, GitDiffOptions, NestCommand, PaneCommand};
+use crate::editing::panes::{Axis, DiffColumns, GitDiffOptions, PaneCommand, PiCommand};
 
 #[derive(Default)]
 pub(super) struct Coaching {
@@ -36,11 +36,8 @@ impl Workspace {
                 {
                     Some("Tip: Space E opens Explorer here")
                 }
-                Command::Pane(PaneCommand::Nest(NestCommand::Prompt))
-                    if self.is_nest_conversation_pane(self.active_pane())
-                        && self.document.is_nest() =>
-                {
-                    Some("Tip: Enter in the Nest transcript focuses the draft")
+                Command::Pane(PaneCommand::Pi(PiCommand::Prompt)) if self.document.is_pi() => {
+                    Some("Tip: Enter in the Pi transcript focuses the draft")
                 }
                 command => ex_shortcut(command),
             }
@@ -156,8 +153,6 @@ fn ex_shortcut(command: &Command) -> Option<&'static str> {
             tree: true,
             columns: DiffColumns::Auto,
         })) => "Tip: Space gd opens repository changes",
-        Pane(Nest(NestCommand::Branches)) => "Tip: Space nb opens Nest branches",
-        Pane(Nest(NestCommand::Fork)) => "Tip: Space nf opens the Nest fork picker",
         _ => return None,
     })
 }
@@ -186,8 +181,6 @@ mod tests {
             ("bprevious", &[Char('['), Char('b')]),
             ("render", &[Char(' '), Char('m')]),
             ("gitdiffall", &[Char(' '), Char('g'), Char('d')]),
-            ("nestbranches", &[Char(' '), Char('n'), Char('b')]),
-            ("nestfork", &[Char(' '), Char('n'), Char('f')]),
         ];
         for (text, keys) in pairs {
             let mut prompt = Modal::default();
@@ -217,7 +210,7 @@ mod tests {
             "new",
             "bd!",
             "term",
-            "nest 42",
+            "pi abc123",
         ] {
             assert_eq!(
                 ex_shortcut(&prompt.parse_prompt(text).unwrap()),

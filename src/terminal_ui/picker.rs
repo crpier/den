@@ -559,7 +559,7 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
                     matches.push(&mut spans, &safe_text(detail), |_| muted);
                 }
             }
-            PickerRowKind::Branch(current) => {
+            PickerRowKind::CurrentChoice(current) => {
                 spans.push(Span::styled(if current { "* " } else { "  " }, muted));
                 matches.push(&mut spans, &safe_text(label), |_| Style::default());
             }

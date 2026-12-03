@@ -436,7 +436,7 @@ mod tests {
     }
 
     async fn refresh(w: &mut Workspace) {
-        let request = w.git_refresh(w.git_snapshot().unwrap());
+        let request = w.git_refresh(w.git_snapshot().unwrap()).unwrap();
         w.finish_git_refresh(request.run().await);
     }
 

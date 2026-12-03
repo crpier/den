@@ -802,6 +802,67 @@ def git_hunks(binary, root, trace, output):
         session.close()
 
 
+def local_search(binary, root, trace, output):
+    root.mkdir()
+    subprocess.run(['git', 'init', '-q', str(root)], check=True)
+    source = root / 'source.txt'
+    source.write_text(''.join(f'{"Target" if i in (1, 5, 26) else "Filler"} row {i:02}\n'
+                              for i in range(1, 41)))
+    other = root / 'other.txt'
+    other.write_text('start\nFindMe\nTARGET\n  Target\nother\n  Target\n')
+    screen = pyte.Screen(60, 9)
+    stream = pyte.ByteStream(screen)
+
+    def receive(chunk):
+        output.extend(chunk)
+        stream.feed(chunk)
+
+    session = Session(source, binary=binary, rows=9, columns=60, on_output=receive, cwd=root)
+
+    def send(label, data):
+        trace.append({'phase': f'local search: {label}', 'input_hex': data.hex()})
+        session.send(data)
+
+    def at(location):
+        return screen.display[-1].lstrip().startswith('NORMAL') and screen.display[-1].rstrip().endswith(location)
+
+    try:
+        session.wait_until(lambda: at('1:1'), 'editor at top')
+        send('select text at the top', b'viw')
+        session.wait_until(lambda: 'VISUAL' in screen.display[-1], 'selection visible')
+        send('search the selection', b'//')
+        session.wait_until(lambda: at('5:1'), 'direct selection search lands on row 5')
+        assert 'Target row 01' in screen.display[screen.cursor.y - 4], 'visible hit scrolled the viewport'
+        send('jump to the offscreen selection match', b'viw//')
+        session.wait_until(lambda: at('26:1'), 'direct selection search reveals row 26')
+        send('wrap the selection search', b'viw//')
+        session.wait_until(lambda: at('1:1'), 'direct selection search wraps to row 1')
+
+        send('accept a case-sensitive Exact query', rb'/\CTarget' + b'\r')
+        session.wait_until(lambda: at('5:1') and '2/3' in screen.display[-1], 'accepted local query')
+        send('preview a different query', b'/Filler')
+        session.wait_until(lambda: 'INSERT' in screen.display[-1] and '4/37' in screen.display[-1], 'live draft')
+        send('cancel the draft', b'\x03')
+        session.wait_until(lambda: at('5:1') and '2/3' in screen.display[-1], 'original match restored')
+        send('open the files picker and filter it', b'sfother.txt')
+        session.wait_until(lambda: 'Files' in '\n'.join(screen.display) and
+                           'other.txt' in '\n'.join(screen.display), 'file picker filter')
+        send('dismiss the picker', b'\x03')
+        session.wait_until(lambda: at('5:1'), 'source after closing picker')
+        send('live grep for an unrelated query', b'slFindMe')
+        session.wait_until(lambda: any('other.txt:2' in row for row in screen.display), 'live grep result')
+        send('open the grep result', b'\r')
+        session.wait_until(lambda: at('2:1') and 'other.txt' in screen.display[-1], 'file at grep location')
+        send('repeat accepted query in the new file', b'n')
+        session.wait_until(lambda: at('4:3') and '1/2' in screen.display[-1], 'new file matches, not grep/picker/draft')
+        send('reverse repeat wraps in the new file', b'N')
+        session.wait_until(lambda: at('6:3') and '2/2' in screen.display[-1], 'wrapped reverse repeat')
+        send('quit', b':qa\r')
+        session.finish()
+    finally:
+        session.close()
+
+
 def quickfix_window(binary, root, trace, output):
     root.mkdir()
     subprocess.run(['git', 'init', '-q', str(root)], check=True)
@@ -1087,6 +1148,7 @@ def main():
             highlighting(options.binary, Path(directory), trace, output)
             active_indent_guide(options.binary, Path(directory) / "indent-guides", trace, output)
             health_and_yank(options.binary, Path(directory) / "health-yank", trace, output)
+            local_search(options.binary, Path(directory) / "local-search", trace, output)
             semantic_overlay(options.binary, Path(directory) / "semantic", trace, output)
             python_semantic_overlay(options.binary, Path(directory) / "python-semantic", output)
             diagnostics_overlay(options.binary, Path(directory) / "diagnostics", trace, output)
@@ -1108,7 +1170,7 @@ def main():
         (artifacts / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in trace))
         print(f"Reproduction artifacts: {artifacts.resolve()}", flush=True)
         raise
-    print("PTY replay: colors survived edits; tool health and yank expiry worked; Rust and Python semantic tokens, gd preemption, and server refresh worked; highlights, toasts, LSP progress, diagnostics, and completion toggled; embedded shells retained state, resized, and exited cleanly; Git hunk signs, navigation, preview and selective staging OK")
+    print("PTY replay: colors survived edits; tool health and yank expiry worked; local search kept its viewport and repeated across files; Rust and Python semantic tokens, gd preemption, and server refresh worked; highlights, toasts, LSP progress, diagnostics, and completion toggled; embedded shells retained state, resized, and exited cleanly; Git hunk signs, navigation, preview and selective staging OK")
 
 
 if __name__ == "__main__":

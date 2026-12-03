@@ -1,20 +1,25 @@
 //! A small compatibility layer for Pandoc blocks that otherwise collapse
 //! into prose. The surrounding document is still parsed by pulldown-cmark.
-use std::io;
+use std::{io, ops::Range};
 
 use pulldown_cmark::Alignment;
 
 use super::{Mark, Projection, table::Table};
 
 pub(super) enum Block<'a> {
-    Table(Vec<Vec<String>>),
+    Table(Vec<TableRow>),
     Lines(Vec<&'a str>),
     Definitions(Vec<(&'a str, &'a str)>),
 }
 
+pub(super) struct TableRow {
+    source: Range<usize>,
+    cells: Vec<String>,
+}
+
 impl<'a> Block<'a> {
     pub(super) fn read(source: &'a str) -> Option<(Self, usize)> {
-        let mut lines = Lines { rest: source };
+        let mut lines = Lines::new(source);
         let first = lines.next()?;
         let (block, end) = if let Some(first) = line_block_row(first) {
             let mut rows = vec![first];
@@ -26,18 +31,31 @@ impl<'a> Block<'a> {
         } else if let Some(definitions) = compact_definitions(first, &mut lines) {
             (Self::Definitions(definitions), lines)
         } else if let Some(columns) = divider(first) {
+            let start = lines.offset();
             let header = cells(lines.next()?, &columns)?;
+            let header = TableRow {
+                source: start..lines.offset(),
+                cells: header,
+            };
             if divider(lines.next()?)? != columns {
                 return None;
             }
             let rows = multiline(header, &columns, &mut lines)?;
             (Self::Table(rows), lines)
         } else {
+            let header = 0..lines.offset();
             let columns = divider(lines.next()?)?;
-            let mut rows = vec![cells(first, &columns)?];
+            let mut rows = vec![TableRow {
+                source: header,
+                cells: cells(first, &columns)?,
+            }];
             while let Some(line) = lines.peek().filter(|line| !line.trim().is_empty()) {
-                rows.push(cells(line, &columns)?);
+                let start = lines.offset();
                 lines.next();
+                rows.push(TableRow {
+                    source: start..lines.offset(),
+                    cells: cells(line, &columns)?,
+                });
             }
             (rows.len() > 1).then_some((Self::Table(rows), lines))?
         };
@@ -48,14 +66,29 @@ impl<'a> Block<'a> {
         Some((block, source.len() - end.rest.len()))
     }
 
-    pub(super) fn write(self, output: &mut Projection) -> io::Result<()> {
+    pub(super) fn write(
+        self,
+        output: &mut Projection,
+        raw: &str,
+        source_start: Option<usize>,
+    ) -> io::Result<()> {
         output.break_at(true);
+        let origin =
+            |range: Range<usize>| source_start.map(|start| start + range.start..start + range.end);
+        let mut lines = Lines::new(raw);
+        let mut mark_line = |output: &mut Projection| {
+            let start = lines.offset();
+            lines.next();
+            if let Some(range) = origin(start..lines.offset()) {
+                output.origins.push((range, output.text.len()));
+            }
+        };
         match self {
             Self::Table(rows) => {
-                let mut table = Table::new(vec![Alignment::Left; rows[0].len()]);
+                let mut table = Table::new(vec![Alignment::Left; rows[0].cells.len()]);
                 for row in rows {
-                    table.start_row();
-                    for value in row {
+                    table.start_row(origin(row.source));
+                    for value in row.cells {
                         table.start_cell(output);
                         output.write(&value);
                         table.end_cell(output);
@@ -66,10 +99,12 @@ impl<'a> Block<'a> {
             Self::Definitions(definitions) => {
                 let style = output.style;
                 for (term, definition) in definitions {
+                    mark_line(output);
                     output.style |= Mark::Strong as u8;
                     output.write(term);
                     output.style = style;
                     output.break_at(false);
+                    mark_line(output);
                     output.write("  ");
                     output.write(definition);
                     output.break_at(false);
@@ -80,6 +115,7 @@ impl<'a> Block<'a> {
             Self::Lines(lines) => {
                 let start = output.text.len();
                 for line in lines {
+                    mark_line(output);
                     output.write(line);
                     output.write("\n");
                 }
@@ -93,10 +129,22 @@ impl<'a> Block<'a> {
 
 #[derive(Clone, Copy)]
 struct Lines<'a> {
+    len: usize,
     rest: &'a str,
 }
 
 impl<'a> Lines<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            len: source.len(),
+            rest: source,
+        }
+    }
+
+    fn offset(self) -> usize {
+        self.len - self.rest.len()
+    }
+
     fn peek(mut self) -> Option<&'a str> {
         self.next()
     }
@@ -203,14 +251,12 @@ fn fragments(line: &str, columns: &[usize]) -> Option<Vec<String>> {
     )
 }
 
-fn multiline(
-    header: Vec<String>,
-    columns: &[usize],
-    lines: &mut Lines<'_>,
-) -> Option<Vec<Vec<String>>> {
+fn multiline(header: TableRow, columns: &[usize], lines: &mut Lines<'_>) -> Option<Vec<TableRow>> {
     let mut rows = vec![header];
-    let mut row: Option<Vec<String>> = None;
-    for line in lines.take(4096) {
+    let mut row: Option<TableRow> = None;
+    for _ in 0..4096 {
+        let start = lines.offset();
+        let line = lines.next()?;
         if divider(line).as_deref() == Some(columns) {
             rows.extend(row);
             return (rows.len() > 1).then_some(rows);
@@ -218,14 +264,18 @@ fn multiline(
         if line.trim().is_empty() {
             rows.extend(row.take());
         } else if let Some(row) = &mut row {
-            for (cell, continuation) in row.iter_mut().zip(fragments(line, columns)?) {
+            row.source.end = lines.offset();
+            for (cell, continuation) in row.cells.iter_mut().zip(fragments(line, columns)?) {
                 if !continuation.is_empty() {
                     cell.push(' ');
                     cell.push_str(&continuation);
                 }
             }
         } else {
-            row = Some(cells(line, columns)?);
+            row = Some(TableRow {
+                source: start..lines.offset(),
+                cells: cells(line, columns)?,
+            });
         }
     }
     None

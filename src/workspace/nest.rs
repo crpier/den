@@ -808,6 +808,20 @@ struct View {
 struct Progress {
     busy: bool,
     phase: String,
+    generation: Option<Generation>,
+    #[serde(default)]
+    tools: Vec<LiveTool>,
+}
+
+#[derive(Deserialize)]
+struct LiveTool {
+    name: String,
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct Generation {
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -821,9 +835,14 @@ struct Entry {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Message {
     role: String,
     content: Content,
+    tool_name: Option<String>,
+    is_error: Option<bool>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -834,6 +853,15 @@ enum Content {
 }
 
 impl Content {
+    fn text_parts(&self) -> impl Iterator<Item = &str> {
+        let (text, blocks) = match self {
+            Self::Text(text) => (Some(text.as_str()), &[][..]),
+            Self::Blocks(blocks) => (None, blocks.as_slice()),
+        };
+        text.into_iter()
+            .chain(blocks.iter().filter_map(|block| block.text.as_deref()))
+    }
+
     fn first_text(&self) -> Option<&str> {
         match self {
             Self::Text(text) => Some(text),
@@ -845,6 +873,9 @@ impl Content {
 #[derive(Deserialize)]
 struct Block {
     text: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    name: Option<String>,
 }
 
 impl View {
@@ -862,10 +893,12 @@ impl View {
         let mut trimmed = self.before.is_some();
         // Each warning is its own Markdown section, so an unfinished reply can't swallow it.
         'entries: for entry in self.entries.iter().rev() {
-            for message in entry.model.iter().rev() {
-                let Some(section) = message.markdown_section(entry.id, prompts) else {
-                    continue;
-                };
+            for section in entry.model.iter().rev().flat_map(|message| {
+                message
+                    .markdown_sections(entry.id, prompts)
+                    .into_iter()
+                    .rev()
+            }) {
                 let Some(budget) = remaining.checked_sub(section.len() + 70) else {
                     trimmed = true;
                     break 'entries;
@@ -887,6 +920,37 @@ impl View {
             sections.push("*Only the newest messages are shown.*\n\n".into());
         }
         sections.extend(tail.into_iter().rev());
+        // A generation snapshot is replaceable UI, never a committed message.
+        if self.progress.busy
+            && let Some(generation) = &self.progress.generation
+            && !generation.text.is_empty()
+        {
+            let mut end = generation.text.len().min(64 * 1024);
+            while !generation.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let omitted = if end < generation.text.len() {
+                "\n\n*Streaming reply truncated in Den.*"
+            } else {
+                ""
+            };
+            sections.push(format!(
+                "## Nest · Streaming\n\n{}{omitted}\n\n",
+                &generation.text[..end]
+            ));
+        }
+        if self.progress.busy {
+            sections.extend(self.progress.tools.iter().take(16).map(|tool| {
+                let state = match tool.status.as_str() {
+                    "running" => "running",
+                    "queued" | "pending" => "pending",
+                    "done" | "completed" => "finished",
+                    "failed" | "error" => "error",
+                    _ => "active",
+                };
+                super::tool_rows::label(&tool.name, state)
+            }));
+        }
         if let Some(queue) = queue_section(prompts) {
             sections.push(queue);
         }
@@ -904,7 +968,16 @@ impl View {
 }
 
 impl Message {
-    fn markdown_section(&self, entry: Option<u64>, prompts: &[TrackedPrompt]) -> Option<String> {
+    fn markdown_sections(&self, entry: Option<u64>, prompts: &[TrackedPrompt]) -> Vec<String> {
+        use super::tool_rows;
+        if self.role == "toolResult" {
+            return vec![tool_rows::result(
+                self.tool_name.as_deref().unwrap_or_default(),
+                self.is_error,
+                self.content.text_parts(),
+                self.truncated,
+            )];
+        }
         let label = match self.role.as_str() {
             "assistant" => "Nest",
             "user" => {
@@ -914,20 +987,30 @@ impl Message {
                     None => "You",
                 }
             }
-            _ => return None,
+            _ => return Vec::new(),
         };
-        let parts: Vec<_> = match &self.content {
-            Content::Text(text) => vec![text.as_str()],
-            Content::Blocks(blocks) => blocks
-                .iter()
-                .filter_map(|block| block.text.as_deref())
-                .collect(),
-        };
-        if parts.is_empty() {
-            return None;
+        let mut sections = Vec::new();
+        let body = self.content.text_parts().collect::<Vec<_>>().join("\n\n");
+        if !body.is_empty() {
+            sections.push(format!("## {label}\n\n{body}\n\n"));
         }
-        let body = parts.join("\n\n");
-        Some(format!("## {label}\n\n{body}\n\n"))
+        if self.role == "assistant"
+            && let Content::Blocks(blocks) = &self.content
+        {
+            let mut calls = blocks
+                .iter()
+                .filter(|block| block.kind.as_deref() == Some("toolCall"));
+            sections.extend(
+                calls
+                    .by_ref()
+                    .take(16)
+                    .map(|tool| tool_rows::call(tool.name.as_deref().unwrap_or_default(), None)),
+            );
+            if calls.next().is_some() {
+                sections.push("*Additional tool calls omitted in Den.*".into());
+            }
+        }
+        sections
     }
 }
 
@@ -993,6 +1076,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_snapshot_is_replaced_by_committed_reply() {
+        let mut view: View = serde_json::from_value(serde_json::json!({
+            "conversation": {"id": 7}, "entries": [],
+            "progress": {"busy": true, "phase": "running", "generation": {"attempt": 1, "text": "First partial"}}
+        })).unwrap();
+        let render = |view: &View| {
+            view.markdown_sections(&[], &cache::Warnings::default())
+                .join("\n")
+        };
+        assert!(render(&view).contains("First partial"));
+        view.progress.generation.as_mut().unwrap().text = "Retry partial".into();
+        assert!(!render(&view).contains("First partial"));
+        assert!(render(&view).contains("Retry partial"));
+        view.progress.busy = false;
+        view.entries = serde_json::from_value(
+            serde_json::json!([{"model": [{"role": "assistant", "content": "Committed reply"}]}]),
+        )
+        .unwrap();
+        let final_view = render(&view);
+        assert!(!final_view.contains("Retry partial"));
+        assert_eq!(final_view.matches("Committed reply").count(), 1);
+    }
+
+    #[test]
     fn transcript_renders_markdown_in_both_roles_and_isolates_unclosed_fences() {
         let view: View = serde_json::from_value(serde_json::json!({
             "conversation": {"id": 7}, "before": 2,
@@ -1001,7 +1108,7 @@ mod tests {
                 {"role": "user", "content": "Explain **bold**\n\n- First\n- Second\n\n```text\nfrom prompt"},
                 {"role": "assistant", "content": [{"type": "toolCall", "name": "internal"},
                     {"type": "text", "text": "This is **bold**.\n\n```text\nfrom code\n```"}]},
-                {"role": "toolResult", "content": [{"type": "text", "text": "hidden payload"}]}
+                {"role": "toolResult", "toolName": "internal", "isError": true, "content": [{"type": "text", "text": "tool output [literal](https://example.test)"}]}
             ]}]
         }))
         .unwrap();
@@ -1023,6 +1130,8 @@ mod tests {
         assert!(text.contains("This is bold."));
         assert!(text.contains("from code"));
         assert!(!text.contains("```"));
-        assert!(!text.contains("hidden payload"));
+        assert!(text.contains("Tool: internal · called"));
+        assert!(text.contains("Tool: internal · error"));
+        assert!(text.contains("tool output [literal](https://example.test)"));
     }
 }

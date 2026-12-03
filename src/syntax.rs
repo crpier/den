@@ -673,6 +673,8 @@ impl Syntax {
             None
         } else if let Some(fences) = fences {
             (!fences.is_empty()).then_some(SyntaxKind::Fences)
+        } else if doc.is_pi_draft() {
+            Some(SyntaxKind::File(Language::Markdown))
         } else {
             doc.source_path()
                 .and_then(|path| Language::for_source(path, || doc.snapshot()))
@@ -931,6 +933,28 @@ mod tests {
         .unwrap();
         assert_eq!(role_at(&spans, 0), Some(Role::Keyword));
         assert_eq!(role_at(&spans, 10), Some(Role::Type));
+    }
+
+    #[test]
+    fn pathless_pi_draft_uses_markdown_source_syntax() {
+        let source = "# Heading\n\n**bold** and `code`\n";
+        let document = Document::from_pi_draft(source);
+        let mut syntax = Syntax::default();
+        let id = crate::workspace::Workspace::new(Document::from_text("")).active_document_id();
+        syntax.observe(id, &document);
+        let response = syntax.next_request().unwrap().run(&AtomicUsize::new(0));
+        syntax.finish(response);
+        let layers = syntax.observe(id, &document);
+        assert_eq!(
+            role_at(layers.syntax, source.find("bold").unwrap()),
+            Some(Role::Strong)
+        );
+        assert_eq!(
+            role_at(layers.syntax, source.find("code").unwrap()),
+            Some(Role::String)
+        );
+        assert!(document.path().is_none() && document.rendered_markdown().is_none());
+        assert_eq!(document.snapshot().to_string(), source);
     }
 
     #[test]

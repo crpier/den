@@ -419,6 +419,10 @@ impl Workspace {
             }
             Counted { command, .. } => self.route_read_only_command(command),
             SoftWrap(_) | TodoJump { .. } if !terminal => true,
+            GitJump { .. } => self
+                .document
+                .rendered_markdown()
+                .is_some_and(|reader| reader.saved.is_some()),
             HeadingJump { .. }
             | PickMarkdownHeadings
             | MediaJump { .. }

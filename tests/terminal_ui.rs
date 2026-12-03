@@ -95,15 +95,15 @@ fn mixed_command_suggestions_label_history_and_built_ins_without_copying_labels(
 fn automatic_command_completion_requires_a_visible_row() {
     let mut w = Workspace::new(Document::from_text("underlying"));
     w.handle(Input::Char(':'));
-    w.handle(Input::Paste("nestpr".into()));
+    w.handle(Input::Paste("pipr".into()));
     let mut tiny = Terminal::new(TestBackend::new(3, 3)).unwrap();
     draw_document(&mut tiny, &mut w);
     assert!(w.handle(Input::Tab).is_none());
-    assert_eq!(w.prompt().unwrap().text, "nestpr");
+    assert_eq!(w.prompt().unwrap().text, "pipr");
     let mut normal = Terminal::new(TestBackend::new(80, 14)).unwrap();
     draw_document(&mut normal, &mut w);
     assert!(w.handle(Input::Tab).is_none());
-    assert_eq!(w.prompt().unwrap().text, "nestprompt");
+    assert_eq!(w.prompt().unwrap().text, "piprompt");
 }
 
 #[test]

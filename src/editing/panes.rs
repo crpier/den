@@ -94,7 +94,9 @@ pub enum PaneCommand {
     },
     AlternateDocument,
     ToggleRenderedMarkdown,
+    Coverage(crate::workspace::CoverageCommand),
     Nest(NestCommand),
+    Pi(PiCommand),
     Explorer {
         left: bool,
     },
@@ -144,6 +146,17 @@ pub enum NestCommand {
     Annotate { fork: bool },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PiCommand {
+    Open(Option<String>),
+    Prompt,
+    Sessions,
+    Model,
+    Abort,
+    Close,
+    Annotate,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DiffStage {
     Base,
@@ -189,6 +202,16 @@ impl PaneCommand {
             }
             "tabclose" if arg.is_empty() => return Some(Self::CloseTab),
             "render" if arg.is_empty() => return Some(Self::ToggleRenderedMarkdown),
+            "coverage" => {
+                use crate::workspace::CoverageCommand;
+                return Some(Self::Coverage(match arg {
+                    "" => CoverageCommand::File,
+                    "quickfix" => CoverageCommand::Quickfix,
+                    "status" => CoverageCommand::Status,
+                    "stop" => CoverageCommand::Stop,
+                    _ => return None,
+                }));
+            }
             "nest" if arg.is_empty() => return Some(Self::Nest(NestCommand::Sessions)),
             "nest" => {
                 return arg
@@ -216,6 +239,16 @@ impl PaneCommand {
                     })
                 });
             }
+            "pi" => {
+                return Some(Self::Pi(PiCommand::Open(
+                    (!arg.is_empty()).then(|| arg.into()),
+                )));
+            }
+            "piprompt" if arg.is_empty() => return Some(Self::Pi(PiCommand::Prompt)),
+            "pimodel" if arg.is_empty() => return Some(Self::Pi(PiCommand::Model)),
+            "pisessions" if arg.is_empty() => return Some(Self::Pi(PiCommand::Sessions)),
+            "piabort" if arg.is_empty() => return Some(Self::Pi(PiCommand::Abort)),
+            "piclose" if arg.is_empty() => return Some(Self::Pi(PiCommand::Close)),
             "gitdiffrefresh" if arg.is_empty() => return Some(Self::RefreshDiffList),
             "diffbase" if arg.is_empty() => return Some(Self::DiffStage(DiffStage::Base)),
             "diffours" if arg.is_empty() => return Some(Self::DiffStage(DiffStage::Ours)),

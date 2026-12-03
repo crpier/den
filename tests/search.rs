@@ -436,6 +436,131 @@ fn deliver_search(w: &mut Workspace, worker: &mut SearchWorker, input: &str) {
     w.finish_search(worker.run(request));
 }
 
+fn edit_file(w: &mut Workspace, path: &std::path::Path) {
+    if let Some(effect) = keys(w, &format!(":e {}\n", path.display())) {
+        let Effect::Open(open) = effect else {
+            panic!("expected file open");
+        };
+        w.finish_open(open.read(None));
+    }
+    assert_eq!(w.document.path(), Some(path));
+}
+
+#[test]
+fn accepted_search_repeats_in_another_file_with_its_mode_case_and_direction() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.txt");
+    let other = dir.path().join("other.txt");
+    std::fs::write(&source, "foo.bar\nFOO.BAR\nfoo12\n").unwrap();
+    std::fs::write(
+        &other,
+        "stale draft\n  FOO.BAR\n  fooXbar\n  foo.bar\n  foo32\n  foo.bar\n  FOO22\n  foo42\n",
+    )
+    .unwrap();
+    let mut w = Workspace::open(&other).unwrap();
+    let mut worker = SearchWorker::default();
+    // This revisited view has its own older pattern and cached byte offsets.
+    deliver_search(&mut w, &mut worker, "/stale\n");
+    edit_file(&mut w, &source);
+    w.layout_panes(60, 6);
+    deliver_search(&mut w, &mut worker, "/\\Cfoo.bar\n");
+    keys(&mut w, "\x1b");
+    assert!(w.view.search_highlights(w.document.revision()).is_empty());
+    // A computed preview, then a late canceled submission, must not replace it.
+    deliver_search(&mut w, &mut worker, "/FOO.BAR");
+    keys(&mut w, "\x1b\x1b");
+    let canceled = request(keys(&mut w, "/foo12\n"));
+    keys(&mut w, "\x1b");
+    w.finish_search(worker.run(canceled));
+    // Word search still owns repeats in this view, but is not exported to another file.
+    deliver_search(&mut w, &mut worker, "3G*");
+    assert_eq!(w.cursor_line(), 2);
+    keys(&mut w, "ggn");
+    assert_eq!(w.cursor_line(), 2);
+    edit_file(&mut w, &other);
+    assert_eq!((w.view.cursor, w.view.top_line), (0, 0));
+    deliver_search(&mut w, &mut worker, "n");
+    assert_eq!((w.cursor_line(), w.cursor_column()), (3, 2));
+    assert_eq!(
+        w.view.search_position(w.document.revision()),
+        Some((Some(1), 2))
+    );
+    keys(&mut w, "N");
+    assert_eq!((w.cursor_line(), w.cursor_column()), (5, 2));
+    w.handle(Input::Control('o'));
+    assert_eq!((w.cursor_line(), w.cursor_column()), (3, 2));
+
+    edit_file(&mut w, &source);
+    deliver_search(&mut w, &mut worker, "?\x14\x14(?-i:foo)\\d+\n");
+    edit_file(&mut w, &other);
+    keys(&mut w, "gg");
+    deliver_search(&mut w, &mut worker, "n");
+    assert_eq!((w.cursor_line(), w.cursor_column()), (7, 2));
+    assert_eq!(
+        w.view.search_position(w.document.revision()),
+        Some((Some(2), 2))
+    );
+    keys(&mut w, "N");
+    assert_eq!((w.cursor_line(), w.cursor_column()), (4, 2));
+    keys(&mut w, "n");
+    assert_eq!((w.cursor_line(), w.cursor_column()), (7, 2));
+}
+
+#[test]
+fn visual_selection_search_keeps_a_visible_hit_and_scrolls_to_an_offscreen_hit() {
+    let text = (1..=40)
+        .map(|line| {
+            if [1, 5, 26].contains(&line) {
+                "Target"
+            } else {
+                "filler"
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut w = Workspace::new(Document::from_text(&text));
+    w.layout_panes(60, 8);
+    let mut worker = SearchWorker::default();
+    deliver_search(&mut w, &mut worker, "viw//");
+    // A second layout pass (as on draw) must not reapply the scroll margin.
+    w.layout_panes(60, 8);
+    assert_eq!((w.cursor_line(), w.view.top_line), (4, 0));
+    assert_eq!(w.modal.mode(), Mode::Normal);
+    assert!(w.registers.get(None).is_none());
+    assert!(!w.document.is_dirty());
+    w.handle(Input::Control('o'));
+    assert_eq!((w.cursor_line(), w.cursor_column()), (0, 5));
+    // Cached, offscreen and document-wraparound jumps keep their destinations.
+    keys(&mut w, "viw//");
+    assert_eq!((w.cursor_line(), w.view.top_line), (4, 0));
+    keys(&mut w, "viw//");
+    assert_eq!((w.cursor_line(), w.view.top_line), (25, 22));
+    keys(&mut w, "viw//");
+    assert_eq!((w.cursor_line(), w.view.top_line), (0, 0));
+}
+
+#[test]
+fn visual_selection_search_keeps_the_top_continuation_of_a_wrapped_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wrapped.md");
+    let text = format!(
+        "{}Target{}Target{}",
+        "x".repeat(90),
+        "y".repeat(30),
+        "z".repeat(100)
+    );
+    std::fs::write(&path, text).unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    w.layout_panes(12, 8); // ten text cells per screen row
+    keys(&mut w, "90l");
+    // The target at byte 126 is visible but inside the bottom scroll margin.
+    deliver_search(&mut w, &mut SearchWorker::default(), "v5l//");
+    assert_eq!(w.view.cursor, 126);
+    w.layout_panes(12, 8);
+    keys(&mut w, "M");
+    assert_eq!(w.view.cursor, 90, "the viewport still starts at byte 60");
+}
+
 #[test]
 fn live_search_reanchors_each_prefix_and_enter_records_one_jump() {
     let mut w = Workspace::new(Document::from_text("start office offset offset"));

@@ -122,6 +122,7 @@ pub struct Document {
     checkout_root: Option<PathBuf>,
     web_url: Option<url::Url>,
     nest_draft: bool,
+    pi_draft: bool,
     rendered_markdown: Option<rendered_markdown::RenderedMarkdown>,
     markdown_outline: Option<MarkdownOutline>,
     history: Vec<Arc<Revision>>,
@@ -269,6 +270,7 @@ impl Document {
             checkout_root: None,
             web_url: None,
             nest_draft: false,
+            pi_draft: false,
             rendered_markdown: None,
             markdown_outline: None,
             history: vec![Arc::default()],
@@ -409,7 +411,9 @@ impl Document {
     }
 
     pub(crate) fn has_markdown_outline(&self) -> bool {
-        self.rendered_markdown.is_some() || self.path().is_some_and(rendered_markdown::supported)
+        self.is_pi_draft()
+            || self.rendered_markdown.is_some()
+            || self.path().is_some_and(rendered_markdown::supported)
     }
 
     pub(crate) fn markdown_headings(
@@ -449,6 +453,8 @@ impl Document {
     pub(crate) fn read_only_reason(&self) -> Option<&'static str> {
         if self.is_nest() {
             Some("Nest transcript is read-only")
+        } else if self.is_pi() {
+            Some("Pi transcript is read-only")
         } else if self.rendered_markdown.is_some() {
             Some("Rendered Markdown is read-only")
         } else {
@@ -472,6 +478,22 @@ impl Document {
             .is_some_and(|rendered| rendered.source == rendered_markdown::Source::Nest)
     }
 
+    pub(crate) fn from_pi_draft(text: &str) -> Self {
+        let mut document = Self::from_text(text);
+        document.pi_draft = true;
+        document
+    }
+
+    pub(crate) fn is_pi_draft(&self) -> bool {
+        self.pi_draft
+    }
+
+    pub(crate) fn is_pi(&self) -> bool {
+        self.rendered_markdown
+            .as_ref()
+            .is_some_and(|rendered| rendered.source == rendered_markdown::Source::Pi)
+    }
+
     pub(crate) fn local_source_path(&self) -> Option<&Path> {
         self.path()
             .or_else(|| match &self.rendered_markdown()?.source {
@@ -489,6 +511,7 @@ impl Document {
             rendered_markdown::Source::Local(path) => path.to_string_lossy(),
             rendered_markdown::Source::Web(url) => (&url[..url::Position::AfterPath]).into(),
             rendered_markdown::Source::Nest => return Some("Nest".into()),
+            rendered_markdown::Source::Pi => return Some("Pi".into()),
         };
         Some(format!("{label} [Rendered]"))
     }
@@ -544,7 +567,7 @@ impl Document {
         Some(changes.range(index..).map(|(_, splice)| *splice))
     }
     pub fn is_dirty(&self) -> bool {
-        !self.nest_draft && self.saved != Some(self.current)
+        !self.nest_draft && !self.pi_draft && self.saved != Some(self.current)
     }
     pub fn len(&self) -> usize {
         self.text.byte_len()

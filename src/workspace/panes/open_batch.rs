@@ -187,8 +187,10 @@ impl Workspace {
             Target::Branch { .. }
             | Target::Keybinding(..)
             | Target::Project(_)
-            | Target::MarkdownHeading { .. }
-            | Target::Nest { .. } => return None,
+            | Target::PiModel { .. }
+            | Target::Nest { .. }
+            | Target::PiSession(_)
+            | Target::MarkdownHeading { .. } => return None,
         })
     }
 }

@@ -5,11 +5,16 @@ mod index_lock;
 mod read;
 pub(super) mod viewer;
 use super::{DocumentId, Effect, GitPreviewLine, PreviewContent, Workspace, subprocess};
+use crate::document::{
+    Document,
+    rendered_markdown::{SavedMarkdown, Source},
+};
 use crop::Rope;
 pub(crate) use read::{BlameTable, FullBlame};
 pub use read::{GitRead, GitReadResult};
 use std::{
-    collections::VecDeque,
+    borrow::Cow,
+    collections::{BTreeMap, VecDeque},
     ffi::{OsStr, OsString},
     io::{self, Read},
     ops::Range,
@@ -64,10 +69,20 @@ pub struct GitChanges {
     index: IndexEntry,
     patch: Vec<u8>,
     hunks: Vec<Hunk>,
+    projected: Option<ProjectedHunks>,
+}
+
+#[derive(Default)]
+struct ProjectedHunks {
+    signs: BTreeMap<usize, GitSign>,
+    stops: Vec<usize>,
 }
 
 impl GitChanges {
     pub fn sign(&self, line: usize) -> Option<GitSign> {
+        if let Some(projected) = &self.projected {
+            return projected.signs.get(&line).copied();
+        }
         let i = self
             .hunks
             .partition_point(|hunk| hunk.last_mark.lines.end <= line);
@@ -76,6 +91,19 @@ impl GitChanges {
             .marks()
             .find(|mark| mark.lines.contains(&line))
             .map(|mark| mark.sign)
+    }
+
+    fn stops(&self) -> Cow<'_, [usize]> {
+        if let Some(projected) = &self.projected {
+            return Cow::Borrowed(&projected.stops);
+        }
+        let mut lines: Vec<_> = self
+            .hunks
+            .iter()
+            .map(|hunk| hunk.first_mark().lines.start)
+            .collect();
+        lines.dedup();
+        Cow::Owned(lines)
     }
 
     fn on_line(&self, line: usize) -> Option<&Hunk> {
@@ -103,9 +131,39 @@ pub struct GitSnapshot {
 
 pub struct GitRefresh {
     snapshot: GitSnapshot,
-    text: Rope,
+    input: GitInput,
     lines: usize,
     previous: Option<Arc<GitChanges>>,
+}
+
+enum GitInput {
+    Source(Rope),
+    Reader(Arc<SavedMarkdown>),
+}
+
+impl GitInput {
+    fn text(&self) -> &Rope {
+        match self {
+            Self::Source(text) => text,
+            Self::Reader(saved) => &saved.text,
+        }
+    }
+}
+
+fn git_path(document: &Document) -> Option<&Path> {
+    if let Some(reader) = document.rendered_markdown() {
+        return match &reader.source {
+            Source::Local(path) if reader.saved.is_some() => Some(path),
+            _ => None,
+        };
+    }
+    document.path()
+}
+
+impl GitSnapshot {
+    fn matches(&self, document: &Document) -> bool {
+        document.revision() == self.revision && git_path(document) == Some(&self.path)
+    }
 }
 
 pub struct GitRefreshResult(GitSnapshot, Option<Arc<GitChanges>>);
@@ -149,8 +207,11 @@ struct IndexEntry {
 
 impl Workspace {
     pub fn git_snapshot(&self) -> Option<GitSnapshot> {
-        (self.document.len() <= SOURCE_LIMIT).then_some(())?;
-        let path = self.document.path()?.to_owned();
+        let document = &self.document;
+        // A local reader already bounds its saved source; padding in the
+        // projected text does not count toward the Git snapshot limit.
+        (document.rendered_markdown().is_some() || document.len() <= SOURCE_LIMIT).then_some(())?;
+        let path = git_path(document)?.to_owned();
         (self.git.staging.is_none() && !self.switching_branch).then_some(GitSnapshot {
             id: self.active_document_id(),
             revision: self.document.revision(),
@@ -159,22 +220,39 @@ impl Workspace {
         })
     }
 
-    pub fn git_refresh(&self, snapshot: GitSnapshot) -> GitRefresh {
-        let previous = self.git_pane_changes(snapshot.id);
-        GitRefresh {
-            snapshot,
-            text: self.document.snapshot(),
-            lines: self.document.line_count(),
-            previous,
+    pub fn git_refresh(&self, snapshot: GitSnapshot) -> Option<GitRefresh> {
+        let document = self.document_by_id(snapshot.id)?;
+        if self.git.staging.is_some()
+            || self.switching_branch
+            || self.git.generation != snapshot.generation
+            || !snapshot.matches(document)
+        {
+            return None;
         }
+        let previous = self.git_pane_changes(snapshot.id);
+        let input = match document.rendered_markdown() {
+            Some(reader) => GitInput::Reader(reader.saved.clone()?),
+            None => GitInput::Source(document.snapshot()),
+        };
+        let lines = match &input {
+            GitInput::Source(_) => document.line_count(),
+            GitInput::Reader(saved) => saved.text.line_len(),
+        };
+        Some(GitRefresh {
+            snapshot,
+            input,
+            lines,
+            previous,
+        })
     }
 
     pub fn finish_git_refresh(&mut self, GitRefreshResult(snapshot, changes): GitRefreshResult) {
         if self.git.staging.is_some()
+            || self.switching_branch
             || self.git.generation != snapshot.generation
-            || self.document_by_id(snapshot.id).is_none_or(|document| {
-                document.revision() != snapshot.revision || document.path() != Some(&snapshot.path)
-            })
+            || self
+                .document_by_id(snapshot.id)
+                .is_none_or(|document| !snapshot.matches(document))
         {
             return;
         }
@@ -187,31 +265,29 @@ impl Workspace {
         }
     }
 
+    // Raw hunk actions must never treat a projected row as a source row.
     fn git_changes(&self, id: DocumentId) -> Option<&Arc<GitChanges>> {
+        self.document_by_id(id)?.path()?;
+        self.git_display_changes(id)
+    }
+
+    fn git_display_changes(&self, id: DocumentId) -> Option<&Arc<GitChanges>> {
         let document = self.document_by_id(id)?;
         self.git
             .cached
             .iter()
-            .find(|(snapshot, _)| {
-                snapshot.id == id
-                    && snapshot.revision == document.revision()
-                    && Some(snapshot.path.as_path()) == document.path()
-            })
+            .find(|(snapshot, _)| snapshot.id == id && snapshot.matches(document))
             .map(|(_, changes)| changes)
     }
 
     pub(crate) fn git_pane_changes(&self, id: DocumentId) -> Option<Arc<GitChanges>> {
-        self.git_changes(id).cloned()
+        self.git_display_changes(id).cloned()
     }
 
     pub(super) fn jump_git(&mut self, backward: bool, count: usize) {
-        let changes = self.git_changes(self.active_document_id());
-        let mut lines: Vec<_> = changes
-            .into_iter()
-            .flat_map(|c| &c.hunks)
-            .map(|hunk| hunk.first_mark().lines.start)
-            .collect();
-        lines.dedup();
+        let lines = self
+            .git_display_changes(self.active_document_id())
+            .map_or_else(Cow::default, |changes| changes.stops());
         let len = lines.len();
         if len == 0 {
             self.message = "No Git hunks in this buffer".into();
@@ -465,7 +541,7 @@ impl GitRefresh {
             SOURCE_LIMIT,
         )
         .await?;
-        let text = self.text.clone();
+        let text = self.input.text().clone();
         let patch = compare(
             baseline,
             move |_| Ok(text.to_string().into_bytes()),
@@ -473,12 +549,65 @@ impl GitRefresh {
         )
         .await?;
         let (_, hunks) = parse_patch(&patch, self.lines);
-        Ok(Arc::new(GitChanges {
-            index,
-            patch,
-            hunks,
-        }))
+        let changes = match &self.input {
+            GitInput::Source(_) => GitChanges {
+                index,
+                patch,
+                hunks,
+                projected: None,
+            },
+            GitInput::Reader(saved) => GitChanges {
+                index,
+                projected: Some(project_hunks(&hunks, &saved.rows)),
+                ..GitChanges::default()
+            },
+        };
+        Ok(Arc::new(changes))
     }
+}
+
+fn project_hunks(hunks: &[Hunk], rows: &[(usize, usize)]) -> ProjectedHunks {
+    fn priority(sign: GitSign) -> u8 {
+        match sign {
+            GitSign::ChangedDeleted => 4,
+            GitSign::Changed => 3,
+            GitSign::Added => 2,
+            GitSign::Deleted | GitSign::TopDeleted => 1,
+        }
+    }
+
+    let mut projected = ProjectedHunks::default();
+    for hunk in hunks {
+        let mut first = None;
+        for mark in hunk.marks() {
+            let start = rows.partition_point(|&(src, _)| src < mark.lines.start);
+            let end = rows.partition_point(|&(src, _)| src < mark.lines.end);
+            let mapped = &rows[start..end];
+            // Use only the exact old anchor, never an unrelated visible
+            // neighbor. If it spans rows, use its edge against the deletion.
+            let mapped = match mark.sign {
+                GitSign::Deleted if !mapped.is_empty() => &mapped[mapped.len() - 1..],
+                GitSign::TopDeleted if !mapped.is_empty() => &mapped[..1],
+                _ => mapped,
+            };
+            for &(_, row) in mapped {
+                projected
+                    .signs
+                    .entry(row)
+                    .and_modify(|sign| {
+                        if priority(mark.sign) > priority(*sign) {
+                            *sign = mark.sign;
+                        }
+                    })
+                    .or_insert(mark.sign);
+                first = Some(first.map_or(row, |pos: usize| pos.min(row)));
+            }
+        }
+        projected.stops.extend(first);
+    }
+    projected.stops.sort_unstable();
+    projected.stops.dedup();
+    projected
 }
 
 impl GitStage {
@@ -979,6 +1108,23 @@ mod tests {
     }
 
     #[test]
+    fn projection_keeps_exact_deletion_anchors_and_merges_hunk_collisions() {
+        let patch = b"@@ -1 +0,0 @@\n-top\n@@ -4 +3,0 @@\n-after hidden markup\n@@ -6 +5,0 @@\n-after visible content\n@@ -7,2 +6 @@\n-old first\n-old second\n+shorter\n@@ -9 +8 @@\n-old\n+changed\n@@ -11,0 +11 @@\n+added\n";
+        let (_, hunks) = parse_patch(patch, 13);
+        let rows = [(0, 0), (0, 1), (4, 2), (4, 3), (5, 4), (7, 4), (10, 4)];
+        let projected = project_hunks(&hunks, &rows);
+        assert_eq!(
+            projected.signs,
+            BTreeMap::from([
+                (0, GitSign::TopDeleted),
+                (3, GitSign::Deleted),
+                (4, GitSign::ChangedDeleted),
+            ])
+        );
+        assert_eq!(projected.stops, [0, 3, 4]);
+    }
+
+    #[test]
     fn preview_omits_patch_coordinates_and_accents_complete_graphemes() {
         let lines =
             preview_lines("@@ -1 +1 @@ section\n-keep 🤦🏽‍♂️ tail\n+keep e\u{301} tail\n".as_bytes());
@@ -1085,17 +1231,18 @@ mod tests {
             );
             result.stdout
         };
+        async fn refresh(workspace: &mut Workspace) {
+            let request = workspace
+                .git_refresh(workspace.git_snapshot().unwrap())
+                .unwrap();
+            workspace.finish_git_refresh(request.run().await);
+        }
         command(&["init", "-q"]);
         std::fs::write(&file, "original\n").unwrap();
         command(&["add", "--", "file.txt"]);
         std::fs::write(&file, "saved\n").unwrap();
         let mut workspace = Workspace::open(&file).unwrap();
-        workspace.finish_git_refresh(
-            workspace
-                .git_refresh(workspace.git_snapshot().unwrap())
-                .run()
-                .await,
-        );
+        refresh(&mut workspace).await;
         let Some(Effect::GitStage(request)) = workspace.stage_git_hunk() else {
             panic!("expected a tracked change")
         };
@@ -1107,12 +1254,7 @@ mod tests {
         workspace.finish_git_stage(Err(error));
 
         std::fs::write(&file, "saved\n").unwrap();
-        workspace.finish_git_refresh(
-            workspace
-                .git_refresh(workspace.git_snapshot().unwrap())
-                .run()
-                .await,
-        );
+        refresh(&mut workspace).await;
         let Some(Effect::GitStage(request)) = workspace.stage_git_hunk() else {
             panic!("expected a tracked change")
         };
@@ -1125,12 +1267,7 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"saved\n");
         workspace.finish_git_stage(Err(error));
 
-        workspace.finish_git_refresh(
-            workspace
-                .git_refresh(workspace.git_snapshot().unwrap())
-                .run()
-                .await,
-        );
+        refresh(&mut workspace).await;
         let Some(Effect::GitStage(request)) = workspace.stage_git_hunk() else {
             panic!("expected a tracked change");
         };

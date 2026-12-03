@@ -616,6 +616,7 @@ fn render_frame_with_decorations(
                     theme,
                     highlights,
                     git: git.as_deref(),
+                    coverage: workspace.coverage_file(id),
                     spelling: spelling.as_deref().unwrap_or_default(),
                     occurrences: if focused {
                         workspace.occurrence_highlights()
@@ -686,7 +687,11 @@ fn render_frame_with_decorations(
     {
         let document = workspace.active_document_id();
         let terminal = workspace.terminal_label(document);
-        let path = if workspace.document.is_nest_draft() {
+        let pi_draft = workspace.document.is_pi_draft();
+        let pi_transcript = workspace.document.is_pi();
+        let path = if pi_draft {
+            "Pi prompt".into()
+        } else if workspace.document.is_nest_draft() {
             format!(
                 "Nest {} · Ctrl-s follow-up · Ctrl-g steer",
                 workspace.nest_identity()
@@ -865,6 +870,11 @@ fn render_frame_with_decorations(
         let mut status = safe_text(&status);
         if path_status {
             let width = usize::from(left.width);
+            if pi_draft || pi_transcript {
+                let fixed = display_width(&format!(" {label}  {modified}"), 0);
+                let pi = pi_status_label(workspace, width.saturating_sub(fixed), pi_draft);
+                status = format!(" {label}  {pi}{modified}");
+            }
             let mut occupied = display_width(&status, 0);
             if occupied > width
                 && !workspace.nest_identity().is_empty()
@@ -877,7 +887,7 @@ fn render_frame_with_decorations(
                     .unwrap_or_default();
                 status = format!(" {id} {label}");
                 occupied = display_width(&status, 0);
-            } else if occupied > width {
+            } else if !pi_draft && !pi_transcript && occupied > width {
                 let fixed = display_width(&format!(" {label}  {modified}"), 0);
                 status = if width <= fixed {
                     format!(" {label}{modified}")
@@ -886,6 +896,15 @@ fn render_frame_with_decorations(
                     format!(" {label}  {path}{modified}")
                 };
                 occupied = display_width(&status, 0);
+            }
+            if !pi_draft
+                && !pi_transcript
+                && let Some(coverage) = workspace.coverage_status()
+                && occupied + 2 + display_width(&coverage, 0) <= width
+            {
+                status.push_str("  ");
+                status.push_str(&coverage);
+                occupied += 2 + display_width(&coverage, 0);
             }
             let budget = width.saturating_sub(occupied + 2);
             if budget >= 3
@@ -1762,6 +1781,93 @@ fn paint_command_prompt(
     frame.set_cursor_position(cursor);
 }
 
+fn pi_status_label(workspace: &Workspace, width: usize, draft: bool) -> String {
+    let model = workspace.pi_model();
+    let mut label = if draft {
+        if let Some(model) = model {
+            let id = safe_text(model.id());
+            [
+                format!("Pi prompt · {}", safe_text(&model.label())),
+                format!("Pi prompt · {id}"),
+                format!("Pi · {id}"),
+            ]
+            .into_iter()
+            .find(|label| display_width(label, 0) <= width)
+            .unwrap_or_else(|| buffer_row::identity_suffix(&id, width))
+        } else {
+            "Pi prompt · model unavailable"
+                .chars()
+                .take(width)
+                .collect()
+        }
+    } else {
+        "Pi".chars().take(width).collect()
+    };
+    let mut append = |field: &str| {
+        if !label.is_empty() && display_width(&label, 0) + 3 + display_width(field, 0) <= width {
+            label.push_str(" · ");
+            label.push_str(field);
+        }
+    };
+    let thinking = workspace
+        .pi_thinking()
+        .map(|level| format!("thinking {level}"));
+    if draft && let Some(thinking) = &thinking {
+        append(thinking);
+    }
+    if let Some(stats) = workspace.pi_session_stats() {
+        if let Some((tokens, window)) = stats.context {
+            let used = tokens.map_or_else(|| "?".into(), pi_token_count);
+            append(&format!("ctx {used}/{}", pi_token_count(window)));
+        }
+        let usage = [
+            ("↑", stats.input),
+            ("↓", stats.output),
+            ("R", stats.cache_read),
+            ("W", stats.cache_write),
+        ]
+        .into_iter()
+        .filter_map(|(mark, tokens)| {
+            tokens
+                .filter(|&n| n > 0)
+                .map(|n| format!("{mark}{}", pi_token_count(n)))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+        if !usage.is_empty() {
+            append(&usage);
+        }
+        if let Some(cost) = stats.cost {
+            append(&format!("${cost:.3}"));
+        }
+    }
+    if !draft {
+        if let Some(model) = model {
+            append(&safe_text(&model.label()));
+        }
+        if let Some(thinking) = &thinking {
+            append(thinking);
+        }
+    }
+    if let Some(name) = workspace.pi_session_name() {
+        append(&safe_text(name));
+    }
+    if draft && model.is_some() {
+        append("Ctrl-s sends");
+    }
+    label
+}
+
+fn pi_token_count(count: u64) -> String {
+    match count {
+        0..=999 => count.to_string(),
+        1000..=9999 => format!("{:.1}k", count as f64 / 1000.0),
+        10_000..=999_999 => format!("{:.0}k", count as f64 / 1000.0),
+        1_000_000..=9_999_999 => format!("{:.1}M", count as f64 / 1_000_000.0),
+        _ => format!("{:.0}M", count as f64 / 1_000_000.0),
+    }
+}
+
 fn breadcrumbs_for_status(
     workspace: &Workspace,
     syntax: Option<&Syntax>,
@@ -1770,7 +1876,8 @@ fn breadcrumbs_for_status(
     use crate::document::rendered_markdown::heading_trail;
 
     let document = &workspace.document;
-    if !document.is_nest()
+    if !document.is_pi()
+        && !document.is_nest()
         && let Some(headings) = document
             .rendered_markdown()
             .map(|rendered| rendered.headings.as_slice())
@@ -1964,6 +2071,7 @@ struct DocumentStyle<'a> {
     )>,
     bracket_mode: Option<Mode>,
     git: Option<&'a GitChanges>,
+    coverage: Option<&'a crate::workspace::coverage::FileCoverage>,
     spelling: &'a [std::ops::Range<usize>],
     occurrences: &'a [std::ops::Range<usize>],
     argument: Option<std::ops::Range<usize>>,
@@ -2083,6 +2191,7 @@ fn paint_quickfix(
             guide: None,
             bracket_mode: None,
             git: None,
+            coverage: None,
             spelling: &[],
             occurrences: &[],
             argument: None,
@@ -2158,7 +2267,11 @@ fn markdown_style(theme: &Theme, mut style: Style, marks: u8, color: bool) -> St
         style = style.add_modifier(Modifier::UNDERLINED);
     }
     if color {
-        let tone = if has(Mark::Code) {
+        let tone = if has(Mark::PiAssistant) {
+            Some(theme.syntax.keyword)
+        } else if has(Mark::PiUser) {
+            Some(theme.syntax.function)
+        } else if has(Mark::Code) {
             Some(theme.syntax.string)
         } else if has(Mark::Link) || has(Mark::Heading) {
             Some(theme.syntax.function)
@@ -2188,6 +2301,7 @@ fn paint_document(
         guide,
         bracket_mode,
         git,
+        coverage,
         spelling,
         occurrences,
         argument,
@@ -2360,9 +2474,9 @@ fn paint_document(
                 number_style,
             );
         }
-        if !continuation
-            && gutter <= area.width
+        if gutter <= area.width
             && let Some(sign) = git.and_then(|changes| changes.sign(line))
+            && (!continuation || matches!(sign, GitSign::Added | GitSign::Changed))
         {
             let (mark, color) = match sign {
                 GitSign::Added => ("┃", theme.git.added),
@@ -2377,6 +2491,14 @@ fn paint_document(
                 mark,
                 1,
                 Style::default().fg(color.into()),
+            );
+        } else if gutter <= area.width && coverage.is_some_and(|seen| !seen.seen(line)) {
+            buffer.set_stringn(
+                area.x + gutter - 1,
+                y,
+                "·",
+                1,
+                Style::default().fg(theme.line_number.into()),
             );
         }
         if let Some(band) = segment.and_then(|segment| segment.table_band) {

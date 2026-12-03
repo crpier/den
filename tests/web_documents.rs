@@ -149,6 +149,9 @@ async fn rendered_markdown_follows_remote_markdown_and_resolves_links_relative_t
     );
     assert!(keys(&mut w, "x").is_none());
     assert_eq!(w.message, "Rendered Markdown is read-only");
+    assert!(w.git_snapshot().is_none());
+    assert!(keys(&mut w, "]c").is_none());
+    assert_eq!(w.cursor_line(), 0);
     let reader = w.active_document_id();
     keys(&mut w, "3G");
     follow(&mut w, "gF").await;

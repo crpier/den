@@ -187,27 +187,17 @@ fn command_recall_filters_and_highlights_without_replacing_or_running_the_draft(
 #[test]
 fn ambiguous_commands_need_a_choice_and_enter_never_accepts_a_completion() {
     let mut w = Workspace::new(Document::from_text("keep"));
-    keys(&mut w, ":nest");
+    keys(&mut w, ":pi");
     assert_eq!(
         w.prompt_suggestions().unwrap().rows,
-        [
-            "nestbranches",
-            "nestcancel",
-            "nestedit",
-            "nestfork",
-            "nestforkcancel",
-            "nestforkquote",
-            "nestforkretry",
-            "nestnew",
-            "nestprompt"
-        ]
+        ["piabort", "piclose", "pimodel", "piprompt", "pisessions"]
     );
     assert!(w.handle(Input::Tab).is_none());
-    assert_eq!(w.prompt().unwrap().text, "nest");
+    assert_eq!(w.prompt().unwrap().text, "pi");
     w.handle(Input::Up);
-    assert_eq!(w.prompt().unwrap().text, "nest");
+    assert_eq!(w.prompt().unwrap().text, "pi");
     assert!(w.handle(Input::Tab).is_none());
-    assert_eq!(w.prompt().unwrap().text, "nestprompt");
+    assert_eq!(w.prompt().unwrap().text, "pisessions");
     keys(&mut w, "\x03:qu");
     assert!(w.handle(Input::Enter).is_none());
     assert!(!w.should_quit);

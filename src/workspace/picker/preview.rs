@@ -109,7 +109,7 @@ pub(crate) enum RowKind<'a> {
         dirty: bool,
     },
     Project,
-    Branch(bool),
+    CurrentChoice(bool),
     Nest(bool),
     Bookmark(&'a str),
     Changed(&'a str),
@@ -130,8 +130,11 @@ impl Picker {
                 dirty: *dirty,
             },
             Target::Project(_) => RowKind::Project,
-            Target::Branch { current, .. } => RowKind::Branch(*current),
+            Target::PiSession(_) => RowKind::CurrentChoice(false),
             Target::Nest { choice, .. } => RowKind::Nest(choice.current),
+            Target::Branch { current, .. } | Target::PiModel { current, .. } => {
+                RowKind::CurrentChoice(*current)
+            }
             Target::SavedPath(_) if self.source == Source::Bookmarks => {
                 RowKind::Bookmark(self.label(row)?.split_once("  ")?.0)
             }
@@ -256,7 +259,12 @@ impl Workspace {
                         .as_ref()
                         .map(|text| Input::Buffer(Rope::from(text.as_str()), None, None));
                 }
-                Target::Keybinding(..) | Target::Branch { .. } => return None,
+                Target::Keybinding(..)
+                | Target::Branch { .. }
+                | Target::PiModel { .. }
+                | Target::PiSession(_) => {
+                    return None;
+                }
             })
         });
         let picker = self.picker.as_mut().unwrap();

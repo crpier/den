@@ -4,12 +4,17 @@ use super::{
 };
 use crate::editing::columns::display_width;
 use pulldown_cmark::Alignment;
-use std::io;
+use std::{io, ops::Range};
 
 pub(super) struct Table {
     alignments: Vec<Alignment>,
-    rows: Vec<Vec<Cell>>,
+    rows: Vec<Row>,
     parent: Option<Projection>,
+}
+
+struct Row {
+    cells: Vec<Cell>,
+    source: Option<Range<usize>>,
 }
 
 struct Cell {
@@ -26,8 +31,11 @@ impl Table {
         }
     }
 
-    pub(super) fn start_row(&mut self) {
-        self.rows.push(Vec::new());
+    pub(super) fn start_row(&mut self, source: Option<Range<usize>>) {
+        self.rows.push(Row {
+            cells: Vec::new(),
+            source,
+        });
     }
 
     pub(super) fn start_cell(&mut self, output: &mut Projection) {
@@ -58,13 +66,14 @@ impl Table {
         self.rows
             .last_mut()
             .expect("each table cell belongs to a row")
+            .cells
             .push(Cell { content, width });
     }
 
     pub(super) fn finish(self, output: &mut Projection) -> io::Result<()> {
         let mut widths = vec![1; self.alignments.len()];
         for row in &self.rows {
-            for (width, cell) in widths.iter_mut().zip(row) {
+            for (width, cell) in widths.iter_mut().zip(&row.cells) {
                 *width = (*width).max(cell.width);
             }
         }
@@ -76,7 +85,7 @@ impl Table {
         let extra_bytes: usize = self
             .rows
             .iter()
-            .flatten()
+            .flat_map(|row| &row.cells)
             .map(|cell| cell.content.text.len().saturating_sub(cell.width))
             .sum();
         let projected_bytes = (row_width + rail_count * 2 + 1)
@@ -90,7 +99,10 @@ impl Table {
         let mut lines = Vec::with_capacity(self.rows.len() + 1);
         for (index, row) in self.rows.into_iter().enumerate() {
             let row_start = output.text.len();
-            let mut cells = row.into_iter();
+            if let Some(source) = row.source {
+                output.origins.push((source, row_start));
+            }
+            let mut cells = row.cells.into_iter();
             let mut positions = Vec::with_capacity(widths.len());
             for (column, (&width, alignment)) in widths.iter().zip(&self.alignments).enumerate() {
                 if column != 0 {

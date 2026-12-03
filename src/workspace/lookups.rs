@@ -51,7 +51,7 @@ impl Workspace {
         }
     }
 
-    fn occurrence_editor_focused(&self) -> bool {
+    pub(super) fn editor_navigation_focused(&self) -> bool {
         self.modal.mode() == Mode::Normal
             && self.prompt_limit.is_none()
             && self.prompt.is_none()
@@ -70,7 +70,7 @@ impl Workspace {
     pub fn occurrence_lookup_pending(&self, id: u64) -> bool {
         matches!(self.lookups.pending, Some((pending, origin, kind))
             if kind.is_occurrence() && pending == id && origin == self.lookup_origin())
-            && self.occurrence_editor_focused()
+            && self.editor_navigation_focused()
     }
 
     pub(super) fn fence_occurrences(&mut self, input: &Input) {
@@ -89,7 +89,7 @@ impl Workspace {
             .occurrences
             .as_ref()
             .filter(|(origin, _)| {
-                *origin == self.lookup_origin() && self.occurrence_editor_focused()
+                *origin == self.lookup_origin() && self.editor_navigation_focused()
             })
             .map_or(&[], |(_, ranges)| ranges)
     }
@@ -97,7 +97,7 @@ impl Workspace {
     pub fn occurrence_preview_target(&self) -> Option<(&Path, u64)> {
         if self.lookups.pending.is_some()
             || !self.modal.is_idle_normal()
-            || !self.occurrence_editor_focused()
+            || !self.editor_navigation_focused()
             || self
                 .lookups
                 .occurrences
@@ -160,7 +160,7 @@ impl Workspace {
 
     pub(super) fn request_lookup(&mut self, kind: LookupKind) -> Option<Effect> {
         if let LookupKind::Occurrences { backward, count } = kind {
-            if !self.occurrence_editor_focused() {
+            if !self.editor_navigation_focused() {
                 return None;
             }
             if self

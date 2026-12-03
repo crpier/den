@@ -35,7 +35,12 @@ pub(crate) enum Mark {
     Code = 8,
     Link = 16,
     Quote = 32,
+    PiUser = 64,
+    PiAssistant = 128,
 }
+
+pub(crate) const PI_USER_HEADING: &str = "## ━━ You";
+pub(crate) const PI_ASSISTANT_HEADING: &str = "## ━━ Pi";
 
 #[derive(Debug, Default)]
 struct Projection {
@@ -50,6 +55,8 @@ struct Projection {
     tables: Vec<MarkdownTable>,
     anchors: HashMap<String, usize>,
     headings: Vec<(Range<usize>, MarkdownHeading)>,
+    // (source bytes, projected byte on the contributed row).
+    origins: Vec<(Range<usize>, usize)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,6 +64,7 @@ pub(crate) enum Source {
     Local(PathBuf),
     Web(url::Url),
     Nest,
+    Pi,
 }
 
 impl Source {
@@ -64,7 +72,7 @@ impl Source {
         match self {
             Self::Local(path) => document.path() == Some(path),
             Self::Web(url) => document.web_url() == Some(url),
-            Self::Nest => false,
+            Self::Nest | Self::Pi => false,
         }
     }
 }
@@ -72,6 +80,7 @@ impl Source {
 #[derive(Debug, PartialEq)]
 pub(crate) struct RenderedMarkdown {
     pub(crate) source: Source,
+    pub(crate) saved: Option<Arc<SavedMarkdown>>,
     pub(crate) fences: Arc<[CodeFence]>,
     spans: Vec<(Range<usize>, u8)>,
     verbatim: Vec<Range<usize>>,
@@ -80,6 +89,14 @@ pub(crate) struct RenderedMarkdown {
     anchors: HashMap<String, usize>,
     pub(crate) headings: Vec<MarkdownHeading>,
     pub(crate) images: Vec<MarkdownImage>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SavedMarkdown {
+    pub(crate) text: crop::Rope,
+    // Sorted unique (source line, rendered logical line) pairs. Several
+    // source lines can contribute to one row, e.g. a soft-broken paragraph.
+    pub(crate) rows: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -283,23 +300,62 @@ pub(crate) fn source_headings_in(source: &str) -> io::Result<Vec<MarkdownHeading
     ))
 }
 
+pub(crate) fn render_conversation<'a>(
+    sections: impl IntoIterator<Item = &'a str>,
+) -> io::Result<Document> {
+    render_agent(sections, Source::Pi)
+}
+
 pub(crate) fn render_nest<'a>(sections: impl IntoIterator<Item = &'a str>) -> io::Result<Document> {
+    render_agent(sections, Source::Nest)
+}
+
+fn render_agent<'a>(
+    sections: impl IntoIterator<Item = &'a str>,
+    source: Source,
+) -> io::Result<Document> {
     let mut output = Projection::default();
     let mut heading_counts = HashMap::new();
     for section in sections {
         // Parse each message separately: an unfinished fence or HTML block
         // must not change the rendering of the next message.
         output.break_at(true);
-        project_section(section, &mut output, &mut heading_counts)?;
+        let first_heading = output.headings.len();
+        let first_span = output.spans.len();
+        project_section(section, &mut output, &mut heading_counts, false)?;
+        let mark = match section.lines().next() {
+            Some(PI_USER_HEADING) => Some(Mark::PiUser),
+            Some(PI_ASSISTANT_HEADING) => Some(Mark::PiAssistant),
+            _ => None,
+        };
+        if let Some(mark) = mark
+            && let Some((_, heading)) = output.headings.get(first_heading)
+        {
+            for (range, style) in &mut output.spans[first_span..] {
+                if range.start >= heading.range.end {
+                    break;
+                }
+                if heading.range.contains(&range.start) {
+                    *style |= mark as u8;
+                }
+            }
+        }
     }
-    Ok(render_projection(output.finish(), Source::Nest))
+    Ok(render_projection(output.finish(), source, None))
 }
 
 fn render(saved: &str, source: Source) -> io::Result<Document> {
-    Ok(render_projection(project(saved)?, source))
+    let local = matches!(source, Source::Local(_));
+    let projection = project_with_origins(saved, local)?;
+    let saved = local.then(|| Arc::new(projection.saved_snapshot(saved)));
+    Ok(render_projection(projection, source, saved))
 }
 
-fn render_projection(projection: Projection, source: Source) -> Document {
+fn render_projection(
+    projection: Projection,
+    source: Source,
+    saved: Option<Arc<SavedMarkdown>>,
+) -> Document {
     let Projection {
         text,
         spans,
@@ -351,6 +407,7 @@ fn render_projection(projection: Projection, source: Source) -> Document {
     let mut document = Document::from_text(&text);
     document.rendered_markdown = Some(RenderedMarkdown {
         source,
+        saved,
         fences: fences.into(),
         spans,
         verbatim,
@@ -364,6 +421,65 @@ fn render_projection(projection: Projection, source: Source) -> Document {
 }
 
 impl Projection {
+    fn saved_snapshot(&self, source: &str) -> SavedMarkdown {
+        fn newlines(text: &str) -> Vec<usize> {
+            text.match_indices('\n').map(|(at, _)| at).collect()
+        }
+        let source_lines = newlines(source);
+        let rendered_lines = newlines(&self.text);
+        let mut rows = Vec::new();
+        for (range, at) in &self.origins {
+            if *at >= self.text.len() || range.is_empty() {
+                continue;
+            }
+            let start = source_lines.partition_point(|&nl| nl < range.start);
+            let end = source_lines.partition_point(|&nl| nl < range.end - 1);
+            let row = rendered_lines.partition_point(|&nl| nl < *at);
+            rows.extend((start..=end).map(|src| (src, row)));
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        SavedMarkdown {
+            text: crop::Rope::from(source),
+            rows,
+        }
+    }
+
+    fn mark_prefix_origin(&mut self, origin: Option<Range<usize>>) {
+        if let Some(range) = origin.filter(|range| !range.is_empty()) {
+            self.origins
+                .push((range.start..range.start + 1, self.text.len()));
+        }
+    }
+
+    fn write_from(&mut self, value: &str, source: &str, origin: Option<Range<usize>>) {
+        let at = self.text.len();
+        self.write(value);
+        let Some(origin) = origin.filter(|_| at < self.text.len()) else {
+            return;
+        };
+        let text = &self.text[at..];
+        if !text.contains('\n') {
+            // A normalized multiline inline (e.g. backtick code) still has
+            // only one destination row.
+            self.origins.push((origin, at));
+        } else {
+            let raw = &source[origin.clone()];
+            // Literal multiline events preserve line boundaries. Don't guess
+            // when entities or other normalization introduced line breaks.
+            if raw.matches('\n').count() != text.matches('\n').count() {
+                return;
+            }
+            let mut from = origin.start;
+            let mut to = at;
+            for (raw, rendered) in raw.split_inclusive('\n').zip(text.split_inclusive('\n')) {
+                self.origins.push((from..from + raw.len(), to));
+                from += raw.len();
+                to += rendered.len();
+            }
+        }
+    }
+
     fn finish(mut self) -> Self {
         self.text.truncate(self.text.trim_end_matches('\n').len());
         self.fences.retain_mut(|fence| {
@@ -411,6 +527,9 @@ impl Projection {
         // Only ASCII newline bytes were dropped; all UTF-8 boundaries survive.
         self.text = String::from_utf8(source).expect("removing newlines preserves UTF-8");
         let map = |offset| offset - remove.partition_point(|&removed| removed < offset);
+        for (_, at) in &mut self.origins {
+            *at = map(*at);
+        }
         for (range, _) in &mut self.spans {
             *range = map(range.start)..map(range.end);
         }
@@ -530,8 +649,12 @@ fn heading_id(text: &str) -> String {
 }
 
 fn project(source: &str) -> io::Result<Projection> {
+    project_with_origins(source, false)
+}
+
+fn project_with_origins(source: &str, track_source: bool) -> io::Result<Projection> {
     let mut output = Projection::default();
-    project_section(source, &mut output, &mut HashMap::new())?;
+    project_section(source, &mut output, &mut HashMap::new(), track_source)?;
     Ok(output.finish())
 }
 
@@ -539,6 +662,7 @@ fn project_section(
     source: &str,
     output: &mut Projection,
     heading_counts: &mut HashMap<String, usize>,
+    track_source: bool,
 ) -> io::Result<()> {
     let mut styles = Vec::new();
     let mut lists = Vec::new();
@@ -570,10 +694,18 @@ fn project_section(
         {
             let end = raw_range.start + bytes;
             while events.next_if(|(_, range)| range.start < end).is_some() {}
-            block.write(output)?;
+            block.write(
+                output,
+                &source[raw_range.start..end],
+                track_source.then_some(raw_range.start),
+            )?;
             continue;
         }
         let previous_image = std::mem::take(&mut after_standalone_image);
+        // Table rows are emitted together at TableEnd. Attribute the real
+        // rows there, not the temporary cells or the decorative header rule.
+        let track_event = track_source && table.is_none();
+        let origin = || track_event.then(|| raw_range.clone());
         match event {
             Event::Start(tag) => {
                 styles.push(output.style);
@@ -597,6 +729,7 @@ fn project_section(
                         output
                             .anchors
                             .insert(format!("^{label}"), output.text.len());
+                        output.mark_prefix_origin(origin());
                         output.write(&format!("[{label}] "));
                         None
                     }
@@ -622,7 +755,7 @@ fn project_section(
                         let start = output.text.len();
                         let style = output.style;
                         output.style |= Mark::Link as u8;
-                        output.write("[Video]");
+                        output.write_from("[Video]", source, origin());
                         output.style = style;
                         output.images.push((
                             start..output.text.len(),
@@ -655,6 +788,8 @@ fn project_section(
                             *depth += 1;
                         } else {
                             let start = output.text.len();
+                            // Even an empty alt label has a source row.
+                            output.mark_prefix_origin(origin());
                             output.write("[");
                             image = Some((start, dest_url.into_string(), 1));
                         }
@@ -667,7 +802,10 @@ fn project_section(
                         None
                     }
                     Tag::TableHead | Tag::TableRow => {
-                        table.as_mut().expect("row inside table").start_row();
+                        table
+                            .as_mut()
+                            .expect("row inside table")
+                            .start_row(track_source.then_some(raw_range));
                         None
                     }
                     Tag::TableCell => {
@@ -683,6 +821,7 @@ fn project_section(
                     }
                     Tag::Item => {
                         output.break_at(false);
+                        output.mark_prefix_origin(origin());
                         for _ in 1..lists.len().min(16) {
                             output.write("  ");
                         }
@@ -813,11 +952,13 @@ fn project_section(
             // Keep unsupported block HTML visible as literal text. Inline
             // tags carry no markup in the projection; their text is separate.
             Event::Html(_) if video_block => {}
-            Event::Text(value) | Event::Html(value) => output.write(&value),
+            Event::Text(value) | Event::Html(value) => {
+                output.write_from(&value, source, origin());
+            }
             Event::Code(value) => {
                 let style = output.style;
                 output.style |= Mark::Code as u8;
-                output.write(&value);
+                output.write_from(&value, source, origin());
                 output.style = style;
             }
             Event::SoftBreak => {
@@ -836,7 +977,7 @@ fn project_section(
                 let start = output.text.len();
                 let style = output.style;
                 output.style |= Mark::Link as u8;
-                output.write(&format!("[{label}]"));
+                output.write_from(&format!("[{label}]"), source, origin());
                 output.style = style;
                 if link.is_none() && image.is_none() {
                     output
@@ -846,21 +987,21 @@ fn project_section(
             }
             Event::InlineMath(math) => {
                 output.write("$");
-                output.write(&math);
+                output.write_from(&math, source, origin());
                 output.write("$");
             }
             Event::DisplayMath(math) => {
                 output.break_at(true);
                 let start = output.text.len();
                 output.write("$$");
-                output.write(&math);
+                output.write_from(&math, source, origin());
                 output.write("$$");
                 output.verbatim.push(start..output.text.len());
                 output.break_at(true);
             }
             Event::Rule => {
                 output.break_at(false);
-                output.write("───");
+                output.write_from("───", source, origin());
                 output.break_at(true);
             }
             _ => {}
@@ -889,6 +1030,38 @@ mod tests {
             [(6..13, "./clip.mp4".into(), MediaKind::Video)]
         );
         assert_eq!(projection.links, [(0..5, "clip.mp4".into())]);
+    }
+
+    #[test]
+    fn saved_row_origins_skip_hidden_markup_and_follow_tightened_image_rows() {
+        let source = "Title\r\n=====\r\n\r\nFirst\r\nsecond\r\n\r\n![Photo](missing.png)\r\n\r\n| Key | Value |\r\n| --- | ----- |\r\n| Tag | Code  |\r\n\r\n```text\r\nline one\r\n\r\nline three\r\n```\r\n";
+        let projection = project_with_origins(source, true).unwrap();
+        let saved = projection.saved_snapshot(source);
+        let mapped: Vec<_> = saved
+            .rows
+            .iter()
+            .map(|&(source, row)| {
+                (
+                    source,
+                    projection.text.split('\n').nth(row).unwrap().trim_end(),
+                )
+            })
+            .collect();
+        assert_eq!(saved.text, crop::Rope::from(source));
+        assert_eq!(
+            mapped,
+            [
+                (0, "Title"),
+                (3, "First second"),
+                (4, "First second"),
+                (6, "[Photo]"),
+                (8, "Key │ Value"),
+                (10, "Tag │ Code"),
+                (13, "line one"),
+                (14, ""),
+                (15, "line three"),
+            ]
+        );
     }
 
     #[test]
@@ -934,8 +1107,27 @@ A rule follows.
 ---
 
 And ordinary prose survives."#;
-        let projection = project(source).unwrap();
+        let projection = project_with_origins(source, true).unwrap();
         let text = &projection.text;
+        let saved = projection.saved_snapshot(source);
+        let source_lines: Vec<_> = source.lines().collect();
+        let rendered_lines: Vec<_> = text.lines().collect();
+        let row_for = |prefix| {
+            let line = source_lines
+                .iter()
+                .position(|line| line.starts_with(prefix))
+                .unwrap();
+            saved
+                .rows
+                .iter()
+                .find(|&&(src, _)| src == line)
+                .map(|&(_, row)| rendered_lines[row])
+        };
+        assert_eq!(row_for("red "), row_for("          other red"));
+        assert!(row_for("red ").unwrap().contains("Sunsets"));
+        assert_eq!(row_for("--------  --------"), None);
+        assert_eq!(row_for("  : Citrus"), Some("  Citrus!"));
+        assert_eq!(row_for("|   Line two"), Some("  Line two"));
         assert_eq!(projection.tables.len(), 2, "{text}");
         for expected in [
             "It’s — a range 1–3 …",
@@ -1032,6 +1224,7 @@ And ordinary prose survives."#;
     fn projection_removes_markup_and_retains_overlapping_styles() {
         let Projection { text, spans, .. } = project("# **A _heading_**\r\n\r\nA [link](https://example.invalid)\r\nwrapped `code`.\r\n\r\n9. One\r\n10. Two\r\n").unwrap();
         let rendered = RenderedMarkdown {
+            saved: None,
             source: Source::Local(PathBuf::new()),
             fences: Arc::default(),
             spans,

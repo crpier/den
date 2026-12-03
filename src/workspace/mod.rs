@@ -22,6 +22,8 @@ mod block;
 mod breadcrumbs;
 mod call;
 mod coaching;
+pub(crate) mod coverage;
+pub use coverage::{CoverageCommand, CoverageTick};
 pub(crate) mod completion;
 mod diagnostics;
 mod extras;
@@ -34,9 +36,11 @@ mod lookups;
 mod macros;
 mod markdown;
 mod nest;
-pub use nest::{NestReply, NestRequest};
 mod numbers;
 mod panes;
+pub use nest::{NestReply, NestRequest};
+mod pi;
+pub use pi::{PiAction, PiEvent, PiModel, PiRequest, PiSessionStats, PiUpdate, run_pi};
 mod picker;
 mod preview;
 mod prompt;
@@ -47,6 +51,7 @@ mod search;
 mod spell;
 mod subprocess;
 mod terminals;
+mod tool_rows;
 mod tree_listing;
 mod usage;
 mod viewport;
@@ -155,6 +160,7 @@ pub enum Effect {
     GitRead(GitRead),
     GitDiff(DiffRequest),
     Nest(NestRequest),
+    Pi(PiRequest),
     Terminal {
         document: DocumentId,
         keys: Vec<Input>,
@@ -195,6 +201,7 @@ pub struct Workspace {
     pub registers: Registers,
     pub message: String,
     coaching: coaching::Coaching,
+    coverage: Option<coverage::Coverage>,
     completion: Option<completion::Completion>,
     completion_id: u64,
     usage: usage::Usage,
@@ -214,6 +221,7 @@ pub struct Workspace {
     prompt: Option<prompt::PromptEditor>,
     prompt_histories: prompt::PromptHistories,
     search_drafts: Option<prompt::SearchDrafts>,
+    accepted_search: search::AcceptedSearch,
     prompt_limit: Option<usize>,
     prompt_depth: u8,
     saving: bool,
@@ -232,6 +240,7 @@ pub struct Workspace {
     bookmarks: resume::Bookmarks,
     terminals: terminals::TerminalBuffers,
     nest: panes::Nest,
+    pi: panes::Pi,
     project_root: Option<std::path::PathBuf>,
     launch_directory: Option<std::path::PathBuf>,
 }
@@ -250,6 +259,7 @@ impl Workspace {
             registers: Registers::default(),
             message,
             coaching: coaching::Coaching::default(),
+            coverage: None,
             completion: None,
             completion_id: 0,
             usage: usage::Usage::default(),
@@ -269,6 +279,7 @@ impl Workspace {
             prompt: None,
             prompt_histories: prompt::PromptHistories::default(),
             search_drafts: None,
+            accepted_search: search::AcceptedSearch::default(),
             prompt_limit: None,
             prompt_depth: 0,
             saving: false,
@@ -287,6 +298,7 @@ impl Workspace {
             bookmarks: resume::Bookmarks::default(),
             terminals: terminals::TerminalBuffers::default(),
             nest: panes::Nest::default(),
+            pi: panes::Pi::default(),
             project_root: None,
             launch_directory: std::env::current_dir().ok(),
         }
@@ -313,6 +325,7 @@ impl Workspace {
         // A reply must never consume a newer key or land after a context
         // changed and then returned to the same cursor and mode.
         self.fence_occurrences(&input);
+        self.fence_coverage();
         self.cancel_clipboard_paste();
         if self.release_nest_navigation(&input) || self.discard_rejected_insert_input(&input) {
             return None;
@@ -435,6 +448,14 @@ impl Workspace {
                 crate::editing::panes::NestCommand::Prompt,
             )));
         }
+        if let Some(effect) = self.pi_draft_input(&input) {
+            return effect;
+        }
+        if input == Input::Enter && self.modal.mode() == Mode::Normal && self.document.is_pi() {
+            return self.execute(Command::Pane(crate::editing::panes::PaneCommand::Pi(
+                crate::editing::panes::PiCommand::Prompt,
+            )));
+        }
         // Cancel before a partial command (such as `d`) can acquire a new
         // cursor underneath it. A pending search repeat may still use a count.
         if !matches!(input, Input::Char('n' | 'N' | '0'..='9')) {
@@ -495,11 +516,15 @@ impl Workspace {
         if !self.explorer_accepts_edits(&transaction) {
             return false;
         }
-        if let Some(limit) = self.prompt_limit.or_else(|| {
-            self.document
-                .is_nest_draft()
-                .then_some(nest::MAX_DRAFT_BYTES)
-        }) {
+        if let Some(limit) = self
+            .prompt_limit
+            .or_else(|| self.document.is_pi_draft().then_some(pi::MAX_DRAFT_BYTES))
+            .or_else(|| {
+                self.document
+                    .is_nest_draft()
+                    .then_some(nest::MAX_DRAFT_BYTES)
+            })
+        {
             let mut bytes = self.document.len() as i128;
             for edit in &transaction.edits {
                 if self.prompt_limit.is_some() && edit.text.contains(['\r', '\n']) {
@@ -2936,6 +2961,10 @@ impl Workspace {
                 if self.document.is_nest_draft() {
                     self.message =
                         "Nest drafts stay in memory; Ctrl-s follow-up, Ctrl-g steer".into();
+                    return None;
+                }
+                if self.document.is_pi_draft() {
+                    self.message = "Pi drafts stay in memory; Ctrl-s sends".into();
                     return None;
                 }
                 if self.is_reloading(self.active_document_id()) {

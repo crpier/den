@@ -1068,7 +1068,10 @@ fn request_id(serial: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::rendered_markdown::render_nest;
+    use crate::{
+        document::rendered_markdown::render_nest,
+        workspace::{Command, PaneCommand},
+    };
 
     fn attached() -> Workspace {
         let mut w = Workspace::new(Document::from_text("file"));
@@ -1090,6 +1093,25 @@ mod tests {
             }),
         });
         w
+    }
+
+    #[test]
+    fn opening_pi_keeps_nest_attached_and_its_draft_separate() {
+        let mut w = attached();
+        w.replace_nest_draft("Nest-only draft");
+        let nest_draft = w.nest_draft_id().unwrap();
+        w.pane_command(PaneCommand::NewTab(None));
+        let Some(Effect::Pi(crate::workspace::PiRequest::Open { .. })) = w.execute(Command::Pane(
+            PaneCommand::Pi(crate::editing::panes::PiCommand::Open(None)),
+        )) else {
+            panic!("expected a separate Pi session open")
+        };
+        assert_eq!(w.nest.attached, Some(7));
+        assert_eq!(
+            w.document_by_id(nest_draft).unwrap().snapshot().to_string(),
+            "Nest-only draft"
+        );
+        assert!(w.document.is_pi());
     }
 
     #[test]

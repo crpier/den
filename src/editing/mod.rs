@@ -490,6 +490,7 @@ enum PickerPrefix {
     Git,
     GitLeader,
     NestLeader,
+    PiLeader,
     Tree,
     Swap,
 }
@@ -985,6 +986,11 @@ impl Modal {
             self.pending_picker = Some(PickerPrefix::Tree);
             return None;
         }
+        if leader && matches!(self.mode, Mode::Visual(_)) && input == K::Char('p') {
+            self.cancel_pending();
+            self.pending_picker = Some(PickerPrefix::PiLeader);
+            return None;
+        }
         if leader && input == K::Char('n') {
             self.cancel_pending();
             self.pending_picker = Some(PickerPrefix::NestLeader);
@@ -1081,6 +1087,9 @@ impl Modal {
                     Some(Pane(PaneCommand::Nest(panes::NestCommand::Annotate {
                         fork: key == 'f',
                     })))
+                }
+                (PickerPrefix::PiLeader, K::Char('a')) if matches!(self.mode, Mode::Visual(_)) => {
+                    Some(Pane(PaneCommand::Pi(panes::PiCommand::Annotate)))
                 }
                 (PickerPrefix::FileType, K::Char('o')) => Some(PickTodos),
                 (PickerPrefix::Search, K::Char(key @ ('/' | '?'))) => Some(OpenPrompt {

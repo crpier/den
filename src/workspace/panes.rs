@@ -5,6 +5,8 @@ pub(super) mod git_diff;
 mod layout;
 mod nest;
 pub(super) use nest::Nest;
+mod pi;
+pub(super) use pi::Pi;
 mod open_batch;
 mod quickfix;
 mod tabs;
@@ -722,6 +724,7 @@ impl Workspace {
                     self.document_by_id(document).is_some_and(|document| {
                         document.rendered_markdown().is_some()
                             || document.is_nest_draft()
+                            || document.is_pi_draft()
                             || super::wrap::enabled(document.source_path())
                     })
                 })
@@ -790,7 +793,7 @@ impl Workspace {
             if let Some(viewer) = self.panes.diffs.items.get_mut(id) {
                 viewer.reset_tree_scroll_on_resize(area.height);
             }
-            self.prepare_document_viewport(*id, *area);
+            self.prepare_document_viewport(*id, *area, false);
         }
         if self.tree_search_prompt() && self.diff_tree_visible() != tree_was_visible {
             self.update_tree_search(false);
@@ -802,32 +805,42 @@ impl Workspace {
         // The fallback bounds support layout commands before a frontend has
         // supplied an extent, but must not commit a viewport at a guessed size.
         if self.panes.layout_known {
-            self.prepare_document_viewport(self.active_pane(), self.active_pane_area());
+            self.prepare_document_viewport(self.active_pane(), self.active_pane_area(), false);
         }
+    }
+
+    pub(super) fn keep_visible_search_hit(&mut self) -> bool {
+        self.panes.layout_known
+            && self.prepare_document_viewport(self.active_pane(), self.active_pane_area(), true)
     }
 
     pub(crate) fn set_picture_graphics(&mut self, enabled: bool) {
         self.panes.picture_graphics = enabled;
     }
 
-    fn prepare_document_viewport(&mut self, pane: PaneId, area: PaneArea) {
+    fn prepare_document_viewport(&mut self, pane: PaneId, area: PaneArea, keep_top: bool) -> bool {
         let area = self.document_area(pane, area);
         let Some(id) = self.pane_document_id(pane) else {
-            return;
+            return false;
         };
         if self.is_terminal_buffer(id) {
-            return;
+            return false;
         }
         let wraps = self.pane_wraps(pane)
             && (pane != self.active_pane() || self.history_selection.is_none());
         let follow = (pane != self.active_pane())
             .then(|| self.explorer_follow_caret(id))
             .flatten();
+        let target = if keep_top {
+            viewport::ViewportTarget::VisibleSearchHit
+        } else {
+            viewport::ViewportTarget::Follow(follow)
+        };
         let graphics = self.panes.picture_graphics;
-        if let Some((document, view)) = self.pane_content(pane) {
+        self.pane_content(pane).is_some_and(|(document, view)| {
             let picture_rows = viewport::picture_rows(document, area, graphics);
-            view.prepare_viewport_at(document, id, area, wraps, follow, picture_rows);
-        }
+            view.prepare_viewport_at(document, id, area, wraps, target, picture_rows)
+        })
     }
 
     pub(crate) fn pane_document_viewport(
@@ -1212,9 +1225,6 @@ impl Workspace {
         let Some(old) = self.panes.documents.remove(&closed) else {
             return;
         };
-        if old.document.is_nest_draft() {
-            self.keep_nest_draft(old.document.snapshot().to_string());
-        }
         if let Some(path) = old
             .document
             .path()
@@ -1225,6 +1235,10 @@ impl Workspace {
                 .insert(path.to_owned(), old.document.revision());
         }
         self.panes.jumps.unload(closed, &old.document);
+        if old.document.is_nest_draft() {
+            self.keep_nest_draft(old.document.snapshot().to_string());
+        }
+        self.park_pi_document(closed, old.document);
     }
 
     fn close_pane(&mut self) {
@@ -1310,6 +1324,14 @@ impl Workspace {
             self.message = "Wait for the save to finish".into();
             return;
         }
+        if !force && self.pi_running() {
+            self.message = "Pi is still working; use :piabort or :qa!".into();
+            return;
+        }
+        if !force && self.has_pi_draft() {
+            self.message = "Unsent Pi draft; use :piprompt or :qa! to discard".into();
+            return;
+        }
         if !force
             && (self.document.is_dirty()
                 || self.panes.documents.values().any(|d| d.document.is_dirty()))
@@ -1321,16 +1343,27 @@ impl Workspace {
             };
             return;
         }
-        self.should_quit = true;
+        if force || !self.begin_pi_quit() {
+            self.should_quit = true;
+        }
     }
 
     pub(super) fn pane_command(&mut self, command: PaneCommand) -> Option<Effect> {
-        if self.history_selection.is_none()
-            && matches!(self.modal.mode(), Mode::Visual(_))
+        if matches!(self.modal.mode(), Mode::Visual(_))
             && let PaneCommand::Nest(action @ crate::editing::panes::NestCommand::Annotate { .. }) =
                 command
         {
             return self.nest_command(action);
+        }
+        if self.history_selection.is_none()
+            && matches!(self.modal.mode(), Mode::Visual(_))
+            && matches!(
+                command,
+                PaneCommand::Pi(crate::editing::panes::PiCommand::Annotate)
+            )
+        {
+            self.annotate_pi_selection();
+            return None;
         }
         if self.modal.mode() != Mode::Normal || self.history_selection.is_some() {
             self.message = "Pane commands require normal mode".into();
@@ -1356,7 +1389,9 @@ impl Workspace {
             } => return self.request_open(path, split, OpenIntent::Edit),
             PaneCommand::OpenWeb { url, split } => return self.request_web_open(&url, split),
             PaneCommand::ToggleRenderedMarkdown => return self.toggle_rendered_markdown(),
+            PaneCommand::Coverage(command) => self.coverage_command(command),
             PaneCommand::Nest(action) => return self.nest_command(action),
+            PaneCommand::Pi(action) => return self.pi_command(action),
             PaneCommand::Open { path: None, split } => {
                 self.land_document(
                     OpenResult::Loaded(Box::new(Document::from_text(""))),
@@ -1553,7 +1588,7 @@ impl Workspace {
                 Source::Web(url) => {
                     self.request_web_target(url.clone(), None, OpenIntent::RenderedSource)
                 }
-                Source::Nest => None,
+                Source::Nest | Source::Pi => None,
             };
         }
         if let Some(url) = self.document.web_url()
@@ -1860,6 +1895,11 @@ impl Workspace {
             // Pinned locations open through Quickfix so successful landing advances its list.
             Target::Pinned(_) | Target::Keybinding(..) => None,
             Target::Project(root) => self.select_project(root),
+            Target::Nest { source, choice } => self.accept_nest_choice(*source, choice.value),
+            Target::PiSession(path) => self.resume_pi_session(path),
+            Target::PiModel {
+                model, generation, ..
+            } => self.select_pi_model(*generation, model),
             Target::Branch {
                 root,
                 name,
@@ -1876,7 +1916,6 @@ impl Workspace {
                 self.request_open(hit.path(), split, OpenIntent::At(hit.position()))
             }
             Target::Lookup(target) => self.accept_lookup(target, split),
-            Target::Nest { source, choice } => self.accept_nest_choice(*source, choice.value),
             Target::MarkdownHeading { origin, offset } => {
                 if *origin == self.lookup_origin() {
                     self.message.clear();
@@ -2915,6 +2954,9 @@ fn position_after_render(mut position: Position, old: &Document, new: &Document)
 pub(super) fn buffer_label(id: DocumentId, document: &Document) -> String {
     if document.is_nest_draft() {
         return "Nest prompt".into();
+    }
+    if document.is_pi_draft() {
+        return "Pi prompt".into();
     }
     if let Some(url) = document.web_label() {
         return url.into();

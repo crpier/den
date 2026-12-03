@@ -168,6 +168,35 @@ impl Workspace {
         self.activate_tab(id);
     }
 
+    pub(super) fn focus_buffer_window(&mut self, document: DocumentId) -> bool {
+        if self.active_document_id() == document {
+            return true;
+        }
+        if let Some(pane) = self
+            .panes
+            .ids()
+            .into_iter()
+            .find(|&pane| self.pane_document_id(pane) == Some(document))
+        {
+            self.focus_existing_pane(pane);
+            return true;
+        }
+        let destination = self.panes.tabs.parked.iter().find_map(|(&id, layout)| {
+            let mut windows = Vec::new();
+            layout.tree.ids(&mut windows);
+            windows
+                .into_iter()
+                .find(|&pane| self.pane_document_id(pane) == Some(document))
+                .map(|pane| (id, pane))
+        });
+        if let Some((id, pane)) = destination {
+            self.activate_tab(id);
+            self.focus_existing_pane(pane);
+            return self.active_document_id() == document;
+        }
+        false
+    }
+
     pub(super) fn switch_tab(&mut self, backward: bool, count: Option<usize>) {
         let tabs = &self.panes.tabs;
         let ids: Vec<_> = tabs.ordered_ids().collect();

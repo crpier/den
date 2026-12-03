@@ -79,19 +79,16 @@ _Avoid_: Terminal Normal (as a separate mode name), scrollback mode
 **Outer terminal**:
 The terminal application that hosts Den's terminal frontend, such as Ghostty. It is distinct from the embedded emulator that maintains each terminal session's screen and scrollback.
 
-### Nest
+### Pi
 
-**Nest session**:
-A root conversation and its forks. `:nest` browses sessions; it does not change the attached branch until a choice is accepted.
+**Pi session**:
+A native Pi conversation. Pi owns the on-disk history; Den displays a projection of one session at a time.
 
-**Nest branch**:
-One conversation in a Nest session, identified by its stable ID. A Den instance attaches to one branch at a time; sends, steers, and draft/queue commands address that branch. A branch is not a Git branch.
-
-**Fork**:
-A new Nest branch that inherits conversation history through a chosen boundary. It shares the source checkout and does not restore files.
+**Turn**:
+One submitted prompt and Pi's work until the session settles, including its tool rounds. Den does not send another prompt while a turn is active.
 
 **Draft**:
-Unsent, editable prompt text owned by one Nest branch. A **Visual annotation** is an editable snapshot of selected text inserted into a draft, not a submission or a live reference.
+Unsent, editable prompt text kept in Den's memory. A **Visual annotation** is an editable snapshot of selected text inserted into the draft, not a submission or a live reference.
 
 ### Workspace and editing
 

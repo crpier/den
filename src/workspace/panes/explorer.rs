@@ -210,6 +210,9 @@ impl Workspace {
             if self.document_by_id(id).is_some_and(Document::is_nest_draft) {
                 return Some("Nest prompt".into());
             }
+            if self.document_by_id(id).is_some_and(Document::is_pi_draft) {
+                return Some("Pi prompt".into());
+            }
             if self.diff_placeholder(id) {
                 return Some("Git diff".into());
             }

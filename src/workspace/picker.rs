@@ -71,14 +71,20 @@ pub(super) enum Target {
         name: String,
         current: bool,
     },
-    Project(PathBuf),
-    Grep(grep::Hit),
-    Pinned(Arc<quickfix::FileLocation>),
-    Lookup(crate::lsp::LookupTarget),
+    PiModel {
+        model: super::pi::PiModel,
+        current: bool,
+        generation: u64,
+    },
+    PiSession(PathBuf),
     Nest {
         source: Option<u64>,
         choice: super::nest::NestChoice,
     },
+    Project(PathBuf),
+    Grep(grep::Hit),
+    Pinned(Arc<quickfix::FileLocation>),
+    Lookup(crate::lsp::LookupTarget),
     MarkdownHeading {
         origin: super::lookups::Origin,
         offset: usize,
@@ -99,6 +105,8 @@ impl Target {
     }
 }
 
+mod pi_sessions;
+
 pub(super) struct Candidate {
     pub(super) label: String,
     pub(super) target: Target,
@@ -110,6 +118,11 @@ enum Source {
     Filesystem,
     ChangedFiles,
     Branches,
+    PiModels,
+    PiSessions,
+    NestSessions,
+    NestBranches,
+    NestFork,
     Diagnostics,
     Todos,
     Keybindings,
@@ -122,9 +135,6 @@ enum Source {
     LiveGrep,
     Lookup(LookupKind),
     MarkdownHeadings,
-    NestSessions,
-    NestBranches,
-    NestFork,
 }
 
 impl Source {
@@ -146,6 +156,8 @@ impl Source {
             | Self::LiveGrep
             | Self::Lookup(_) => true,
             Self::Branches
+            | Self::PiModels
+            | Self::PiSessions
             | Self::Keybindings
             | Self::Projects
             | Self::Quickfix
@@ -371,6 +383,11 @@ impl Picker {
             Source::Filesystem => "Files",
             Source::ChangedFiles => "Changed files",
             Source::Branches => "Local branches",
+            Source::PiModels => "Pi models",
+            Source::PiSessions => "Pi sessions",
+            Source::NestSessions => "Nest sessions",
+            Source::NestBranches => "Nest branches",
+            Source::NestFork => "Fork Nest · recent completed turns",
             Source::Diagnostics => "Diagnostics",
             Source::Todos => "TODOs",
             Source::Keybindings => "Keybindings",
@@ -378,9 +395,6 @@ impl Picker {
             Source::Recent => "Recent files",
             Source::Projects => "Projects",
             Source::MarkdownHeadings => "Markdown headings",
-            Source::NestSessions => "Nest sessions",
-            Source::NestBranches => "Nest branches",
-            Source::NestFork => "Fork Nest · recent completed turns",
             Source::Bookmarks => "Project bookmarks",
             Source::Quickfix => "Quickfix",
             Source::Grep => "Project search",
@@ -452,7 +466,10 @@ impl Picker {
     }
 
     pub(crate) fn shows_preview(&self) -> bool {
-        !matches!(self.source, Source::Branches | Source::Keybindings)
+        !matches!(
+            self.source,
+            Source::Branches | Source::PiModels | Source::PiSessions | Source::Keybindings
+        )
     }
 
     pub(crate) fn is_keymaps(&self) -> bool {
@@ -585,6 +602,8 @@ impl Picker {
                     Some(message.as_str())
                 } else if self.source == Source::LiveGrep && self.query().is_empty() {
                     Some("Type a ripgrep pattern")
+                } else if self.source == Source::PiSessions && self.candidate_count() == 0 {
+                    Some("No saved Pi conversations found")
                 } else {
                     None
                 }
@@ -595,6 +614,7 @@ impl Picker {
                     Source::Filesystem => "Listing files…",
                     Source::ChangedFiles => "Listing changed files…",
                     Source::Branches => "Listing local branches…",
+                    Source::PiSessions => "Reading native Pi sessions…",
                     Source::Projects => "Finding Git projects…",
                     Source::Recent => "Finding recent files…",
                     _ => "Listing Git files…",
@@ -797,6 +817,7 @@ enum Work {
     Filesystem(ProjectScope),
     ChangedFiles(ProjectScope),
     Branches(ProjectScope),
+    PiSessions(PathBuf),
     Recent(Vec<PathBuf>),
     Projects {
         recent: Vec<PathBuf>,
@@ -853,6 +874,9 @@ impl PickerRequest {
                     .and_then(|dir| branches::list(&dir, &self.token))
                     .map(Output::Candidates)
                     .map_err(|err| err.to_string()),
+                Work::PiSessions(directory) => pi_sessions::list(&directory, &self.token)
+                    .map(Output::Candidates)
+                    .map_err(|error| error.to_string()),
                 Work::Recent(paths) => Ok(Output::Candidates(
                     paths
                         .into_iter()
@@ -1483,6 +1507,74 @@ impl Workspace {
         Some(effect)
     }
 
+    pub(super) fn start_pi_models_picker(&mut self) {
+        self.cancel_open();
+        self.cancel_clipboard_paste();
+        let mut picker = Picker::new(Source::PiModels);
+        picker.error = Some("Listing models from Pi…".into());
+        self.picker = Some(picker);
+    }
+
+    pub(super) fn finish_pi_models_picker(
+        &mut self,
+        generation: u64,
+        result: Result<(Vec<super::pi::PiModel>, Option<super::pi::PiModel>), String>,
+    ) {
+        let mut picker = self.picker.as_mut();
+        while let Some(p) = picker {
+            if p.source != Source::PiModels {
+                picker = p.previous_picker_mut();
+                continue;
+            }
+            let (models, current) = match result {
+                Ok((models, current)) if !models.is_empty() => (models, current),
+                Ok(_) => {
+                    p.error = Some("Pi has no available models".into());
+                    return;
+                }
+                Err(error) => {
+                    p.error = Some(error);
+                    return;
+                }
+            };
+            let candidates: Arc<[Candidate]> = models
+                .into_iter()
+                .map(|model| Candidate {
+                    label: model.label(),
+                    target: Target::PiModel {
+                        current: current.as_ref() == Some(&model),
+                        model,
+                        generation,
+                    },
+                })
+                .collect();
+            // The async reply can arrive after the user has typed a query.
+            match filter(&candidates, p.query(), p.mode, &AtomicBool::new(false)) {
+                Ok(matches) => {
+                    p.matches = matches;
+                    p.error = None;
+                }
+                Err(error) => {
+                    p.matches.clear();
+                    p.error = Some(error);
+                }
+            }
+            p.selected = p
+                .matches
+                .iter()
+                .position(|&i| {
+                    matches!(candidates[i].target, Target::PiModel { current: true, .. })
+                })
+                .unwrap_or(0);
+            p.candidates = Some(candidates);
+            return;
+        }
+    }
+
+    pub(super) fn start_pi_sessions_picker(&mut self, directory: PathBuf) -> Option<Effect> {
+        self.start_picker_work(Source::PiSessions, Work::PiSessions(directory))
+    }
+
     pub(super) fn start_branches_picker(&mut self) -> Option<Effect> {
         self.start_picker_work(Source::Branches, Work::Branches(self.project_scope()))
     }
@@ -1519,8 +1611,10 @@ impl Workspace {
                     | Target::Diagnostic { .. }
                     | Target::Project(_)
                     | Target::Branch { .. }
-                    | Target::MarkdownHeading { .. }
+                    | Target::PiModel { .. }
+                    | Target::PiSession(_)
                     | Target::Nest { .. }
+                    | Target::MarkdownHeading { .. }
             )
         )
     }
@@ -1680,10 +1774,12 @@ impl Workspace {
                 Source::Projects
                     | Source::Keybindings
                     | Source::Branches
-                    | Source::MarkdownHeadings
+                    | Source::PiModels
+                    | Source::PiSessions
                     | Source::NestSessions
                     | Source::NestBranches
                     | Source::NestFork
+                    | Source::MarkdownHeadings
             )
             && (input == Input::Control('s') || inserting && input == Input::Control('v'))
         {

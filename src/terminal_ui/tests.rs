@@ -6,6 +6,124 @@ use ratatui::{
 use std::{fs, sync::atomic::AtomicUsize};
 
 #[test]
+fn pi_draft_status_keeps_the_current_model_and_coordinates() {
+    use crate::workspace::{Effect, PiEvent, PiModel, PiRequest, PiSessionStats, PiUpdate};
+    let mut workspace = Workspace::new(Document::from_text(""));
+    workspace.layout_panes(100, 24);
+    for key in ":pi".chars() {
+        workspace.handle(Input::Char(key));
+    }
+    let Some(Effect::Pi(PiRequest::Open { generation, .. })) = workspace.handle(Input::Enter)
+    else {
+        panic!("expected a Pi session request");
+    };
+    let model =
+        PiModel::parse(&serde_json::json!({"provider":"fixture", "id":"chosen-model"})).unwrap();
+    workspace.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::Model(Some(model)),
+    });
+    workspace.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::Ready,
+    });
+    workspace.handle(Input::Enter);
+    let mut syntax = Syntax::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    let row = |t: &Terminal<TestBackend>| -> String {
+        let buffer = t.backend().buffer();
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, 23)].symbol())
+            .collect()
+    };
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    assert!(row(&terminal).contains("Pi prompt · fixture/chosen-model · Ctrl-s sends"));
+    terminal.backend_mut().resize(28, 24);
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    let narrow = row(&terminal);
+    assert!(
+        narrow.contains("chosen-model") && narrow.ends_with("1:1"),
+        "{narrow:?}"
+    );
+    assert!(!narrow.contains("Ctrl-s"));
+    terminal.backend_mut().resize(150, 24);
+    workspace.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::SessionInfo {
+            name: Some("fixture chat".into()),
+            thinking: Some("high".into()),
+        },
+    });
+    workspace.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::SessionStats(Some(PiSessionStats {
+            context: Some((None, 200_000)),
+            input: Some(12_000),
+            output: Some(35),
+            cache_read: Some(4200),
+            cache_write: Some(12),
+            cost: Some(0.021),
+        })),
+    });
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    let stats = row(&terminal);
+    for field in [
+        "fixture/chosen-model",
+        "thinking high",
+        "ctx ?/200k",
+        "↑12k ↓35 R4.2k W12",
+        "$0.021",
+        "fixture chat",
+    ] {
+        assert!(stats.contains(field), "missing {field}: {stats}");
+    }
+    workspace.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::Ended(Some("disconnected".into())),
+    });
+    terminal.backend_mut().resize(100, 24);
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    assert!(row(&terminal).contains("model unavailable"));
+    let disconnected = row(&terminal);
+    assert!(!disconnected.contains("chosen-model") && !disconnected.contains("ctx"));
+}
+
+#[test]
+fn coverage_uses_the_existing_gutter_and_status_row() {
+    use crate::workspace::CoverageTick;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.txt");
+    fs::write(&path, "Some source\n".repeat(16)).unwrap();
+    let mut workspace = Workspace::open(&path).unwrap();
+    let mut syntax = Syntax::default();
+    let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+    for key in ":coverage".chars() {
+        workspace.handle(Input::Char(key));
+    }
+    workspace.handle(Input::Enter);
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    let (_, _, viewport) = workspace
+        .pane_document_viewport(workspace.active_pane())
+        .unwrap();
+    let gutter = viewport.gutter - 1;
+    let initial = terminal.backend().buffer();
+    assert_eq!(initial[(gutter, 1)].symbol(), "·");
+    let CoverageTick::Wait(deadline) = workspace.tick_coverage(Instant::now()) else {
+        panic!("expected a dwell deadline");
+    };
+    assert_eq!(workspace.tick_coverage(deadline), CoverageTick::Changed);
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    let settled = terminal.backend().buffer();
+    assert_eq!(settled[(gutter, 1)].symbol(), " ");
+    assert_eq!(settled[(gutter, 7)].symbol(), "·");
+    let status: String = (0..120).map(|x| settled[(x, 19)].symbol()).collect();
+    assert!(
+        status.contains("Seen 5/17 lines") && status.ends_with("1:1"),
+        "{status:?}"
+    );
+}
+
+#[test]
 fn markdown_breadcrumbs_follow_live_source_and_the_saved_reader_independently() {
     use crate::workspace::Effect;
 
@@ -1155,6 +1273,96 @@ fn wrap_follows_the_caret_through_a_long_line_when_paging_or_resizing() {
     }
 }
 
+#[tokio::test]
+async fn git_gutter_extends_vertical_signs_through_wrapped_source_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("changes.md");
+    let anchor = "d".repeat(24);
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["init", "-q"]);
+    fs::write(&path, format!("old\nstable\n{anchor}\ndeleted\ntail\n")).unwrap();
+    git(&["add", "--", "changes.md"]);
+    fs::write(
+        &path,
+        format!(
+            "{}\nstable\n{}\n{anchor}\ntail\n",
+            "c".repeat(24),
+            "a".repeat(84)
+        ),
+    )
+    .unwrap();
+    let mut workspace = Workspace::open(&path).unwrap();
+    let request = workspace
+        .git_refresh(workspace.git_snapshot().unwrap())
+        .expect("a tracked source should request a Git baseline");
+    workspace.finish_git_refresh(request.run().await);
+    let mut terminal = Terminal::new(TestBackend::new(12, 20)).unwrap();
+    let mut syntax = Syntax::default();
+    let colors = Theme::MACCHIATO.git;
+    let assert_gutter = |terminal: &Terminal<TestBackend>, row, number, (mark, color)| {
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, row)].symbol(), number, "number on row {row}");
+        let sign = &buffer[(1, row)];
+        assert_eq!(sign.symbol(), mark, "sign on row {row}");
+        if let Some(color) = color {
+            assert_eq!(sign.fg, Color::from(color), "sign color on row {row}");
+        }
+    };
+    let changed = ("┃", Some(colors.changed));
+    let added = ("┃", Some(colors.added));
+    let deleted = ("▁", Some(colors.deleted));
+    let blank = (" ", None);
+
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    assert_gutter(&terminal, 0, "1", changed);
+    for row in 1..3 {
+        assert_gutter(&terminal, row, " ", changed);
+    }
+    assert_gutter(&terminal, 3, "1", blank);
+    assert_gutter(&terminal, 4, "2", added);
+    for row in 5..13 {
+        assert_gutter(&terminal, row, " ", added);
+    }
+    assert_gutter(&terminal, 13, "3", deleted);
+    for row in 14..16 {
+        assert_gutter(&terminal, row, " ", blank);
+    }
+    assert_gutter(&terminal, 16, "4", blank);
+
+    terminal.backend_mut().resize(12, 7);
+    for key in "3G$".chars() {
+        workspace.handle(Input::Char(key));
+    }
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    assert_eq!(terminal.backend().buffer()[(2, 0)].symbol(), "a");
+    assert_gutter(&terminal, 0, " ", added);
+
+    for key in "gg[ow".chars() {
+        workspace.handle(Input::Char(key));
+    }
+    terminal.backend_mut().resize(12, 20);
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    for (row, (number, sign)) in [
+        ("1", changed),
+        ("1", blank),
+        ("2", added),
+        ("3", deleted),
+        ("4", blank),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_gutter(&terminal, row as u16, number, sign);
+    }
+}
+
 #[test]
 fn prose_continuation_preserves_indent_and_visual_selection() {
     let dir = tempfile::tempdir().unwrap();
@@ -1202,9 +1410,9 @@ fn an_exact_width_prose_line_keeps_the_insert_caret_after_the_last_grapheme() {
 
 #[test]
 fn rendered_fences_use_their_language_colors_without_changing_fallback() {
-    use crate::document::rendered_markdown::render_nest;
+    use crate::document::rendered_markdown::render_conversation;
 
-    let document = render_nest([
+    let document = render_conversation([
         "A `code` sample.\n\n```Rust title=example\n// rust\n```",
         "```python\n# python\n```\n\n```unknown\n# plain\n```",
     ])

@@ -8,7 +8,7 @@ import re
 from socketserver import UnixStreamServer
 import subprocess
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
 
 from pty_session import Session
@@ -30,14 +30,15 @@ def exercise_queue(args, root, project, original):
                 log.seek(0)
                 raise AssertionError(log.read())
             editor = Session(original, {"DEN_NEST_SOCKET": str(socket)}, binary=args.binary,
-                             rows=35, columns=136, argument="--agent", cwd=project)
+                             rows=35, columns=136, cwd=project)
             try:
                 def run(command, marker):
                     since = len(editor.output)
                     editor.send(command)
                     editor.wait_for(marker, since)
 
-                editor.wait_for(b"Nest prompt")
+                editor.wait_for(b"First file")
+                run(b":nestnew\r", b"Nest prompt")
                 run(b"\rHold this turn.\x13", b"accepted")
                 editor.wait_for(b"Nest is working")
                 editor.send(b"\x03")  # Return to the transcript without sending.
@@ -78,6 +79,7 @@ def exercise_queue(args, root, project, original):
 
 def exercise_cache_warnings(args, root, original):
     socket = root / "measure.sock"
+    commit = Event()
 
     def model_sample(entry, read):
         return {"kind": "model", "conversation": 7, "entry": entry, "message": 0,
@@ -93,10 +95,21 @@ def exercise_cache_warnings(args, root, original):
             entries = [{"id": entry, "conversationId": 7, "kind": "pi.assistant",
                         "model": [{"role": "assistant", "content": text}]}
                        for entry, text in [(10, "CachedResponse"), (20, "ResponseAfterMiss")]]
+            done = commit.is_set()
+            call = {"id": 11, "conversationId": 7, "kind": "pi.assistant", "model": [
+                {"role": "assistant", "content": [{"type": "toolCall", "id": "fixture", "name": "inspect"}]}]}
+            result = {"id": 12, "conversationId": 7, "kind": "pi.tool-result", "model": [
+                {"role": "toolResult", "toolCallId": "fixture", "toolName": "inspect", "isError": False,
+                 "content": [{"type": "text", "text": "NestToolResultOnly"}]}]}
+            entries = [entries[0], call, result, entries[1]] if done else [entries[0], call]
+            progress = {"busy": not done, "phase": "idle" if done else "running"}
+            if not done:
+                progress["generation"] = {"attempt": 1, "text": "PartialNestReply"}
+                progress["tools"] = [{"callId": "fixture", "name": "inspect", "status": "running"}]
             routes = {
                 "/identity": {"identity": "fixture"},
                 f"{prefix}/view": {"conversation": {"id": 7}, "entries": entries, "before": None,
-                                   "progress": {"busy": False, "phase": "idle"}},
+                                   "progress": progress},
                 f"{prefix}/measurements?before=21": {"items": [model_sample(20, 0)], "before": 20},
                 f"{prefix}/measurements?before=20": {"items": [model_sample(10, 4096)], "before": None},
             }
@@ -113,13 +126,23 @@ def exercise_cache_warnings(args, root, original):
         worker.start()
         try:
             editor = Session(original, {"DEN_NEST_SOCKET": str(socket)}, binary=args.binary,
-                             rows=27, columns=136)
+                             rows=42, columns=136)
             try:
                 editor.wait_for(b"First file")
                 editor.send(b":nest 7\r")
-                editor.wait_for(b"ResponseAfterMiss")
-                warning = editor.output.index(b"Cache miss (estimated):")
-                assert editor.output.index(b"CachedResponse") < warning
+                editor.wait_for(b"PartialNestReply")
+                editor.wait_for(b"Tool: inspect")
+                editor.wait_for(b"running")
+                assert b"ResponseAfterMiss" not in editor.output
+                commit.set()
+                editor.wait_for(b"NestToolResultOnly")
+                editor.send(b":tabnew\r")
+                since = len(editor.output)
+                editor.send(b":nest 7\r")
+                editor.wait_for(b"ResponseAfterMiss", since=since)
+                editor.wait_for(b"NestToolResultOnly", since=since)
+                warning = editor.output.index(b"Cache miss (estimated):", since)
+                assert editor.output.index(b"CachedResponse", since) < warning
                 assert 0 < editor.output[warning:].index(b"4096") < editor.output[warning:].index(b"ResponseAfterMiss")
                 editor.send(b":qa\r")
                 editor.finish()
@@ -245,8 +268,10 @@ def main():
 
                 known_sessions = set(sessions())
                 startup = Session(original, {"DEN_NEST_SOCKET": str(socket)}, binary=args.binary,
-                                  rows=27, columns=136, argument="--agent", cwd=project)
+                                  rows=27, columns=136, cwd=project)
                 try:
+                    startup.wait_for(b"First file")
+                    startup.send(b":nestnew\r")
                     startup.wait_for(b"Nest #")
                     startup.wait_for(b"Nest prompt")
                     created, = set(sessions()) - known_sessions

@@ -427,7 +427,14 @@ impl Workspace {
                             command,
                             Command::Quit { .. }
                                 | Command::QuitAll { .. }
-                                | Command::Pane(PaneCommand::Close)
+                                | Command::Pane(
+                                    PaneCommand::Close
+                                        | PaneCommand::Coverage(
+                                            super::CoverageCommand::Quickfix
+                                                | super::CoverageCommand::Status
+                                                | super::CoverageCommand::Stop,
+                                        )
+                                )
                                 | Command::ShowHealth
                                 | Command::ShowUsage
                         )

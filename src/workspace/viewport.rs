@@ -90,6 +90,12 @@ impl Key {
     }
 }
 
+pub(super) enum ViewportTarget {
+    Follow(Option<usize>),
+    // For a Visual selection search, try the old top without scrolloff.
+    VisibleSearchHit,
+}
+
 impl DocumentView {
     pub(super) fn prepare_viewport_at(
         &mut self,
@@ -97,12 +103,15 @@ impl DocumentView {
         id: DocumentId,
         area: PaneArea,
         wraps: bool,
-        anchor: Option<usize>,
+        target: ViewportTarget,
         picture_rows: u8,
-    ) {
+    ) -> bool {
         // A passive reveal can scroll an inactive view without taking its caret.
         let cursor = self.cursor;
-        self.cursor = anchor.unwrap_or(cursor);
+        let keep_top = matches!(target, ViewportTarget::VisibleSearchHit);
+        if let ViewportTarget::Follow(Some(anchor)) = target {
+            self.cursor = anchor;
+        }
         let mut key = Key::new(self, document, id, area, wraps, picture_rows);
         if self
             .viewport
@@ -110,17 +119,28 @@ impl DocumentView {
             .is_some_and(|viewport| viewport.key == key)
         {
             self.cursor = cursor;
-            return;
+            return true;
         }
         let gutter = gutter(document);
         let mut wrapped = None;
         let mut horizontal_label = None;
         let mut horizontal_table = None;
         let caret = if key.width == 0 || key.height == 0 {
+            if keep_top {
+                return false;
+            }
             None
         } else if wraps || key.picture_rows > 0 {
-            let layout =
-                self.wrapped_rows(document, key.width, key.height, key.picture_rows, wraps);
+            let Some(layout) = self.wrap_viewport(
+                document,
+                key.width,
+                key.height,
+                key.picture_rows,
+                wraps,
+                keep_top,
+            ) else {
+                return false;
+            }; // Only a VisibleSearchHit can fail; it has no passive anchor.
             let top = layout.rows[0].start;
             self.top_line = top.line;
             self.wrap_top = Some(top);
@@ -147,7 +167,18 @@ impl DocumentView {
             wrapped = Some(layout);
             caret
         } else {
-            let (column, row) = self.fit_unwrapped(document, key.width, key.height);
+            let (column, row) = if keep_top {
+                let line = document.line_of(self.cursor);
+                let Some(row) = line
+                    .checked_sub(self.top_line)
+                    .filter(|row| *row < key.height)
+                else {
+                    return false;
+                };
+                (self.fit_horizontal(document, key.width), row)
+            } else {
+                self.fit_unwrapped(document, key.width, key.height)
+            };
             Some((gutter + column as u16, row as u16))
         };
         self.cursor = cursor;
@@ -162,6 +193,7 @@ impl DocumentView {
             horizontal_label,
             horizontal_table,
         });
+        true
     }
 
     pub(super) fn prepared_wrap(

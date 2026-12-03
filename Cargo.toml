@@ -10,7 +10,7 @@ base64 = "0.22"
 crop = { version = "0.4.3", features = ["graphemes", "utf16-metric"] }
 ratatui = { version = "0.30.2", default-features = false }
 ratatui-termina = { version = "0.1.0", features = ["unstable-backend-writer"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time", "io-util", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time", "io-util", "process", "fs"] }
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
 tempfile = "3"

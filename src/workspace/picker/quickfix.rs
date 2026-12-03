@@ -77,8 +77,10 @@ impl Destination {
             | Target::Keybinding(..)
             | Target::Branch { .. }
             | Target::Project(_)
-            | Target::MarkdownHeading { .. }
-            | Target::Nest { .. } => return None,
+            | Target::PiModel { .. }
+            | Target::Nest { .. }
+            | Target::PiSession(_)
+            | Target::MarkdownHeading { .. } => return None,
         };
         let code = matches!(target, Target::Lookup(hit) if hit.symbol.is_none());
         Some(Self::File(Arc::new(FileLocation {
@@ -127,6 +129,13 @@ impl Quickfix {
                 index.min(self.len().saturating_sub(1))
             }
         }
+    }
+
+    pub(in crate::workspace) fn file_paths(&self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .map(|(_, destination)| destination.path())
+            .collect()
     }
 
     pub(in crate::workspace) fn len(&self) -> usize {

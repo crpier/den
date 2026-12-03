@@ -6,6 +6,7 @@ mod embedded_terminal;
 mod file_position_store;
 mod jump_store;
 mod lsp_runtime;
+mod pi_runtime;
 mod spell_runtime;
 mod state_file;
 mod tool_health;
@@ -15,7 +16,7 @@ use den::{
     document::{Document, is_web_url},
     editing::{
         Command, Input,
-        panes::{NestCommand, PaneCommand},
+        panes::{PaneCommand, PiCommand},
     },
     syntax::Syntax,
     terminal_ui::{self, FrontendEvent, TerminalSession},
@@ -37,16 +38,16 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+fn spawn_nest(request: NestRequest, tx: mpsc::Sender<NestReply>) {
+    tokio::spawn(async move {
+        let _ = tx.send(request.run().await).await;
+    });
+}
+
 fn spawn_open(request: OpenDocument, tx: mpsc::Sender<OpenedDocument>) {
     tokio::spawn(async move {
         let opened = request.load(history_dir()).await;
         let _ = tx.send(opened).await;
-    });
-}
-
-fn spawn_nest(request: NestRequest, tx: mpsc::Sender<NestReply>) {
-    tokio::spawn(async move {
-        let _ = tx.send(request.run().await).await;
     });
 }
 
@@ -145,7 +146,7 @@ async fn run() -> io::Result<()> {
             "Den — modal text editor\n\nUsage: den [--theme PATH] [FILE | URL | --last-file | --agent]\n\n\
              URL: open an HTTP(S) document read-only, without writing a local copy\n\
              --last-file: reopen the most recent available file from Den's history\n\
-             --agent: create a Nest conversation for the current Git checkout (requires a running Nest daemon)\n\n\
+             --agent: open a native Pi conversation in the current directory (requires pi on PATH)\n\n\
              Config: ~/.config/den/config.toml (or under $XDG_CONFIG_HOME); terminal shells default to fish, then bash\n\
              Theme: Catppuccin Macchiato by default; override with ~/.config/den/theme.json or --theme PATH\n\n\
              Normal: h/j/k/l, 0/^/$, gg/G, w/b/e, W/B/E, f/F/t/T, d/c/y, p/P, r, J, .\n\
@@ -330,6 +331,8 @@ async fn run() -> io::Result<()> {
     let (explorer_tx, mut explorer_rx) = mpsc::channel(1);
     let (diff_tx, mut diff_rx) = mpsc::channel(1);
     let (nest_tx, mut nest_rx) = mpsc::channel(2);
+    let (pi_tx, mut pi_rx) = mpsc::channel(4);
+    let mut pi = pi_runtime::PiRuntime::default();
     let mut diff_task: Option<tokio::task::JoinHandle<()>> = None;
     let (format_tx, mut format_rx) = mpsc::channel(1);
     let mut ruff_target = None;
@@ -390,10 +393,10 @@ async fn run() -> io::Result<()> {
     let mut file_tick = tokio::time::interval(Duration::from_secs(1));
     file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     if agent
-        && let Some(Effect::Nest(request)) =
-            workspace.execute(Command::Pane(PaneCommand::Nest(NestCommand::Create(None))))
+        && let Some(Effect::Pi(request)) =
+            workspace.execute(Command::Pane(PaneCommand::Pi(PiCommand::Open(None))))
     {
-        spawn_nest(request, nest_tx.clone());
+        pi.request(request, &pi_tx, &mut workspace);
     }
     let result: io::Result<()> = async {
         loop {
@@ -416,7 +419,16 @@ async fn run() -> io::Result<()> {
             workspace.resume_diagnostic_display();
             let before_sizes = workspace.terminal_sizes().clone();
             terminals.sync(&mut workspace, &shell_wake);
+            if let Some(request) = workspace.take_pi_quit_request() {
+                pi.request(request, &pi_tx, &mut workspace);
+            }
+            workspace.flush_pi_view();
             let draw_deadline = session.draw(&mut workspace, &theme, &mut syntax, Some(progress))?;
+            let coverage_deadline = match workspace.tick_coverage(Instant::now()) {
+                den::workspace::CoverageTick::Idle => None,
+                den::workspace::CoverageTick::Wait(at) => Some(at),
+                den::workspace::CoverageTick::Changed => continue,
+            };
             terminals.request_viewports(&workspace);
             if workspace.should_quit { break; }
             if &before_sizes != workspace.terminal_sizes() { continue; }
@@ -452,11 +464,10 @@ async fn run() -> io::Result<()> {
                 git_due = Instant::now() + Duration::from_millis(120);
             }
             if !git_running && Instant::now() >= git_due
-                && let Some(snapshot) = git_snapshot.as_ref()
+                && let Some(request) = git_snapshot.clone().and_then(|snapshot| workspace.git_refresh(snapshot))
             {
                 git_running = true;
                 git_due = Instant::now() + Duration::from_secs(1);
-                let request = workspace.git_refresh(snapshot.clone());
                 let tx = git_refresh_tx.clone();
                 tokio::spawn(async move { let _ = tx.send(request.run().await).await; });
             }
@@ -512,7 +523,7 @@ async fn run() -> io::Result<()> {
                 tokio::task::spawn_blocking(move || { let _ = tx.blocking_send(request.run()); });
             }
             lsp.schedule(&mut workspace, &mut syntax, Instant::now());
-            let redraw_deadline = session.toast_deadline().into_iter().chain(draw_deadline).min();
+            let redraw_deadline = session.toast_deadline().into_iter().chain(draw_deadline).chain(coverage_deadline).min();
             let spell_deadline = spell.deadline();
             let yank_deadline = workspace.yank_deadline();
             if !health_running && let Some(id) = queued_health.take() {
@@ -556,6 +567,7 @@ async fn run() -> io::Result<()> {
                 },
                 Some(reply) = explorer_rx.recv() => workspace.finish_explorer(reply),
                 Some(reply) = nest_rx.recv() => workspace.finish_nest(reply),
+                Some(update) = pi_rx.recv() => workspace.finish_pi(update),
                 Some(reply) = diff_rx.recv() => {
                     if workspace.guarded_diff_reply(&reply) {
                         guarded_diff_reply = Some(reply);
@@ -776,6 +788,7 @@ async fn run() -> io::Result<()> {
                                 spawn_open(request, open_tx.clone());
                             }
                             Effect::Nest(request) => spawn_nest(request, nest_tx.clone()),
+                            Effect::Pi(request) => pi.request(request, &pi_tx, &mut workspace),
                             Effect::GitDiff(request) => {
                                 if let Some(previous) = diff_task.take() { previous.abort(); }
                                 let tx = diff_tx.clone();
@@ -829,6 +842,9 @@ async fn run() -> io::Result<()> {
     drop(input_rx); // Releases a producer blocked by the bounded channel before joining it.
     let _ = input_worker.join();
     let restore = session.restore();
+    if let Some(warning) = pi.shutdown(&mut pi_rx).await {
+        eprintln!("den: {warning}");
+    }
     if let Some(task) = ruff_task {
         task.abort();
     }
