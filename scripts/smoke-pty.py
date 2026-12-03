@@ -22,6 +22,16 @@ BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/den").resolve(
 Session = partial(PtySession, binary=BINARY)
 
 
+def quit_after_save(session, command=b":qa\r"):
+    # The disk assertion can observe the rename before Den receives the save
+    # completion. Quitting is safely refused during that interval.
+    for _ in range(10):
+        if session.child.poll() is not None:
+            break
+        session.send(command)
+    session.finish()
+
+
 # A fast picker reply can arrive between events from a single terminal write.
 # A dirty origin makes accidental force-quit observable even without saving it.
 for accept in (b"\r", b"\x13", b"\x16"):
@@ -46,8 +56,7 @@ for accept in (b"\r", b"\x13", b"\x16"):
                 lambda: target.read_text() == "AFTER TARGET_FIRST\ntarget second\n",
                 "save the first intentional edit after the picker handoff",
             )
-            session.send(b":qa!\r")
-            session.finish()
+            quit_after_save(session, b":qa!\r")  # The origin remains intentionally dirty.
             assert origin.read_text() == "ORIGIN_FIRST\norigin second\n"
             assert target.read_text() == "AFTER TARGET_FIRST\ntarget second\n"
         finally:
@@ -863,8 +872,7 @@ with tempfile.TemporaryDirectory(prefix="den-command-prompt-") as directory:
         session.send(b"\r")
         session.wait_until(lambda: path.read_text() == "SECOND_FIRST_original\n", "recalled :write")
         session.send(b":not-a-command\r\x03:cancelled-draft\x03")
-        session.send(b":q\r")
-        session.finish()
+        quit_after_save(session, b":q\r")
     finally:
         session.close()
 
@@ -878,8 +886,7 @@ with tempfile.TemporaryDirectory(prefix="den-command-prompt-") as directory:
         session.send(b"\r")
         session.wait_until(lambda: path.read_text() == "RESTART_SECOND_FIRST_original\n",
                            "command history restored after restart")
-        session.send(b":q\r")
-        session.finish()
+        quit_after_save(session, b":q\r")
     finally:
         session.close()
 
@@ -1073,8 +1080,7 @@ with tempfile.TemporaryDirectory(prefix="den-explorer-follow-") as directory:
         session.wait_for(b"sibling.txt")
         session.send(b"i!\x1b[27u:w\r")
         session.wait_until(lambda: (nested / "price.txt").read_text() == "!FOCUSED FILE CONTENT\n", "write in still-focused file window")
-        session.send(b":qa\r")
-        session.finish()
+        quit_after_save(session)
     finally:
         session.close()
 
