@@ -80,8 +80,7 @@ with tempfile.TemporaryDirectory(prefix="den-follow-file-") as directory:
         before = len(session.output)
         session.send(b"\x0f")
         session.wait_for(b"SOURCE_MARKER", since=before)
-        session.send(b":qa\r")
-        session.finish()
+        quit_after_save(session)
         assert source.read_text() == "target.txt:2:7\nSOURCE_MARKER\n"
     finally:
         session.close()
@@ -145,8 +144,7 @@ with tempfile.TemporaryDirectory(prefix="den-pin-files-") as directory:
         assert session.child.poll() is None
         # A leaked dd would leave unsaved changes and make :qa refuse.
         assert target.read_text() == "PINNED_TARGET\n"
-        session.send(b":qa\r")
-        session.finish()
+        quit_after_save(session)
     finally:
         session.close()
 
@@ -175,8 +173,9 @@ with tempfile.TemporaryDirectory(prefix="den-loaded-picker-handoff-") as directo
         session.send(b"\rddQ", drain=False)
         session.wait_for(b"target second", since=len(session.output))
         session.send(b"Q\x1b[27u:w\r")
-        session.send(b":qa!\r")
-        session.finish()
+        session.wait_until(lambda: target.read_text() == "QTARGET_FIRST\ntarget second\n",
+                           "save the first intentional edit in the loaded target")
+        quit_after_save(session, b":qa!\r")
         assert origin.read_text() == "ORIGIN_FIRST\norigin second\n"
         assert target.read_text() == "QTARGET_FIRST\ntarget second\n"
     finally:
@@ -205,9 +204,12 @@ with tempfile.TemporaryDirectory(prefix="den-close-choice-burst-") as directory:
         # reach the editor when the confirmation disappears.
         session.send(b"\x1b[27u\x1b[27uddQ")
         session.send(b":w\r")
+        session.wait_until(lambda: two.read_text() == "UNSAVED TWO_KEEP\nZEBRA_READY\n",
+                           "save the active buffer before switching")
         session.send(b"[b:w\r")
-        session.send(b":qa!\r")
-        session.finish()
+        session.wait_until(lambda: one.read_text() == "UNSAVED ONE_KEEP\n",
+                           "save the previous buffer")
+        quit_after_save(session, b":qa!\r")
         assert home.read_text() == "HOME_KEEP\n"
         assert one.read_text() == "UNSAVED ONE_KEEP\n"
         assert two.read_text() == "UNSAVED TWO_KEEP\nZEBRA_READY\n"
@@ -244,10 +246,12 @@ for action, marker, opened in (
             if action == b"10001gt":
                 session.drain(0.2)  # The count warning can precede the command boundary.
             session.send(b"iAFTER \x1b[27u:w\r")
-            session.send(b":qa!\r")
-            session.finish()
-            assert origin.read_text() == ("" if opened else "AFTER ") + "ORIGIN_KEEP\norigin second\n"
-            assert target.read_text() == ("AFTER " if opened else "") + "TARGET_KEEP\ntarget second\nZEBRA_READY\n"
+            expected_origin = ("" if opened else "AFTER ") + "ORIGIN_KEEP\norigin second\n"
+            expected_target = ("AFTER " if opened else "") + "TARGET_KEEP\ntarget second\nZEBRA_READY\n"
+            session.wait_until(lambda: origin.read_text() == expected_origin
+                               and target.read_text() == expected_target,
+                               "save only the intended edit after the open burst")
+            quit_after_save(session, b":qa!\r")
         finally:
             session.close()
 
@@ -1189,8 +1193,7 @@ with tempfile.TemporaryDirectory(prefix="den-git-diff-") as directory:
         session.send(b"0iWIDE_\x1b[27u:w\r")
         session.wait_until(lambda: (project / "b.txt").read_text() == "WIDE_EDITED_TREE PAYLOAD\n",
                            "save through the side-by-side working buffer")
-        session.send(b":q\r:qa!\r")
-        session.finish()
+        quit_after_save(session, b":qa!\r")
         assert source.read_text() == "STAGED SOURCE\n"
         assert (project / ".git/index").read_bytes() == index
     finally:
