@@ -6,7 +6,9 @@ use tree_sitter::{ParseOptions, ParseState, Parser};
 // Also used to budget a counted insert; never expand arbitrary whitespace runs.
 pub(super) const MAX_AUTO_INDENT: usize = 1024;
 const MAX_PARSE_BYTES: usize = 64 * 1024;
-const PARSE_BUDGET: Duration = Duration::from_millis(2);
+// Give cold parser setup some headroom on hosted runners while keeping the
+// per-parse budget below the shared 10 ms budget for counted inserts.
+const PARSE_BUDGET: Duration = Duration::from_millis(8);
 
 pub(super) fn syntax_deadline() -> Instant {
     // Counted insert shares one budget across its generated newlines.

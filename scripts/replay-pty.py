@@ -128,7 +128,8 @@ def highlighting(binary, root, trace, output):
         return ("".join(cell.data for cell in cells) == text
                 and all(cell.fg == COMMENT for cell in cells))
 
-    session = Session(source, binary=binary, rows=ROWS, columns=COLUMNS, on_output=receive)
+    session = Session(source, binary=binary, rows=ROWS, columns=COLUMNS, on_output=receive,
+                      cwd=root)
     try:
         session.wait_until(lambda: is_colored(SENTINEL, 0), "initial comment color")
 
@@ -1050,10 +1051,12 @@ def embedded_shells(binary, root, trace, output):
             return False
         session.wait_until(closed, 'closed terminal buffer stopped its shell')
         send('bookmark the source and open the project shell in its window', b'mmmg')
-        wait('Shell ' + str(a))
+        wait('TERMINAL INPUT  [Shell')
         wait('DENPTY>')
         assert not any('ALPHA EDITOR' in row for row in screen.display)
-        send('set project-local state', b"PROJ=ALPHA; printf 'SLOT-%s\\n' \"$PROJ\"\r")
+        send('check the project directory and set project-local state',
+             (f"[ \"$(pwd -P)\" = {shlex.quote(str(a))} ] && "
+              "{ PROJ=ALPHA; printf 'SLOT-%s\\n' \"$PROJ\"; }\r").encode())
         wait_line('SLOT-ALPHA')
         send('open the bookmarked source in the same window', leave_input + b'ma')
         wait(editor_status)

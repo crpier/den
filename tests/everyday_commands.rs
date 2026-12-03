@@ -49,7 +49,7 @@ fn copypath_is_silent_preserves_registers_and_uses_the_buffer_path() {
     let Some(Effect::Clipboard { copy: Some(copied) }) = workspace.handle(Input::Enter) else {
         panic!("expected a clipboard copy");
     };
-    assert_eq!(copied, path.to_str().unwrap());
+    assert_eq!(copied, path.canonicalize().unwrap().to_str().unwrap());
     workspace.finish_clipboard(Ok(None));
     assert!(workspace.message.is_empty());
     assert_eq!(workspace.registers.get(None).unwrap().text(), "text\n");

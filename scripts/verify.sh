@@ -15,6 +15,11 @@ for tool in cargo git rg python3 uv; do
     fi
 done
 
+# Den resolves local paths. Start fixtures from the real temp root too, so
+# path assertions don't depend on macOS's /var alias (or a symlinked TMPDIR).
+export TMPDIR
+TMPDIR=$(python3 -c 'from pathlib import Path; import tempfile; print(Path(tempfile.gettempdir()).resolve(strict=True))')
+
 run cargo fmt --all -- --check
 run cargo clippy --locked --all-targets -- -D warnings
 run cargo test --locked

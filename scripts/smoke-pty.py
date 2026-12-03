@@ -119,7 +119,9 @@ with tempfile.TemporaryDirectory(prefix="den-pin-files-") as directory:
     target = root / "pin target.txt"
     origin.write_text("ORIGIN_KEEP\norigin second\n")
     target.write_text("PINNED_TARGET\n")
-    session = Session(origin, rows=9, columns=80)
+    # The generated Quickfix row shows an absolute path before its coordinates.
+    columns = max(80, len(os.fsencode(target.resolve())) + 24)
+    session = Session(origin, rows=9, columns=columns)
     try:
         session.wait_for(b"ORIGIN_KEEP")
         session.send(b"iDIRTY \x1b[27usF\x14\x14")  # Exact highlights the space too.

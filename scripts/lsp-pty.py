@@ -32,7 +32,7 @@ with TemporaryDirectory(prefix="den-lsp-") as directory:
     analyzer = root / "rust-analyzer"
     analyzer.write_text(f"#!/bin/sh\nexec {quote(sys.executable)} {quote(str(fixture))}\n")
     analyzer.chmod(0o700)
-    session = Session(main, binary=sys.argv[1], columns=110, rows=24,
+    session = Session(main, binary=sys.argv[1], columns=110, rows=24, cwd=root,
                       extra_env={"PATH": f"{root}{os.pathsep}{os.environ['PATH']}"})
 
     try:

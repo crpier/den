@@ -88,13 +88,25 @@ fn pi_draft_status_keeps_the_current_model_and_coordinates() {
     assert!(!disconnected.contains("chosen-model") && !disconnected.contains("ctx"));
 }
 
+fn open_status_fixture(path: &std::path::Path) -> Workspace {
+    let mut workspace = Workspace::open(path).unwrap();
+    // Keep the status budget independent of the platform's temp path.
+    workspace.handle(Input::Char(':'));
+    workspace.handle(Input::Paste(format!(
+        "project {}",
+        path.parent().unwrap().display()
+    )));
+    workspace.handle(Input::Enter);
+    workspace
+}
+
 #[test]
 fn coverage_uses_the_existing_gutter_and_status_row() {
     use crate::workspace::CoverageTick;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("source.txt");
     fs::write(&path, "Some source\n".repeat(16)).unwrap();
-    let mut workspace = Workspace::open(&path).unwrap();
+    let mut workspace = open_status_fixture(&path);
     let mut syntax = Syntax::default();
     let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
     for key in ":coverage".chars() {
@@ -131,11 +143,7 @@ fn markdown_breadcrumbs_follow_live_source_and_the_saved_reader_independently() 
     let path = dir.path().join("guide.md");
     let saved = "Intro\r\n\r\n# Guide\r\n\r\n![Photo](missing.png)\r\n\r\n**Install**\r\n-----------\r\n\r\n#### Linux\r\n\r\nLinux body with emoji 🐧.\r\n\r\n```md\r\n# Not a section\r\n```\r\n\r\n### macOS\r\n\r\nApple body.\r\n\r\n# Next\r\n\r\nNext body.";
     fs::write(&path, saved).unwrap();
-    let mut workspace = Workspace::open(&path).unwrap();
-    // Keep the breadcrumb budget independent of the platform's temp path.
-    workspace.handle(Input::Char(':'));
-    workspace.handle(Input::Paste(format!("project {}", dir.path().display())));
-    workspace.handle(Input::Enter);
+    let mut workspace = open_status_fixture(&path);
     let mut syntax = Syntax::default();
     let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
     let status = |terminal: &Terminal<TestBackend>| -> String {
