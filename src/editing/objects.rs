@@ -4,6 +4,7 @@ pub(crate) mod rust;
 mod small;
 use crate::document::Document;
 use std::{
+    cell::Cell,
     ops::Range,
     time::{Duration, Instant},
 };
@@ -14,12 +15,57 @@ const LOOKAHEAD_LINES: usize = 10;
 const MAX_BYTES: usize = 512 * 1024;
 const BUDGET: Duration = Duration::from_millis(15);
 
-fn parse(text: &str, language: Language, deadline: Instant) -> Option<Tree> {
+enum Budget {
+    Time(Instant),
+    Work {
+        parser_checks: Cell<usize>,
+        walk_checks: Cell<usize>,
+    },
+}
+
+impl Budget {
+    fn new(bytes: usize) -> Self {
+        // Tiny inputs have a small, bounded amount of work even if a cold or
+        // preempted process takes longer than the interactive time budget.
+        if bytes <= 1024 {
+            Self::Work {
+                parser_checks: Cell::new(64),
+                walk_checks: Cell::new(4096),
+            }
+        } else {
+            Self::Time(Instant::now() + BUDGET)
+        }
+    }
+
+    fn parser_exhausted(&self) -> bool {
+        match self {
+            Self::Time(deadline) => Instant::now() >= *deadline,
+            Self::Work { parser_checks, .. } => Self::spend(parser_checks),
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        match self {
+            Self::Time(deadline) => Instant::now() >= *deadline,
+            Self::Work { walk_checks, .. } => Self::spend(walk_checks),
+        }
+    }
+
+    fn spend(left: &Cell<usize>) -> bool {
+        let Some(next) = left.get().checked_sub(1) else {
+            return true;
+        };
+        left.set(next);
+        false
+    }
+}
+
+fn parse(text: &str, language: Language, budget: &Budget) -> Option<Tree> {
     let mut parser = Parser::new();
     parser
         .set_language(&language)
         .expect("compatible bundled grammar");
-    let mut expired = |_: &ParseState| Instant::now() >= deadline;
+    let mut expired = |_: &ParseState| budget.parser_exhausted();
     parser.parse_with_options(
         &mut |offset, _| &text.as_bytes()[offset..],
         None,
@@ -31,10 +77,10 @@ fn checked_range(
     doc: &Document,
     range: Range<usize>,
     linewise: bool,
-    deadline: Instant,
+    budget: &Budget,
 ) -> Option<(Range<usize>, bool)> {
     let text = doc.snapshot();
-    (Instant::now() < deadline
+    (!budget.exhausted()
         && text.is_grapheme_boundary(range.start)
         && text.is_grapheme_boundary(range.end))
     .then_some((range, linewise))
@@ -55,6 +101,16 @@ fn whole_node(doc: &Document, text: &str, start: usize, end: usize) -> (Range<us
 #[cfg(test)]
 mod pair_tests {
     use super::*;
+
+    #[test]
+    fn tiny_syntax_budgets_cap_parsing_and_walks_independently() {
+        let budget = Budget::new(1024);
+        assert!((0..64).all(|_| !budget.parser_exhausted()));
+        assert!(budget.parser_exhausted());
+        assert!((0..4096).all(|_| !budget.exhausted()));
+        assert!(budget.exhausted());
+        assert!(matches!(Budget::new(1025), Budget::Time(_)));
+    }
 
     #[test]
     fn local_pair_search_matches_forward_balancing_for_all_short_inputs() {

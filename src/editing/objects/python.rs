@@ -1,6 +1,6 @@
-use super::{BUDGET, MAX_BYTES, ObjectKind, TextObject, checked_range, parse, whole_node};
+use super::{Budget, MAX_BYTES, ObjectKind, TextObject, checked_range, parse, whole_node};
 use crate::document::Document;
-use std::{ops::Range, time::Instant};
+use std::ops::Range;
 use tree_sitter::Node;
 
 pub(super) fn object(
@@ -12,9 +12,9 @@ pub(super) fn object(
     if doc.len() > MAX_BYTES || !matches!(doc.path()?.extension()?.to_str()?, "py" | "pyi") {
         return None;
     }
-    let deadline = Instant::now() + BUDGET;
+    let budget = &Budget::new(doc.len());
     let text = doc.slice(0..doc.len());
-    let tree = parse(&text, tree_sitter_python::LANGUAGE.into(), deadline)?;
+    let tree = parse(&text, tree_sitter_python::LANGUAGE.into(), budget)?;
     let root = tree.root_node();
     if object.kind == ObjectKind::Docstring {
         let string = docstring(root, at)?;
@@ -29,12 +29,12 @@ pub(super) fn object(
                 .named_children(&mut cursor)
                 .filter(|part| part.kind() != "comment")
             {
-                if Instant::now() >= deadline {
+                if budget.exhausted() {
                     return None;
                 }
                 quote_bounds(&text, part)?;
             }
-            return checked_range(doc, string.byte_range(), false, deadline);
+            return checked_range(doc, string.byte_range(), false, budget);
         }
         let (start, end) = quote_bounds(&text, string)?;
         let range = if object.around {
@@ -58,7 +58,7 @@ pub(super) fn object(
             }
             range
         };
-        return checked_range(doc, range, false, deadline);
+        return checked_range(doc, range, false, budget);
     }
     let kind = if object.kind == ObjectKind::Class {
         "class_definition"
@@ -70,7 +70,7 @@ pub(super) fn object(
     let mut containing = None;
     let mut ahead = None;
     loop {
-        if Instant::now() >= deadline {
+        if budget.exhausted() {
             return None;
         }
         let node = cursor.node();
@@ -113,7 +113,7 @@ pub(super) fn object(
     } else {
         (node.child_by_field_name("body")?.byte_range(), false)
     };
-    checked_range(doc, range, linewise, deadline)
+    checked_range(doc, range, linewise, budget)
 }
 
 fn quote_bounds<'tree>(text: &str, string: Node<'tree>) -> Option<(Node<'tree>, Node<'tree>)> {

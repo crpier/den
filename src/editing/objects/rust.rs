@@ -1,7 +1,7 @@
 //! Rust function text objects. Parse the current document, including unsaved changes.
-use super::{BUDGET, MAX_BYTES, checked_range, parse, whole_node};
+use super::{Budget, MAX_BYTES, checked_range, parse, whole_node};
 use crate::document::Document;
-use std::{ops::Range, time::Instant};
+use std::ops::Range;
 use tree_sitter::Node;
 
 fn source(doc: &Document) -> Option<String> {
@@ -9,12 +9,12 @@ fn source(doc: &Document) -> Option<String> {
 }
 
 pub(super) fn function(doc: &Document, at: usize, around: bool) -> Option<(Range<usize>, bool)> {
-    let deadline = Instant::now() + BUDGET;
+    let budget = &Budget::new(doc.len());
     let text = source(doc)?;
-    let tree = parse(&text, tree_sitter_rust::LANGUAGE.into(), deadline)?;
+    let tree = parse(&text, tree_sitter_rust::LANGUAGE.into(), budget)?;
     let end_line = super::last_search_line(doc, at);
     let end = doc.line_start((end_line + 1).min(doc.line_count()));
-    let (node, start) = find(tree.root_node(), at, end, end_line, deadline)?;
+    let (node, start) = find(tree.root_node(), at, end, end_line, budget)?;
     if node.has_error() {
         return None;
     }
@@ -36,7 +36,7 @@ pub(super) fn function(doc: &Document, at: usize, around: bool) -> Option<(Range
                 .len();
         (offset..offset + trimmed.len(), false)
     };
-    checked_range(doc, range, linewise, deadline)
+    checked_range(doc, range, linewise, budget)
 }
 
 pub(super) fn parameter(
@@ -45,9 +45,9 @@ pub(super) fn parameter(
     around: bool,
     end_line: usize,
 ) -> Option<(Range<usize>, bool)> {
-    let deadline = Instant::now() + BUDGET;
+    let budget = &Budget::new(doc.len());
     let text = source(doc)?;
-    let tree = parse(&text, tree_sitter_rust::LANGUAGE.into(), deadline)?;
+    let tree = parse(&text, tree_sitter_rust::LANGUAGE.into(), budget)?;
     let mut list = tree
         .root_node()
         .descendant_for_byte_range(at, at.checked_add(1)?)?;
@@ -63,7 +63,7 @@ pub(super) fn parameter(
     let mut attributes = None;
     let mut following = None;
     for child in list.children(&mut walk) {
-        if Instant::now() >= deadline {
+        if budget.exhausted() {
             return None;
         }
         match child.kind() {
@@ -107,7 +107,7 @@ pub(super) fn parameter(
             }
         }
     }
-    checked_range(doc, range, false, deadline)
+    checked_range(doc, range, false, budget)
 }
 
 pub(crate) fn function_boundary(
@@ -128,15 +128,15 @@ pub(crate) fn function_boundary(
     if doc.len() > MAX_BYTES {
         return Err("Rust syntax size limit");
     }
-    let deadline = Instant::now() + BUDGET;
+    let budget = &Budget::new(doc.len());
     let text = doc.slice(0..doc.len());
-    let tree = parse(&text, tree_sitter_rust::LANGUAGE.into(), deadline).ok_or(TOO_SLOW)?;
+    let tree = parse(&text, tree_sitter_rust::LANGUAGE.into(), budget).ok_or(TOO_SLOW)?;
     let snapshot = doc.snapshot();
     let mut targets = Vec::new();
     let root = tree.root_node();
     let mut walk = root.walk();
     loop {
-        if Instant::now() >= deadline {
+        if budget.exhausted() {
             return Err(TOO_SLOW);
         }
         let node = walk.node();
@@ -144,9 +144,7 @@ pub(crate) fn function_boundary(
             let target = if end {
                 doc.previous_grapheme(node.end_byte())
             } else {
-                decorated_start(node, deadline)
-                    .ok_or(TOO_SLOW)?
-                    .start_byte()
+                decorated_start(node, budget).ok_or(TOO_SLOW)?.start_byte()
             };
             if (backward && target < at || !backward && target > at)
                 && snapshot.is_grapheme_boundary(target)
@@ -185,16 +183,16 @@ pub(crate) fn swap_ranges(
     function: bool,
     backward: bool,
 ) -> Option<(Range<usize>, Range<usize>)> {
-    let deadline = Instant::now() + BUDGET;
+    let budget = &Budget::new(doc.len());
     let text = source(doc)?;
-    let tree = parse(&text, tree_sitter_rust::LANGUAGE.into(), deadline)?;
+    let tree = parse(&text, tree_sitter_rust::LANGUAGE.into(), budget)?;
     let root = tree.root_node();
     let (current, other) = if function {
-        let (node, start) = find(root, at, at, doc.line_of(at), deadline)?;
+        let (node, start) = find(root, at, at, doc.line_of(at), budget)?;
         if at < start || at >= node.end_byte() || node.has_error() {
             return None;
         }
-        let current_start = swap_start(node, deadline)?;
+        let current_start = swap_start(node, budget)?;
         let mut peer = if backward {
             current_start.prev_named_sibling()?
         } else {
@@ -202,7 +200,7 @@ pub(crate) fn swap_ranges(
         };
         // Attributes and doc comments preceding the next function are sibling nodes.
         while !backward && (peer.kind() == "attribute_item" || is_outer_doc(peer)) {
-            if Instant::now() >= deadline {
+            if budget.exhausted() {
                 return None;
             }
             peer = peer.next_named_sibling()?;
@@ -212,7 +210,7 @@ pub(crate) fn swap_ranges(
         }
         (
             current_start.start_byte()..node.end_byte(),
-            swap_start(peer, deadline)?.start_byte()..peer.end_byte(),
+            swap_start(peer, budget)?.start_byte()..peer.end_byte(),
         )
     } else {
         let mut list = root.descendant_for_byte_range(at, at.checked_add(1)?)?;
@@ -227,7 +225,7 @@ pub(crate) fn swap_ranges(
         let mut interleaved_comment = false;
         let mut parts = Vec::new();
         for item in list.children(&mut cursor) {
-            if Instant::now() >= deadline {
+            if budget.exhausted() {
                 return None;
             }
             match item.kind() {
@@ -277,16 +275,16 @@ pub(crate) fn swap_ranges(
     if tail.starts_with("//") || tail.starts_with("/*") {
         return None;
     }
-    let current = checked_range(doc, current, false, deadline)?.0;
-    let other = checked_range(doc, other, false, deadline)?.0;
+    let current = checked_range(doc, current, false, budget)?.0;
+    let other = checked_range(doc, other, false, budget)?.0;
     Some((current, other))
 }
 
-fn swap_start(node: Node<'_>, deadline: Instant) -> Option<Node<'_>> {
-    let decorated = decorated_start(node, deadline)?;
+fn swap_start<'tree>(node: Node<'tree>, budget: &Budget) -> Option<Node<'tree>> {
+    let decorated = decorated_start(node, budget)?;
     let mut first = node;
     while first != decorated {
-        if Instant::now() >= deadline {
+        if budget.exhausted() {
             return None;
         }
         let prev = first.prev_named_sibling()?;
@@ -305,18 +303,18 @@ fn is_outer_doc(node: Node<'_>) -> bool {
         && node.child_by_field_name("outer").is_some()
 }
 
-fn find(
-    root: Node<'_>,
+fn find<'tree>(
+    root: Node<'tree>,
     at: usize,
     end: usize,
     end_line: usize,
-    deadline: Instant,
-) -> Option<(Node<'_>, usize)> {
+    budget: &Budget,
+) -> Option<(Node<'tree>, usize)> {
     let mut cursor = root.walk();
     let mut containing = None;
     let mut next = None;
     loop {
-        if Instant::now() >= deadline {
+        if budget.exhausted() {
             return None;
         }
         let node = cursor.node();
@@ -324,7 +322,7 @@ fn find(
         // An attached attribute can start in range even if the `fn` starts just
         // beyond it. Check function siblings before pruning their descendants.
         if node.kind() == "function_item" && node.end_byte() > at {
-            let start = decorated_start(node, deadline)?;
+            let start = decorated_start(node, budget)?;
             if start.start_byte() <= at {
                 containing = Some((node, start.start_byte()));
             } else if next.is_none() && start.start_position().row <= end_line {
@@ -354,11 +352,11 @@ fn find(
     containing.or(next)
 }
 
-fn decorated_start(node: Node<'_>, deadline: Instant) -> Option<Node<'_>> {
+fn decorated_start<'tree>(node: Node<'tree>, budget: &Budget) -> Option<Node<'tree>> {
     let mut first = node;
     let mut sibling = node;
     while let Some(prev) = sibling.prev_named_sibling() {
-        if Instant::now() >= deadline {
+        if budget.exhausted() {
             return None;
         }
         let comment = matches!(prev.kind(), "line_comment" | "block_comment");
