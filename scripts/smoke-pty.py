@@ -1067,8 +1067,11 @@ with tempfile.TemporaryDirectory(prefix="den-tabs-") as directory:
             before = len(session.output)
             session.send(keys)
             session.wait_for(marker, since=before)
+        closing = len(session.output)
         session.send(b"i!\x1b[27u:tabclose\r")
-        session.wait_for(b"Close tab:")
+        session.wait_for(b"Close tab:", since=closing)
+        # The confirmation title draws before Save/Discard can take input.
+        session.wait_for(b"Discard", since=closing)
         before = len(session.output)
         session.send(b"s")
         session.wait_for(b"1111111111111111", since=before)
