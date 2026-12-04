@@ -681,12 +681,13 @@ fn status_file_path_follows_the_effective_project_without_rewriting_the_buffer_p
     std::fs::write(&path, "fn main() {}\n").unwrap();
     let path = path.canonicalize().unwrap();
     let mut w = Workspace::open(&path).unwrap();
-    let mut terminal = Terminal::new(TestBackend::new(120, 10)).unwrap();
+    let width = u16::try_from(path.as_os_str().len() + 24).unwrap().max(120);
+    let mut terminal = Terminal::new(TestBackend::new(width, 10)).unwrap();
     let status = |terminal: &mut Terminal<TestBackend>, w: &mut Workspace| -> String {
         terminal
             .draw(|frame| terminal_ui::render(frame, w))
             .unwrap();
-        (0..120)
+        (0..width)
             .map(|x| terminal.backend().buffer()[(x, 9)].symbol())
             .collect()
     };

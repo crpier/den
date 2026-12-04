@@ -152,32 +152,42 @@ with tempfile.TemporaryDirectory(prefix="den-loaded-picker-handoff-") as directo
     root = Path(directory)
     origin = root / "origin.txt"
     target = root / "target.txt"
-    origin.write_text("ORIGIN_FIRST\norigin second\n")
-    target.write_text("TARGET_FIRST\ntarget second\n")
-    session = Session(origin, rows=9, columns=80)  # No preview at this height.
+    origin_text = "ORIGIN_FIRST\nORIGINBOUNDARY\n"
+    origin.write_text(origin_text)
+    target.write_text("TARGET_FIRST\nSECONDDEST\n")
+    session = Session(origin, rows=9, columns=80, cwd=root)  # No preview at this height.
     try:
         session.wait_for(b"ORIGIN_FIRST")
-        session.send(f":e {target}\r".encode())
-        session.wait_for(b"TARGET_FIRST")
-        session.send(f":e {origin}\r".encode())
+        session.send(b":e target.txt\r")
+        session.wait_for(b"SECONDDEST")
+        returned = len(session.output)
+        session.send(b":e origin.txt\r")
+        # The guarded reopen can take longer than one drain. Do not start the
+        # picker burst while the command open still owns input, or match the
+        # target path that the earlier command prompt already printed.
+        session.wait_for(b"ORIGINBOUNDARY", since=returned)
+        picking = len(session.output)
         session.send(b"iDIRTY \x1b[27us ")
+        session.wait_for(b"Buffers", since=picking)
+        filtered = len(session.output)
         session.send(b"\x1b[200~target.txt\x1b[201~")
-        session.wait_for(b"target.txt")
+        session.wait_for(b"mtarget.txt\x1b", since=filtered)  # Highlighted result, not command history.
         visible = bytearray()
         def insert_when_destination_is_drawn(chunk):
             visible.extend(chunk)
-            if b"target second" in visible:
+            if b"SECONDDEST" in visible:
                 session.on_output = None
                 session.send(b"i", drain=False)
         session.on_output = insert_when_destination_is_drawn
+        accepting = len(session.output)
         session.send(b"\rddQ", drain=False)
-        session.wait_for(b"target second", since=len(session.output))
+        session.wait_for(b"SECONDDEST", since=accepting)
         session.send(b"Q\x1b[27u:w\r")
-        session.wait_until(lambda: target.read_text() == "QTARGET_FIRST\ntarget second\n",
+        session.wait_until(lambda: target.read_text() == "QTARGET_FIRST\nSECONDDEST\n",
                            "save the first intentional edit in the loaded target")
         quit_after_save(session, b":qa!\r")
-        assert origin.read_text() == "ORIGIN_FIRST\norigin second\n"
-        assert target.read_text() == "QTARGET_FIRST\ntarget second\n"
+        assert origin.read_text() == origin_text
+        assert target.read_text() == "QTARGET_FIRST\nSECONDDEST\n"
     finally:
         session.close()
 

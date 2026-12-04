@@ -407,7 +407,11 @@ fn status_keeps_mode_and_position_when_breadcrumbs_do_not_fit() {
             children: Vec::new(),
         }],
     });
-    for (width, expect_trail) in [(120, true), (17, false)] {
+    // Leave room for the absolute path even under a long runner TMPDIR.
+    let wide = u16::try_from(workspace.document.path().unwrap().as_os_str().len() + 40)
+        .unwrap()
+        .max(120);
+    for (width, expect_trail) in [(wide, true), (17, false)] {
         let mut terminal = Terminal::new(TestBackend::new(width, 7)).unwrap();
         draw(&mut terminal, &mut workspace, &mut Syntax::default());
         let status: String = (0..width)
