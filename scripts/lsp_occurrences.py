@@ -118,7 +118,9 @@ def races(session, root, goto, at):
         mark(f"canceled-{mode}")
         stays(start, before)
 
+    opening = len(session.output)
     session.send(f":tabedit {root / 'src/main.rs'}\r".encode())
+    session.wait_for(b"1: main.rs", since=opening)  # The guarded open has installed the tab bar.
     goto(start)
     request("hold-tab")
     session.send(b"gTgt")

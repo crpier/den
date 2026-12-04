@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real binary through a controlling PTY on Linux/macOS. No GUI needed."""
 import base64
+import errno
 import fcntl
 from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -28,7 +29,14 @@ def quit_after_save(session, command=b":qa\r"):
     for _ in range(10):
         if session.child.poll() is not None:
             break
-        session.send(command)
+        try:
+            session.send(command)
+        except OSError as error:
+            # Darwin can revoke the PTY between poll and the retry write.
+            # finish() still checks the exit code and terminal restoration.
+            if error.errno != errno.EIO:
+                raise
+            break
     session.finish()
 
 
