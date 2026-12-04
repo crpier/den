@@ -370,20 +370,33 @@ def occurrence_fixture(root):
 
     held = {}
     text = None
+    first_reference = True
+
+    def quiescent(value):
+        send(method="experimental/serverStatus", params={"quiescent": value, "health": "ok"})
+
     for message in messages():
         method, params, request = message.get("method"), message.get("params"), message.get("id")
         if method == "initialize":
             send(id=request, result={"capabilities": {
-                "definitionProvider": True, "referencesProvider": True, "textDocumentSync": 1,
+                "definitionProvider": True, "referencesProvider": True, "hoverProvider": True,
+                "textDocumentSync": 1,
             }})
         elif method == "initialized":
-            send(method="experimental/serverStatus", params={"quiescent": True, "health": "ok"})
+            quiescent(True)
         elif method == "textDocument/didOpen":
             assert params["textDocument"]["uri"] == uri
             text = params["textDocument"]["text"]
         elif method == "textDocument/didChange":
             text = params["contentChanges"][0]["text"]
+        elif method == "textDocument/hover":
+            # After startup, readiness gates idle previews, not explicit jumps.
+            quiescent(True)
+            send(id=request, result=None)
         elif method == "textDocument/references":
+            if first_reference:
+                first_reference = False
+                quiescent(False)
             assert params["context"] == {"includeDeclaration": True}
             assert params["textDocument"]["uri"] == uri
             pos = params["position"]
@@ -415,6 +428,8 @@ def occurrence_fixture(root):
             canceled = held.pop(params["id"], None)
             if canceled is not None:
                 mode, result = canceled
+                if mode == "hold-idle":
+                    quiescent(False)
                 send(id=params["id"], result=result)
                 (root / f"canceled-{mode}").touch()
         elif method == "shutdown":

@@ -136,18 +136,22 @@ def races(session, root, goto, at):
         before = len(session.output)
         request(mode, keys)
         stays(start, before)
-    # An idle reply is canceled as soon as the prompt owns input.
-    (root / "occurrence-control").write_text("hold-idle")
+    # The fixture pauses idle previews during the explicit-request cases so
+    # an idle request cannot race them for a scripted reply. Hover signals the
+    # fixture to report readiness again without starting an occurrence jump.
     goto(start)
+    (root / "occurrence-control").write_text("hold-idle")
+    session.send(b"K")
     mark("hold-idle")
     session.send(b":")
     mark("canceled-hold-idle")
     session.send(b"\x03")
 
     # The next reply is produced by standing still, not by pressing a jump key.
+    goto(start)
     (root / "occurrence-control").write_text("idle-ready")
     before = len(session.output)
-    goto(start)
+    session.send(b"K")
     mark("idle-ready")
     session.wait_for(b"48;2;73;77;100mvalue", since=before)
     (root / "occurrence-control").write_text("unexpected-request")
