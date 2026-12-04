@@ -410,9 +410,13 @@ def occurrence_fixture(root):
             if mode:
                 (root / mode).touch()
         elif method == "$/cancelRequest":
-            mode, result = held.pop(params["id"])
-            send(id=params["id"], result=result)  # Deliberately reply after cancellation.
-            (root / f"canceled-{mode}").touch()
+            # A normal reply can cross its cancellation on the wire. Only a
+            # deliberately held request needs a late reply and a test marker.
+            canceled = held.pop(params["id"], None)
+            if canceled is not None:
+                mode, result = canceled
+                send(id=params["id"], result=result)
+                (root / f"canceled-{mode}").touch()
         elif method == "shutdown":
             send(id=request, result=None)
         elif method == "exit":
