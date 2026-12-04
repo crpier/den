@@ -49,7 +49,7 @@ for accept in (b"\r", b"\x13", b"\x16"):
         target = root / "target.txt"
         origin.write_text("ORIGIN_FIRST\norigin second\n")
         target.write_text("TARGET_FIRST\ntarget second\n")
-        session = Session(origin, rows=18, columns=80)
+        session = Session(origin, rows=18, columns=80, cwd=root)
         try:
             session.wait_for(b"ORIGIN_FIRST")
             session.send(b"iDIRTY \x1b[27usF")
@@ -57,7 +57,9 @@ for accept in (b"\r", b"\x13", b"\x16"):
             session.wait_for(b"target.txt")
             before = len(session.output)
             session.send(accept + b"ddQ", drain=False)
-            session.wait_for(b"TARGET_FIRST", since=before)
+            # The preview can paint TARGET_FIRST after Enter but before the
+            # file lands. An Escape in the edit below would cancel that open.
+            session.wait_for(b" NORMAL  target.txt", since=before)
             assert session.child.poll() is None, session.output[-3000:]
             session.send(b"iAFTER \x1b[27u:w\r")
             session.wait_until(
