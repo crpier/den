@@ -51,6 +51,8 @@ struct Projection {
     paragraph_separators: Vec<usize>,
     verbatim: Vec<Range<usize>>,
     fences: Vec<CodeFence>,
+    pi_blocks: Vec<(usize, PiBlock)>,
+    pi_tool_layout: u64,
     links: Vec<(Range<usize>, String)>,
     tables: Vec<MarkdownTable>,
     anchors: HashMap<String, usize>,
@@ -82,6 +84,9 @@ pub(crate) struct RenderedMarkdown {
     pub(crate) source: Source,
     pub(crate) saved: Option<Arc<SavedMarkdown>>,
     pub(crate) fences: Arc<[CodeFence]>,
+    pub(crate) pi_folds: Vec<(usize, u64)>,
+    pub(crate) pi_blocks: Vec<(usize, PiBlock)>,
+    pub(crate) pi_tool_layout: u64,
     spans: Vec<(Range<usize>, u8)>,
     verbatim: Vec<Range<usize>>,
     links: Vec<(Range<usize>, String)>,
@@ -89,6 +94,29 @@ pub(crate) struct RenderedMarkdown {
     anchors: HashMap<String, usize>,
     pub(crate) headings: Vec<MarkdownHeading>,
     pub(crate) images: Vec<MarkdownImage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PiBlock {
+    Message(u64),
+    Metrics(u64),
+    Live,
+    Tool { key: u64, turn: u64, foldable: bool },
+    Summary(u64),
+}
+
+impl PiBlock {
+    fn fold(self) -> Option<u64> {
+        match self {
+            Self::Tool {
+                key,
+                foldable: true,
+                ..
+            }
+            | Self::Summary(key) => Some(key),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -303,26 +331,47 @@ pub(crate) fn source_headings_in(source: &str) -> io::Result<Vec<MarkdownHeading
 pub(crate) fn render_conversation<'a>(
     sections: impl IntoIterator<Item = &'a str>,
 ) -> io::Result<Document> {
-    render_agent(sections, Source::Pi)
+    render_pi_sections(sections.into_iter().map(|text| (None, text)), 0)
+}
+
+pub(crate) fn render_pi_sections<'a>(
+    sections: impl IntoIterator<Item = (Option<PiBlock>, &'a str)>,
+    tool_layout: u64,
+) -> io::Result<Document> {
+    render_agent(sections, Source::Pi, tool_layout)
 }
 
 pub(crate) fn render_nest<'a>(sections: impl IntoIterator<Item = &'a str>) -> io::Result<Document> {
-    render_agent(sections, Source::Nest)
+    render_agent(
+        sections.into_iter().map(|text| (None, text)),
+        Source::Nest,
+        0,
+    )
 }
 
 fn render_agent<'a>(
-    sections: impl IntoIterator<Item = &'a str>,
+    sections: impl IntoIterator<Item = (Option<PiBlock>, &'a str)>,
     source: Source,
+    pi_tool_layout: u64,
 ) -> io::Result<Document> {
-    let mut output = Projection::default();
+    let mut output = Projection {
+        pi_tool_layout,
+        ..Projection::default()
+    };
     let mut heading_counts = HashMap::new();
-    for section in sections {
+    for (block, section) in sections {
         // Parse each message separately: an unfinished fence or HTML block
         // must not change the rendering of the next message.
         output.break_at(true);
+        let start = output.text.len();
         let first_heading = output.headings.len();
         let first_span = output.spans.len();
         project_section(section, &mut output, &mut heading_counts, false)?;
+        if let Some(block) = block
+            && output.text.len() > start
+        {
+            output.pi_blocks.push((start, block));
+        }
         let mark = match section.lines().next() {
             Some(PI_USER_HEADING) => Some(Mark::PiUser),
             Some(PI_ASSISTANT_HEADING) => Some(Mark::PiAssistant),
@@ -362,6 +411,8 @@ fn render_projection(
         images,
         verbatim,
         fences,
+        pi_blocks,
+        pi_tool_layout,
         links,
         tables,
         anchors,
@@ -409,6 +460,12 @@ fn render_projection(
         source,
         saved,
         fences: fences.into(),
+        pi_folds: pi_blocks
+            .iter()
+            .filter_map(|&(at, block)| Some((at, block.fold()?)))
+            .collect(),
+        pi_blocks,
+        pi_tool_layout,
         spans,
         verbatim,
         links,
@@ -528,6 +585,9 @@ impl Projection {
         self.text = String::from_utf8(source).expect("removing newlines preserves UTF-8");
         let map = |offset| offset - remove.partition_point(|&removed| removed < offset);
         for (_, at) in &mut self.origins {
+            *at = map(*at);
+        }
+        for (at, _) in &mut self.pi_blocks {
             *at = map(*at);
         }
         for (range, _) in &mut self.spans {
@@ -1227,6 +1287,9 @@ And ordinary prose survives."#;
             saved: None,
             source: Source::Local(PathBuf::new()),
             fences: Arc::default(),
+            pi_folds: Vec::new(),
+            pi_blocks: Vec::new(),
+            pi_tool_layout: 0,
             spans,
             verbatim: Vec::new(),
             links: Vec::new(),

@@ -343,6 +343,11 @@ impl Workspace {
                     self.switch_tab(backward, count);
                     return None;
                 }
+                Some(Command::RepeatEx) => {
+                    mem::swap(&mut buffer.registers, &mut self.registers);
+                    self.panes.quickfix_view.buffer = Some(buffer);
+                    return self.execute(Command::RepeatEx);
+                }
                 Some(command) => self.quickfix_buffer_command(&mut buffer, command),
                 None => None,
             }

@@ -151,6 +151,45 @@ impl Workspace {
     }
 
     /// Drain this session's submissions, newest first, for merging on exit.
+    pub(super) fn repeat_ex(&mut self) -> Option<Effect> {
+        let Some(command) = self.prompt_histories.last_ex.clone() else {
+            self.message = "No previous colon command".into();
+            return None;
+        };
+        if !self.ex_allowed(&command, false) {
+            return None;
+        }
+        self.execute(command)
+    }
+
+    fn ex_allowed(&mut self, command: &Command, visual: bool) -> bool {
+        if visual && !matches!(command, Command::CopyLink) {
+            self.message = "Only :copylink is available from a Visual selection".into();
+            return false;
+        }
+        if self.quickfix_focused()
+            && !matches!(
+                command,
+                Command::Quit { .. }
+                    | Command::QuitAll { .. }
+                    | Command::Pane(
+                        PaneCommand::Close
+                            | PaneCommand::Coverage(
+                                super::CoverageCommand::Quickfix
+                                    | super::CoverageCommand::Status
+                                    | super::CoverageCommand::Stop,
+                            )
+                    )
+                    | Command::ShowHealth
+                    | Command::ShowUsage
+            )
+        {
+            self.message = "Focus an editor to run this command".into();
+            return false;
+        }
+        true
+    }
+
     pub fn take_command_history_delta(&mut self) -> Vec<String> {
         self.prompt_histories.submitted_commands.take()
     }
@@ -411,36 +450,14 @@ impl Workspace {
                 self.modal.parse_prompt(prompt.text())
             };
             if prefix == ':' {
+                let visual = prompt.visual_origin.is_some();
                 if let Some(Command::Message(error)) = command {
                     self.message = error;
                     return None;
                 }
-                if prompt.visual_origin.is_some()
-                    && !matches!(command, Some(Command::CopyLink) | None)
+                if let Some(command) = &command
+                    && !self.ex_allowed(command, visual)
                 {
-                    self.message = "Only :copylink is available from a Visual selection".into();
-                    return None;
-                }
-                if self.quickfix_focused()
-                    && command.as_ref().is_some_and(|command| {
-                        !matches!(
-                            command,
-                            Command::Quit { .. }
-                                | Command::QuitAll { .. }
-                                | Command::Pane(
-                                    PaneCommand::Close
-                                        | PaneCommand::Coverage(
-                                            super::CoverageCommand::Quickfix
-                                                | super::CoverageCommand::Status
-                                                | super::CoverageCommand::Stop,
-                                        )
-                                )
-                                | Command::ShowHealth
-                                | Command::ShowUsage
-                        )
-                    })
-                {
-                    self.message = "Focus an editor to run this command".into();
                     return None;
                 }
             }
@@ -466,6 +483,7 @@ impl Workspace {
                     self.record_usage(format!(":{name}"));
                 }
                 if self.prompt_limit.is_none() {
+                    self.prompt_histories.last_ex = Some(command.clone());
                     let text = text.trim().to_owned();
                     self.prompt_histories.commands.remember(text.clone());
                     self.prompt_histories.submitted_commands.remember(text);

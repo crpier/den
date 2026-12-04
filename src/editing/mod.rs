@@ -216,6 +216,7 @@ pub enum Command {
         name: char,
         count: usize,
     },
+    RepeatEx,
     ApplySelection {
         operator: Operator,
         register: Option<RegisterName>,
@@ -986,7 +987,7 @@ impl Modal {
             self.pending_picker = Some(PickerPrefix::Tree);
             return None;
         }
-        if leader && matches!(self.mode, Mode::Visual(_)) && input == K::Char('p') {
+        if leader && input == K::Char('p') {
             self.cancel_pending();
             self.pending_picker = Some(PickerPrefix::PiLeader);
             return None;
@@ -1090,6 +1091,20 @@ impl Modal {
                 }
                 (PickerPrefix::PiLeader, K::Char('a')) if matches!(self.mode, Mode::Visual(_)) => {
                     Some(Pane(PaneCommand::Pi(panes::PiCommand::Annotate)))
+                }
+                (PickerPrefix::PiLeader, K::Char(key)) if self.mode == Mode::Normal => {
+                    use panes::PiCommand::*;
+                    let action = match key {
+                        'p' => Open(None),
+                        'i' => Prompt,
+                        't' => Tools,
+                        'm' => Model,
+                        's' => Sessions,
+                        'a' => Abort,
+                        'c' => Close,
+                        _ => return None,
+                    };
+                    Some(Pane(PaneCommand::Pi(action)))
                 }
                 (PickerPrefix::FileType, K::Char('o')) => Some(PickTodos),
                 (PickerPrefix::Search, K::Char(key @ ('/' | '?'))) => Some(OpenPrompt {
@@ -1300,6 +1315,13 @@ impl Modal {
             self.cancel_pending();
             return Some(match input {
                 K::Char(name) if record && name.is_ascii_alphabetic() => RecordMacro(Some(name)),
+                K::Char(':') if !record && self.mode == Mode::Normal => {
+                    if count == 1 {
+                        RepeatEx
+                    } else {
+                        Message("@: takes no count".into())
+                    }
+                }
                 K::Char(name) if !record && (name.is_ascii_alphabetic() || name == '@') => {
                     PlayMacro { name, count }
                 }

@@ -1111,6 +1111,8 @@ mod tests {
             w.document_by_id(nest_draft).unwrap().snapshot().to_string(),
             "Nest-only draft"
         );
+        assert!(w.document.is_pi_draft());
+        w.handle(Input::Control('c'));
         assert!(w.document.is_pi());
     }
 

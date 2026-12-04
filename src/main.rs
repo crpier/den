@@ -567,7 +567,11 @@ async fn run() -> io::Result<()> {
                 },
                 Some(reply) = explorer_rx.recv() => workspace.finish_explorer(reply),
                 Some(reply) = nest_rx.recv() => workspace.finish_nest(reply),
-                Some(update) = pi_rx.recv() => workspace.finish_pi(update),
+                Some(update) = pi_rx.recv() => {
+                    if let Some(request) = workspace.finish_pi(update) {
+                        pi.request(request, &pi_tx, &mut workspace);
+                    }
+                },
                 Some(reply) = diff_rx.recv() => {
                     if workspace.guarded_diff_reply(&reply) {
                         guarded_diff_reply = Some(reply);

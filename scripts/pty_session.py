@@ -115,8 +115,16 @@ def supervise(argv):
     for signum in (signal.SIGTERM, signal.SIGWINCH):
         signal.signal(signum, forward)
     status = editor.wait()
-    if termios.tcgetattr(0) != original:
-        print("Terminal attributes not restored", file=sys.stderr)
+    restored = termios.tcgetattr(0)
+    if sys.platform == "darwin" and restored[3] & termios.PENDIN:
+        # XNU sets PENDIN when TCSANOW switches back to canonical mode.
+        # FIONREAD lets the line discipline reprocess pending input and clear
+        # that flag without reading bytes or setting any terminal attributes.
+        fcntl.ioctl(0, termios.FIONREAD, struct.pack("i", 0))
+        restored = termios.tcgetattr(0)
+    if restored != original:
+        print(f"Terminal attributes not restored: expected {original!r}, got {restored!r}",
+              file=sys.stderr)
         return 125
     return status if status >= 0 else 128 - status
 

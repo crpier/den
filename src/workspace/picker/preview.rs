@@ -110,6 +110,10 @@ pub(crate) enum RowKind<'a> {
     },
     Project,
     CurrentChoice(bool),
+    PiSession {
+        named_title_bytes: Option<usize>,
+        last_message_age: Option<&'a str>,
+    },
     Nest(bool),
     Bookmark(&'a str),
     Changed(&'a str),
@@ -130,7 +134,14 @@ impl Picker {
                 dirty: *dirty,
             },
             Target::Project(_) => RowKind::Project,
-            Target::PiSession(_) => RowKind::CurrentChoice(false),
+            Target::PiSession {
+                named_title_bytes,
+                last_message_age,
+                ..
+            } => RowKind::PiSession {
+                named_title_bytes: *named_title_bytes,
+                last_message_age: last_message_age.as_deref(),
+            },
             Target::Nest { choice, .. } => RowKind::Nest(choice.current),
             Target::Branch { current, .. } | Target::PiModel { current, .. } => {
                 RowKind::CurrentChoice(*current)
@@ -262,7 +273,7 @@ impl Workspace {
                 Target::Keybinding(..)
                 | Target::Branch { .. }
                 | Target::PiModel { .. }
-                | Target::PiSession(_) => {
+                | Target::PiSession { .. } => {
                     return None;
                 }
             })

@@ -40,7 +40,7 @@ mod numbers;
 mod panes;
 pub use nest::{NestReply, NestRequest};
 mod pi;
-pub use pi::{PiAction, PiEvent, PiModel, PiRequest, PiSessionStats, PiUpdate, run_pi};
+pub use pi::{PiAction, PiEvent, PiModel, PiRequest, PiResume, PiSessionStats, PiUpdate, run_pi};
 mod picker;
 mod preview;
 mod prompt;
@@ -451,7 +451,13 @@ impl Workspace {
         if let Some(effect) = self.pi_draft_input(&input) {
             return effect;
         }
-        if input == Input::Enter && self.modal.mode() == Mode::Normal && self.document.is_pi() {
+        if input == Input::Enter
+            && self.modal.mode() == Mode::Normal
+            && (self.document.is_pi() || self.document.is_pi_draft())
+        {
+            if let Some(key) = self.pi_tool_key() {
+                return self.change_pi_tools(Some(key));
+            }
             return self.execute(Command::Pane(crate::editing::panes::PaneCommand::Pi(
                 crate::editing::panes::PiCommand::Prompt,
             )));
@@ -1719,6 +1725,7 @@ impl Workspace {
                 self.play_macro(name, count);
                 return None;
             }
+            Command::RepeatEx => return self.repeat_ex(),
             _ => {}
         }
         let command = match command {
@@ -2365,6 +2372,7 @@ impl Workspace {
             | VisualPut { .. }
             | RecordMacro(_)
             | PlayMacro { .. }
+            | RepeatEx
             | Search { .. }
             | RepeatSearch { .. }
             | SearchSelection

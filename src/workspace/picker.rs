@@ -76,7 +76,12 @@ pub(super) enum Target {
         current: bool,
         generation: u64,
     },
-    PiSession(PathBuf),
+    PiSession {
+        path: PathBuf,
+        named_title_bytes: Option<usize>,
+        last_message_age: Option<String>,
+        opening_prompt: Option<String>,
+    },
     Nest {
         source: Option<u64>,
         choice: super::nest::NestChoice,
@@ -98,6 +103,10 @@ impl Target {
             Self::Lookup(hit) => Some([&hit.label, hit.text()]),
             Self::Pinned(location) => Some([label, &location.text]),
             Self::Nest { choice, .. } => Some([label, &choice.detail]),
+            Self::PiSession {
+                opening_prompt: Some(prompt),
+                ..
+            } => Some([label, prompt]),
             Self::ChangedPath { status, .. } => Some([label, status]),
             Self::Diagnostic { detail, .. } | Self::Keybinding(_, detail) => Some([label, detail]),
             _ => None,
@@ -463,6 +472,10 @@ impl Picker {
         self.matches
             .get(row)
             .is_some_and(|index| self.marked.members.contains(index))
+    }
+
+    pub(crate) fn uses_large_layout(&self) -> bool {
+        self.shows_preview() || self.is_keymaps() || self.source == Source::PiSessions
     }
 
     pub(crate) fn shows_preview(&self) -> bool {
@@ -1612,7 +1625,7 @@ impl Workspace {
                     | Target::Project(_)
                     | Target::Branch { .. }
                     | Target::PiModel { .. }
-                    | Target::PiSession(_)
+                    | Target::PiSession { .. }
                     | Target::Nest { .. }
                     | Target::MarkdownHeading { .. }
             )

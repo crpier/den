@@ -86,11 +86,11 @@ export default (pi) => {
     file.write_text("ReferenceSource\n")
     editor = Session(file, env, binary=binary, rows=34, columns=150, cwd=checkout, argument="--agent")
     try:
-        editor.wait_for(b"Enter opens the")
+        editor.wait_for(b"Pi prompt")
         assert requests.empty(), "startup must never prompt Pi"
         editor.send(b"\r")
         editor.wait_for(b"fixture/fixture-model")
-        editor.send(b"\x03:pimodel\r")
+        editor.send(b"\x03 pm")
         editor.wait_for(b"fixture/fixture-model")
         editor.send(b"chosen-model")
         # The query highlight splits the matching model label into separate SGR runs.
@@ -123,7 +123,10 @@ export default (pi) => {
         editor.send(b"Istill-here-\x1b")
         editor.send(b":w\r")
         editor.wait_until(lambda: file.read_text().startswith("still-here-ReferenceSource"), "file focus preserved")
-        editor.send(b":pi\rG")
+        reopened = len(editor.output)
+        editor.send(b":pi\r")
+        editor.wait_for(b"Pi prompt", since=reopened)
+        editor.send(b"\x03G")
         editor.wait_for(b"FinalAnswer")
         editor.send(b"\r\x13")
         request = requests.get(timeout=8)
@@ -140,12 +143,20 @@ export default (pi) => {
         request = requests.get(timeout=8)
         assert request[-1] == ("user", "AbortThisTurn"), request
         editor.wait_for(b"AbortStream")
+        editor.send(b":pi " + str(session_file).encode() + b"\r")
+        editor.wait_for(b"before switching sessions")
         editor.send(b":piclose\r")
         editor.wait_for(b"Wait for Pi to settle")
         editor.send(b":piabort\r")
         editor.wait_until(lambda: '"stopReason":"aborted"' in session_file.read_text(), "Pi's saved abort")
         editor.drain(0.3)
-        editor.send(b":piclose\r")
+        editor.send(b":piname Release planning\r")
+        editor.wait_until(lambda: any(entry.get("type") == "session_info" and entry.get("name") == "Release planning"
+                                     for entry in map(json.loads, session_file.read_text().splitlines())),
+                          "Pi's native session name")
+        editor.drain(0.2)
+        assert requests.empty(), "naming must not send a prompt"
+        editor.send(b" pc")
         editor.wait_for(b"Pi session closed")
         editor.send(b":qa\r")
         editor.finish()
@@ -164,8 +175,9 @@ export default (pi) => {
     try:
         editor.wait_for(b"DifferentCheckoutSource")
         previous = session_file.read_bytes()
-        editor.send(b":pisessions\r")
-        editor.wait_for(b"first line HoldFirstTurn")
+        editor.send(b" ps")
+        editor.wait_for(b"Release planning")
+        editor.wait_for(b"<1m")
         editor.send(b"\x03")
         editor.drain(0.2)
         assert requests.empty() and session_file.read_bytes() == previous
@@ -173,9 +185,9 @@ export default (pi) => {
         editor.send(b":pi " + str(checkout / "missing.jsonl").encode() + b"\r")
         editor.wait_for(b"Pi session file not found")
         reopened = len(editor.output)
-        editor.send(b":pisessions\r")
-        editor.wait_for(b"first line HoldFirstTurn", since=reopened)
-        editor.send(b"HoldFirstTurn")
+        editor.send(b" ps")
+        editor.wait_for(b"Release planning", since=reopened)
+        editor.send(b"Release planning")
         editor.drain(0.25)
         editor.send(b"\r")
         editor.wait_until(lambda: edge_log.exists() and f"resumed-cwd={checkout}" in edge_log.read_text(), "Pi restored the selected session's cwd")
@@ -220,7 +232,7 @@ export default (pi) => {
         editor.send(b":pi " + str(oversized).encode() + b"\r")
         editor.wait_for(b"RPC")
         editor.drain(0.3)
-        editor.send(b":piclose\r")
+        editor.send(b" pc")
         editor.wait_for(b"Pi session closed")
         editor.send(b":qa\r")
         editor.finish()
@@ -228,7 +240,8 @@ export default (pi) => {
         editor.close()
 
     extension_edges(file, env, requests, binary, checkout, edge_log, shutdown_log)
-    tool_history(file, env, requests, binary, checkout)
+    tool_session = tool_history(file, env, requests, binary, checkout)
+    switch_sessions(other_file, env, requests, binary, tool_session)
 
 
 def tool_history(file, env, requests, binary, checkout):
@@ -237,16 +250,19 @@ def tool_history(file, env, requests, binary, checkout):
     (checkout / "tool-fixture.txt").write_text("FixtureToolResultOnly\n")
     editor = Session(file, env, binary=binary, rows=42, columns=150, cwd=checkout, argument="--agent")
     try:
-        editor.wait_for(b"Enter opens the")
+        editor.wait_for(b"Pi prompt")
         editor.send(b"\r")
         editor.wait_for(b"fixture/fixture-model")
         editor.send(b"InspectFixtureTool\x13")
         assert requests.get(timeout=8)[-1] == ("user", "InspectFixtureTool")
         role, result = requests.get(timeout=8)[-1]
         assert role == "tool" and result.strip() == "FixtureToolResultOnly", (role, result)
-        for marker in (b"Tool: read", b"called", b"tool-fixture.txt", b"finished", b"FixtureToolResultOnly"):
-            editor.wait_for(marker)
+        role, result = requests.get(timeout=8)[-1]
+        assert role == "tool" and result.strip() == "BashPreviewLine\nBashFullOutputOnly", (role, result)
         editor.wait_for(b"ToolHistoryAnswer")
+        editor.wait_for(b"Read tool-fixture.txt")
+        assert b"FixtureToolResultOnly" not in editor.output
+        assert b"BashFullOutputOnly" not in editor.output
         editor.drain(0.3)
         editor.send(b":qa\r")
         editor.finish()
@@ -258,9 +274,65 @@ def tool_history(file, env, requests, binary, checkout):
         editor.wait_for(b"ReferenceSource")
         editor.send(b":pi " + str(session).encode() + b"\r")
         editor.wait_for(b"ToolHistoryAnswer")
-        for marker in (b"Tool: read", b"called", b"finished", b"FixtureToolResultOnly"):
-            editor.wait_for(marker)
-        assert requests.empty(), "loading tool history must not run a tool"
+        editor.wait_for(b"Read tool-fixture.txt")
+        editor.send(b"\x03 pt")
+        editor.wait_for(b"1 command")
+        editor.send(b"gg/1 command\r")
+        editor.drain(0.35)
+        reopened = len(editor.output)
+        editor.send(b"\r")
+        editor.wait_for(b"Tool: bash", since=reopened)
+        editor.send(b"/Tool: bash\r")
+        editor.drain(0.35)
+        expanded = len(editor.output)
+        editor.send(b"\r")
+        editor.wait_for(b"Timeout:", since=expanded)
+        editor.wait_for(b"8s", since=expanded)
+        editor.wait_for(b"Output", since=expanded)
+        editor.wait_for(b"BashFullOutputOnly", since=expanded)
+        assert b"FixtureToolResultOnly" not in editor.output, "read contents must stay hidden"
+        assert requests.empty(), "folding and loading tool history must not run a tool"
+        coached = len(editor.output)
+        editor.send(b":pitools\r")
+        editor.wait_for(b"Space pt", since=coached)
+        editor.send(b":qa\r")
+        editor.finish()
+    finally:
+        editor.close()
+    return session
+
+
+def switch_sessions(file, env, requests, binary, tools):
+    before = set(tools.parent.glob("*.jsonl"))
+    switch_log = file.parent / "switch-shutdown.log"
+    env = {**env, "DEN_PI_SHUTDOWN_LOG": str(switch_log), "DEN_PI_SHUTDOWN_MS": "500"}
+    editor = Session(file, env, binary=binary, rows=55, columns=150, cwd=file.parent)
+    try:
+        editor.wait_for(b"DifferentCheckoutSource")
+        editor.send(b":pi " + str(tools).encode() + b"\r")
+        editor.wait_for(b"ToolHistoryAnswer")
+        editor.drain(0.25)
+        editor.send(b":pi " + str(file.parent / "missing.jsonl").encode() + b"\r")
+        editor.wait_for(b"Pi session file not found")
+        assert not switch_log.exists(), "invalid path must not close the attached Pi"
+
+        opened = len(editor.output)
+        editor.send(b" ps")
+        editor.wait_for(b"Release planning", since=opened)
+        editor.send(b"Release planning")
+        editor.drain(0.25)
+        editor.send(b"\r")
+        editor.wait_for(b"SecondAnswer", since=opened)
+        assert switch_log.read_text().splitlines() == ["closed"], "old Pi must exit before the selected session launches"
+        editor.drain(0.25)
+
+        opened = len(editor.output)
+        editor.send(b":pi " + str(tools).encode() + b"\r")
+        editor.wait_for(b"ToolHistoryAnswer", since=opened)
+        assert switch_log.read_text().splitlines() == ["closed", "closed"]
+        assert requests.empty(), "switching must not send prompts or replay tools"
+        assert set(tools.parent.glob("*.jsonl")) == before, "switching must not create sessions"
+        editor.drain(0.25)
         editor.send(b":qa\r")
         editor.finish()
     finally:
@@ -285,7 +357,7 @@ def extension_edges(file, env, requests, binary, checkout, edge_log, shutdown_lo
 
     editor = Session(file, env, binary=binary, rows=42, columns=150, cwd=checkout, argument="--agent")
     try:
-        editor.wait_for(b"Enter opens the")
+        editor.wait_for(b"fixture/fixture-model")
         editor.send(b"\r/schedule-fixture\x13")
         editor.wait_until(lambda: edge_log.exists() and "before-agent-start" in edge_log.read_text(), "Pi before-agent-start hook")
         assert requests.empty(), "model has not started yet"
@@ -311,7 +383,7 @@ def extension_edges(file, env, requests, binary, checkout, edge_log, shutdown_lo
     editor = Session(file, {**env, "DEN_PI_SHUTDOWN_MS": "7000"}, binary=binary,
                      rows=34, columns=150, cwd=checkout, argument="--agent")
     try:
-        editor.wait_for(b"Enter opens the")
+        editor.wait_for(b"Pi prompt")
         editor.drain(0.3)
         editor.send(b":piclose\r")
         editor.wait_for(b"Pi shutdown timed out")
@@ -376,6 +448,13 @@ def main():
                     chunk({}, "tool_calls")
                     self.wfile.write(b"data: [DONE]\n\n")
                     return
+                elif messages[-1][0] == "tool" and messages[-1][1].strip() == "FixtureToolResultOnly":
+                    args = json.dumps({"command": "# fixture\nprintf '%s\\n' BashPreviewLine BashFullOutputOnly", "timeout": 8})
+                    chunk({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_fixture_bash",
+                           "type": "function", "function": {"name": "bash", "arguments": args}}]})
+                    chunk({}, "tool_calls")
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
                 elif messages[-1][0] == "tool":
                     chunk({"role": "assistant", "content": "ToolHistoryAnswer"})
                 else:
@@ -398,7 +477,7 @@ def main():
             abort_release.set()
             server.shutdown()
             worker.join()
-    print("Pi PTY: native save/resume and session picker, model selection, turn and session metrics, streaming and turn headers, serial preflight, startup/slow extensions, draft recovery, graceful/forced shutdown OK")
+    print("Pi PTY: native save/resume and session switching, model selection, turn and session metrics, streaming and turn headers, serial preflight, startup/slow extensions, draft recovery, graceful/forced shutdown OK")
 
 
 if __name__ == "__main__":

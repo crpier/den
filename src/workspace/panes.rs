@@ -1896,7 +1896,7 @@ impl Workspace {
             Target::Pinned(_) | Target::Keybinding(..) => None,
             Target::Project(root) => self.select_project(root),
             Target::Nest { source, choice } => self.accept_nest_choice(*source, choice.value),
-            Target::PiSession(path) => self.resume_pi_session(path),
+            Target::PiSession { path, .. } => self.resume_pi_session(path),
             Target::PiModel {
                 model, generation, ..
             } => self.select_pi_model(*generation, model),

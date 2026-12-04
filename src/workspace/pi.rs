@@ -1,4 +1,5 @@
 //! A bounded client for one native Pi RPC conversation. Pi owns persistence.
+mod tools;
 mod transcript;
 
 use std::{
@@ -36,17 +37,28 @@ pub enum PiRequest {
     Send(String),
     ListModels,
     SetModel(PiModel),
+    Name(String),
+    Tools(Option<u64>),
     Abort,
     Close,
+    Switch(PiResume),
     Quit,
+}
+
+pub struct PiResume {
+    pub directory: PathBuf,
+    pub session: String,
 }
 
 pub enum PiAction {
     Send(String),
     ListModels,
     SetModel(PiModel),
+    Name(String),
+    Tools(Option<u64>),
     Abort,
     Close,
+    Switch(PiResume),
     Quit,
     Shutdown,
 }
@@ -99,6 +111,11 @@ pub enum PiEvent {
     Rejected(String),
     DispatchFailed(PiAction),
     Notice(String),
+    SwitchRefused {
+        reason: String,
+        busy: bool,
+    },
+    SwitchClosed(PiResume),
     Ended(Option<String>),
 }
 
@@ -109,16 +126,12 @@ pub async fn run_pi(
     actions: mpsc::Receiver<PiAction>,
     updates: mpsc::Sender<PiUpdate>,
 ) {
-    let error = run(directory, session, actions, &updates, generation)
-        .await
-        .err()
-        .map(|error| error.to_string());
-    let _ = updates
-        .send(PiUpdate {
-            generation,
-            event: PiEvent::Ended(error),
-        })
-        .await;
+    let event = match run(directory, session, actions, &updates, generation).await {
+        Ok(Some(target)) => PiEvent::SwitchClosed(target),
+        Ok(None) => PiEvent::Ended(None),
+        Err(error) => PiEvent::Ended(Some(error.to_string())),
+    };
+    let _ = updates.send(PiUpdate { generation, event }).await;
 }
 
 #[derive(Default)]
@@ -161,13 +174,31 @@ impl Turn {
     }
 }
 
+async fn session_arg(directory: &Path, session: &str) -> io::Result<PathBuf> {
+    let path = Path::new(session);
+    if !session.contains('/') && path.extension().is_none_or(|ext| ext != "jsonl") {
+        return Ok(path.to_owned()); // Let Pi resolve native session IDs.
+    }
+    let path = directory.join(path);
+    let metadata = tokio::time::timeout(RPC_TIMEOUT, tokio::fs::metadata(&path))
+        .await
+        .map_err(|_| io::Error::other("Pi session file check timed out"))?;
+    if !metadata.is_ok_and(|metadata| metadata.is_file()) {
+        return Err(io::Error::other(format!(
+            "Pi session file not found: {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
 async fn run(
     directory: PathBuf,
     session: Option<String>,
     mut actions: mpsc::Receiver<PiAction>,
     updates: &mpsc::Sender<PiUpdate>,
     generation: u64,
-) -> io::Result<()> {
+) -> io::Result<Option<PiResume>> {
     let mut command = Command::new("pi");
     command
         .args(["--mode", "rpc"])
@@ -177,22 +208,9 @@ async fn run(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(session) = session {
-        let path = Path::new(&session);
-        if session.contains('/') || path.extension().is_some_and(|ext| ext == "jsonl") {
-            let path = directory.join(path);
-            let metadata = tokio::time::timeout(RPC_TIMEOUT, tokio::fs::metadata(&path))
-                .await
-                .map_err(|_| io::Error::other("Pi session file check timed out"))?;
-            if !metadata.is_ok_and(|metadata| metadata.is_file()) {
-                return Err(io::Error::other(format!(
-                    "Pi session file not found: {}",
-                    path.display()
-                )));
-            }
-            command.arg("--session").arg(path);
-        } else {
-            command.arg("--session").arg(session);
-        }
+        command
+            .arg("--session")
+            .arg(session_arg(&directory, &session).await?);
     }
     let mut child = command
         .spawn()
@@ -232,6 +250,7 @@ async fn run(
     request(&mut writer, "get_messages", "history").await?;
     let report = |event| updates.send(PiUpdate { generation, event });
     let mut closing = false;
+    let mut switch = None;
     while !closing {
         let was_busy = turn.busy();
         tokio::select! {
@@ -248,12 +267,37 @@ async fn run(
                 let _ = report(PiEvent::Notice(message.into())).await;
             }
             action = actions.recv() => match action {
+                Some(PiAction::Tools(key)) => transcript.change_tools(key),
+                Some(PiAction::Name(name)) => {
+                    if turn.busy() {
+                        let _ = report(PiEvent::Notice("Wait for Pi to settle before naming the session".into())).await;
+                    } else {
+                        turn.expect("set_session_name");
+                        write(&mut writer, json!({"type":"set_session_name","id":"set_session_name","name":name})).await?;
+                    }
+                }
                 Some(PiAction::ListModels) => {
                     if turn.busy() {
                         let _ = report(PiEvent::Models(Err("Wait for Pi to settle before choosing a model".into()))).await;
                     } else {
                         turn.expect("models");
                         request(&mut writer, "get_available_models", "models").await?;
+                    }
+                }
+                Some(PiAction::Switch(target)) => {
+                    if turn.busy() {
+                        let _ = report(PiEvent::SwitchRefused {
+                            reason: "Pi is still working; session kept open".into(),
+                            busy: turn.running || turn.compacting,
+                        }).await;
+                    } else if let Err(error) = session_arg(&target.directory, &target.session).await {
+                        let _ = report(PiEvent::SwitchRefused {
+                            reason: error.to_string(), busy: false,
+                        }).await;
+                    } else {
+                        turn.preflight = Some(PiAction::Switch(target));
+                        turn.expect("preflight");
+                        request(&mut writer, "get_state", "preflight").await?;
                     }
                 }
                 Some(action @ (PiAction::Send(_) | PiAction::Close | PiAction::Quit | PiAction::SetModel(_))) => {
@@ -282,7 +326,7 @@ async fn run(
             _ = redraw.tick() => {
                 if transcript.take_changed() {
                     let document = transcript.render(turn.busy())?;
-                    if report(PiEvent::View(Box::new(document))).await.is_err() { return Ok(()); }
+                    if report(PiEvent::View(Box::new(document))).await.is_err() { return Ok(None); }
                 }
             }
             size = stderr.read(&mut scratch), if stderr_open => {
@@ -323,7 +367,17 @@ async fn run(
                                         request(&mut writer, "get_state", "state").await?;
                                     }
                                     Some(id @ ("state" | "preflight")) if turn.completed(id) => {
-                                        if !success { return Err(io::Error::other(error())); }
+                                        let action = turn.preflight.take();
+                                        if !success {
+                                            if matches!(action, Some(PiAction::Switch(_))) {
+                                                let _ = report(PiEvent::SwitchRefused {
+                                                    reason: format!("Cannot switch Pi sessions: {}", error()),
+                                                    busy: turn.running || turn.compacting,
+                                                }).await;
+                                                continue;
+                                            }
+                                            return Err(io::Error::other(error()));
+                                        }
                                         let data = &message["data"];
                                         let next_model = PiModel::parse(&data["model"]);
                                         let _ = report(PiEvent::SessionInfo {
@@ -340,13 +394,16 @@ async fn run(
                                         turn.running |= message["data"]["isStreaming"] == true
                                             || message["data"]["pendingMessageCount"].as_u64().unwrap_or_default() > 0;
                                         turn.compacting |= message["data"]["isCompacting"] == true;
-                                        let action = turn.preflight.take();
                                         if turn.busy() {
                                             // Startup/pending → running has no busy edge. Tell the UI anyway.
                                             if matches!(action, Some(PiAction::Send(_))) {
                                                 let _ = report(PiEvent::Rejected("Pi is still working".into())).await;
                                             } else if matches!(action, Some(PiAction::SetModel(_))) {
                                                 let _ = report(PiEvent::Notice("Pi is still working; model unchanged".into())).await;
+                                            } else if matches!(action, Some(PiAction::Switch(_))) {
+                                                let _ = report(PiEvent::SwitchRefused {
+                                                    reason: "Pi is still working; session kept open".into(), busy: true,
+                                                }).await;
                                             } else if action.is_some() {
                                                 let _ = report(PiEvent::Notice("Pi is still working; session kept open".into())).await;
                                             }
@@ -359,6 +416,10 @@ async fn run(
                                                     write(&mut writer, json!({"type":"prompt","id":"prompt","message":text})).await?;
                                                 }
                                                 Some(PiAction::Close | PiAction::Quit) => closing = true,
+                                                Some(PiAction::Switch(target)) => {
+                                                    closing = true;
+                                                    switch = Some(target);
+                                                }
                                                 Some(PiAction::SetModel(choice)) => {
                                                     turn.expect("set_model");
                                                     write(&mut writer, json!({"type":"set_model","id":"set_model","provider":choice.provider,"modelId":choice.id})).await?;
@@ -380,6 +441,15 @@ async fn run(
                                             available_models(&message["data"]["models"]).map(|models| (models, model.clone()))
                                         } else { Err(error()) };
                                         let _ = report(PiEvent::Models(result)).await;
+                                    }
+                                    Some("set_session_name") if turn.completed("set_session_name") => {
+                                        if success {
+                                            let _ = report(PiEvent::Notice("Pi session named".into())).await;
+                                            turn.expect("state");
+                                            request(&mut writer, "get_state", "state").await?;
+                                        } else {
+                                            let _ = report(PiEvent::Notice(format!("Cannot name Pi session: {}", error()))).await;
+                                        }
                                     }
                                     Some("set_model") if turn.completed("set_model") => {
                                         if success {
@@ -456,7 +526,7 @@ async fn run(
             let document = transcript.render(busy)?;
             transcript.take_changed();
             if report(PiEvent::View(Box::new(document))).await.is_err() {
-                return Ok(());
+                return Ok(None);
             }
             let state = if !busy {
                 Some(PiEvent::Ready)
@@ -468,7 +538,7 @@ async fn run(
             if let Some(state) = state
                 && report(state).await.is_err()
             {
-                return Ok(());
+                return Ok(None);
             }
         }
         // Stats never participate in the serial turn gate. Coalesce refreshes
@@ -510,7 +580,7 @@ async fn run(
     .await
     .map_err(|_| io::Error::other("Pi shutdown timed out; the subprocess was terminated"))??;
     if status.success() {
-        Ok(())
+        Ok(switch)
     } else {
         Err(io::Error::other(format!(
             "Pi did not shut down cleanly ({status})"
@@ -573,6 +643,7 @@ async fn deadline(pending: Option<&Deadline>) -> &'static str {
     match operation {
         "prompt" => "Still waiting for Pi to acknowledge the prompt; nothing was retried",
         "models" | "set_model" => "Still waiting for Pi to answer the model request",
+        "set_session_name" => "Still waiting for Pi to acknowledge the session name",
         _ => "Still waiting for Pi to report its state; no further prompt was sent",
     }
 }

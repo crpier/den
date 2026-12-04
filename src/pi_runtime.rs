@@ -80,8 +80,11 @@ impl PiRuntime {
             PiRequest::Send(text) => PiAction::Send(text),
             PiRequest::ListModels => PiAction::ListModels,
             PiRequest::SetModel(model) => PiAction::SetModel(model),
+            PiRequest::Name(name) => PiAction::Name(name),
+            PiRequest::Tools(key) => PiAction::Tools(key),
             PiRequest::Abort => PiAction::Abort,
             PiRequest::Close => PiAction::Close,
+            PiRequest::Switch(target) => PiAction::Switch(target),
             PiRequest::Quit => PiAction::Quit,
         };
         let Some(child) = &self.child else {
@@ -94,7 +97,7 @@ impl PiRuntime {
                 }
                 mpsc::error::TrySendError::Full(action) => PiEvent::DispatchFailed(action),
             };
-            workspace.finish_pi(PiUpdate {
+            let _ = workspace.finish_pi(PiUpdate {
                 generation: child.generation,
                 event: notice,
             });

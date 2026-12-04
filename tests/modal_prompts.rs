@@ -22,6 +22,30 @@ fn keys(w: &mut Workspace, sequence: &str) -> Option<Effect> {
 }
 
 #[test]
+fn at_colon_repeats_a_submitted_command_not_a_draft_or_restored_history() {
+    let mut w = Workspace::new(Document::from_text("keep"));
+    w.layout_panes(100, 30);
+    w.restore_command_history(vec!["close".into()]);
+    assert!(keys(&mut w, "@:").is_none());
+    assert_eq!(w.message, "No previous colon command");
+    assert!(keys(&mut w, ":split\n").is_none());
+    assert_eq!(w.pane_count(), 2);
+    assert!(w.take_shortcut_tip().is_some());
+    assert_eq!(w.take_command_history_delta(), ["split"]);
+
+    keys(&mut w, ":close\x03");
+    keys(&mut w, ":invalid\n\x03");
+    assert!(keys(&mut w, "2@:").is_none());
+    assert_eq!(w.message, "@: takes no count");
+    assert_eq!(w.pane_count(), 2);
+    assert!(keys(&mut w, "@:").is_none());
+    assert_eq!(w.pane_count(), 3);
+    assert!(w.prompt().is_none());
+    assert!(w.take_command_history_delta().is_empty());
+    assert_eq!(w.take_shortcut_tip(), None);
+}
+
+#[test]
 fn rejected_insert_or_change_cannot_submit_or_overwrite_a_stale_quit_draft() {
     for (command, cancel) in [("10001i", '\x1b'), ("2c6000w", '\x03')] {
         let mut w = Workspace::new(Document::from_text("abc"));
@@ -190,14 +214,23 @@ fn ambiguous_commands_need_a_choice_and_enter_never_accepts_a_completion() {
     keys(&mut w, ":pi");
     assert_eq!(
         w.prompt_suggestions().unwrap().rows,
-        ["piabort", "piclose", "pimodel", "piprompt", "pisessions"]
+        [
+            "piabort",
+            "piclose",
+            "pimodel",
+            "piname",
+            "piprompt",
+            "pisession",
+            "pisessions",
+            "pitools",
+        ]
     );
     assert!(w.handle(Input::Tab).is_none());
     assert_eq!(w.prompt().unwrap().text, "pi");
     w.handle(Input::Up);
     assert_eq!(w.prompt().unwrap().text, "pi");
     assert!(w.handle(Input::Tab).is_none());
-    assert_eq!(w.prompt().unwrap().text, "pisessions");
+    assert_eq!(w.prompt().unwrap().text, "pitools");
     keys(&mut w, "\x03:qu");
     assert!(w.handle(Input::Enter).is_none());
     assert!(!w.should_quit);

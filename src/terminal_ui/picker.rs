@@ -46,7 +46,7 @@ fn layout(area: Rect) -> Rect {
 pub(super) fn paint(frame: &mut Frame, area: Rect, picker: &mut Picker, theme: &Theme) -> Rect {
     let mut rect = layout(area);
     let shows_preview = picker.shows_preview();
-    if !shows_preview && !picker.is_keymaps() {
+    if !picker.uses_large_layout() {
         if rect.width > 64 {
             rect.x += (rect.width - 64) / 2;
             rect.width = 64;
@@ -562,6 +562,27 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
             PickerRowKind::CurrentChoice(current) => {
                 spans.push(Span::styled(if current { "* " } else { "  " }, muted));
                 matches.push(&mut spans, &safe_text(label), |_| Style::default());
+            }
+            PickerRowKind::PiSession {
+                named_title_bytes,
+                last_message_age,
+            } => {
+                let available = usize::from(area.width).saturating_sub(spans[0].width());
+                let age = last_message_age.filter(|age| age.len() + 10 <= available);
+                let label_budget = available.saturating_sub(age.map_or(0, |age| age.len() + 2));
+                let label = clipped(&safe_text(label), label_budget);
+                let named = Style::default().fg(theme.virtual_text.warn_foreground.into());
+                matches.push(&mut spans, &label, |at| {
+                    if named_title_bytes.is_some_and(|end| at < end) {
+                        named
+                    } else {
+                        Style::default()
+                    }
+                });
+                if let Some(age) = age {
+                    let padding = available.saturating_sub(display_width(&label, 0) + age.len());
+                    spans.push(Span::styled(format!("{}{age}", " ".repeat(padding)), muted));
+                }
             }
             PickerRowKind::Project => {
                 spans.push(Span::styled(

@@ -152,20 +152,22 @@ fn collect(root: &Path, home: Option<&Path>, cancel: &AtomicBool) -> io::Result<
     }
     files.sort_unstable_by(|a, b| b.cmp(a));
     let mut candidates = Vec::new();
+    let now = SystemTime::now();
     for (_, path) in files.into_iter().take(MAX_SESSIONS) {
         check()?;
-        if let Ok(Some(label)) = session_label(&path, home) {
-            candidates.push(Candidate {
-                label,
-                target: Target::PiSession(path),
-            });
+        if let Ok(Some(candidate)) = session_candidate(path, home, now) {
+            candidates.push(candidate);
         }
     }
     Ok(candidates.into())
 }
 
-fn session_label(path: &Path, home: Option<&Path>) -> io::Result<Option<String>> {
-    let mut file = crate::state_file::open_regular(fs::OpenOptions::new().read(true), path)?;
+fn session_candidate(
+    path: PathBuf,
+    home: Option<&Path>,
+    now: SystemTime,
+) -> io::Result<Option<Candidate>> {
+    let mut file = crate::state_file::open_regular(fs::OpenOptions::new().read(true), &path)?;
     let length = file.metadata()?.len();
     let mut start = Vec::new();
     (&mut file)
@@ -187,7 +189,9 @@ fn session_label(path: &Path, home: Option<&Path>) -> io::Result<Option<String>>
     }
     let mut name = None;
     let mut prompt = None;
+    let mut last_message = None;
     for entry in entries.filter_map(parse) {
+        note_message(&entry, &mut last_message);
         if let Some(title) = session_name(&entry) {
             name = Some(title);
         }
@@ -207,14 +211,20 @@ fn session_label(path: &Path, home: Option<&Path>) -> io::Result<Option<String>>
         file.seek(SeekFrom::Start(offset - 1))?;
         let mut tail = Vec::new();
         file.take(SAMPLE_BYTES as u64 + 1).read_to_end(&mut tail)?;
+        // Only report a last-message time from the tail on long sessions.
+        // Head timestamps could predate unsampled messages in the middle.
+        last_message = None;
         // Drop the partial first record (or its separating newline).
         for entry in complete_lines(&tail).skip(1).filter_map(parse) {
+            note_message(&entry, &mut last_message);
             if let Some(title) = session_name(&entry) {
                 name = Some(title);
             }
         }
     }
-    let title = name.or(prompt).unwrap_or_else(|| {
+    let named_title_bytes = name.as_ref().map(String::len);
+    let mut opening_prompt = prompt;
+    let title = name.or_else(|| opening_prompt.take()).unwrap_or_else(|| {
         compact(
             path.file_stem()
                 .and_then(|part| part.to_str())
@@ -224,7 +234,40 @@ fn session_label(path: &Path, home: Option<&Path>) -> io::Result<Option<String>>
     });
     let cwd = crate::project_path::display(working, None, home);
     let cwd = compact(&cwd).unwrap_or_default();
-    Ok(Some(format!("{title}  ·  {cwd}")))
+    Ok(Some(Candidate {
+        label: format!("{title}  ·  {cwd}"),
+        target: Target::PiSession {
+            path,
+            named_title_bytes,
+            last_message_age: last_message.map(|timestamp| age(timestamp, now)),
+            opening_prompt,
+        },
+    }))
+}
+
+fn note_message(entry: &Value, last: &mut Option<u64>) {
+    if entry["type"] == "message"
+        && matches!(
+            entry["message"]["role"].as_str(),
+            Some("user" | "assistant")
+        )
+    {
+        *last = entry["message"]["timestamp"].as_u64();
+    }
+}
+
+fn age(milliseconds: u64, now: SystemTime) -> String {
+    let elapsed = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(Duration::from_millis(milliseconds))
+        .as_secs();
+    match elapsed {
+        0..60 => "<1m".into(),
+        60..3600 => format!("{}m", elapsed / 60),
+        3600..86400 => format!("{}h", elapsed / 3600),
+        _ => format!("{}d", elapsed / 86400),
+    }
 }
 
 fn complete_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -258,6 +301,38 @@ fn compact(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn age_comes_from_the_last_conversation_message_not_a_rename_or_tool_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fixture.jsonl");
+        fs::write(&path, concat!(
+            "{\"type\":\"session\",\"id\":\"fixture\",\"cwd\":\"/project\"}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Original prompt\",\"timestamp\":1000}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"timestamp\":120000}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"timestamp\":580000}}\n",
+            "{\"type\":\"session_info\",\"name\":\"Named session\"}\n"
+        )).unwrap();
+        let session = session_candidate(
+            path,
+            None,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(600),
+        )
+        .unwrap()
+        .unwrap();
+        let Target::PiSession {
+            named_title_bytes,
+            last_message_age,
+            opening_prompt,
+            ..
+        } = session.target
+        else {
+            panic!("expected a session row");
+        };
+        assert_eq!(named_title_bytes, Some("Named session".len()));
+        assert_eq!(last_message_age.as_deref(), Some("8m"));
+        assert_eq!(opening_prompt.as_deref(), Some("Original prompt"));
+    }
 
     #[test]
     fn settings_resolve_session_storage_in_pi_precedence() {
@@ -305,7 +380,9 @@ mod tests {
         let rows = collect(root, Some(Path::new("/home/user")), &AtomicBool::new(false)).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].label, "Renamed conversation  ·  ~/my project");
-        assert!(matches!(&rows[0].target, Target::PiSession(path) if path == &latest));
+        assert!(
+            matches!(&rows[0].target, Target::PiSession { path, named_title_bytes: Some(20), last_message_age: None, .. } if path == &latest)
+        );
         assert_eq!(rows[1].label, "First question  ·  ~/my project");
         assert!(collect(root, None, &AtomicBool::new(true)).is_err());
     }

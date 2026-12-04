@@ -207,7 +207,7 @@ impl DiffViewer {
             tree_top: 0,
             tree_half_page: None,
             tree_query: None,
-            tree_focus: options.tree && options.all,
+            tree_focus: false,
             hunk: 0,
             offset: 0,
             horizontal: 0,
@@ -1431,7 +1431,7 @@ impl Workspace {
             Command::OpenPrompt {
                 prefix: '/' | '?', ..
             } if tree_focus => return None,
-            Command::OpenPrompt { prefix: ':', .. } => return None,
+            Command::OpenPrompt { prefix: ':', .. } | Command::RepeatEx => return None,
             Command::Move(_)
             | Command::RepeatSearch { .. }
             | Command::ScrollPage { .. }

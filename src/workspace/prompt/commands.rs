@@ -1,5 +1,5 @@
 //! Prompt recall and registered command-name completion.
-use crate::editing::usage::EX_NAMES;
+use crate::editing::{Command, usage::EX_NAMES};
 
 use super::SearchMode;
 use std::collections::VecDeque;
@@ -14,6 +14,7 @@ pub(super) struct History(VecDeque<String>);
 pub(in crate::workspace) struct PromptHistories {
     pub(super) commands: History,
     pub(super) submitted_commands: History,
+    pub(super) last_ex: Option<Command>,
     pub(super) local: [History; SearchMode::COUNT],
     pub(super) tree: History,
     pub(super) project: History,

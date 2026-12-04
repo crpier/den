@@ -456,6 +456,7 @@ impl Workspace {
             | ShowCwd
             | RecordMacro(_)
             | PlayMacro { .. }
+            | RepeatEx
             | CopyClipboard
             | CopyLink
             | PickDocuments

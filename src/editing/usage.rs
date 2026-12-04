@@ -30,8 +30,11 @@ pub(crate) const EX_NAMES: &[&str] = &[
     "nestforkquote",
     "pi",
     "piprompt",
+    "pitools",
     "pimodel",
     "pisessions",
+    "pisession",
+    "piname",
     "piabort",
     "piclose",
     "gitdiff",
@@ -118,7 +121,7 @@ impl Modal {
         let reset = matches!(input, Input::Escape | Input::Control('c' | 's'));
         if reset
             || self.pending_leader
-                && input != Input::Char('y')
+                && !matches!(input, Input::Char('y' | 'p'))
                 && !(self.mode == Mode::Normal && matches!(input, Input::Char('b' | 'm')))
         {
             keys.clear();

@@ -79,7 +79,7 @@ impl Destination {
             | Target::Project(_)
             | Target::PiModel { .. }
             | Target::Nest { .. }
-            | Target::PiSession(_)
+            | Target::PiSession { .. }
             | Target::MarkdownHeading { .. } => return None,
         };
         let code = matches!(target, Target::Lookup(hit) if hit.symbol.is_none());

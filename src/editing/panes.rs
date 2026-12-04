@@ -151,7 +151,9 @@ pub enum PiCommand {
     Open(Option<String>),
     Prompt,
     Sessions,
+    Name(String),
     Model,
+    Tools,
     Abort,
     Close,
     Annotate,
@@ -246,7 +248,11 @@ impl PaneCommand {
             }
             "piprompt" if arg.is_empty() => return Some(Self::Pi(PiCommand::Prompt)),
             "pimodel" if arg.is_empty() => return Some(Self::Pi(PiCommand::Model)),
-            "pisessions" if arg.is_empty() => return Some(Self::Pi(PiCommand::Sessions)),
+            "pitools" if arg.is_empty() => return Some(Self::Pi(PiCommand::Tools)),
+            "pisessions" | "pisession" if arg.is_empty() => {
+                return Some(Self::Pi(PiCommand::Sessions));
+            }
+            "piname" => return Some(Self::Pi(PiCommand::Name(arg.into()))),
             "piabort" if arg.is_empty() => return Some(Self::Pi(PiCommand::Abort)),
             "piclose" if arg.is_empty() => return Some(Self::Pi(PiCommand::Close)),
             "gitdiffrefresh" if arg.is_empty() => return Some(Self::RefreshDiffList),

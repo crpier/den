@@ -36,9 +36,6 @@ impl Workspace {
                 {
                     Some("Tip: Space E opens Explorer here")
                 }
-                Command::Pane(PaneCommand::Pi(PiCommand::Prompt)) if self.document.is_pi() => {
-                    Some("Tip: Enter in the Pi transcript focuses the draft")
-                }
                 command => ex_shortcut(command),
             }
         } else {
@@ -153,6 +150,13 @@ fn ex_shortcut(command: &Command) -> Option<&'static str> {
             tree: true,
             columns: DiffColumns::Auto,
         })) => "Tip: Space gd opens repository changes",
+        Pane(Pi(PiCommand::Open(None))) => "Tip: Space pp starts Pi or focuses its prompt",
+        Pane(Pi(PiCommand::Prompt)) => "Tip: Space pi starts editing the Pi draft",
+        Pane(Pi(PiCommand::Tools)) => "Tip: Space pt cycles Pi tool display",
+        Pane(Pi(PiCommand::Model)) => "Tip: Space pm chooses the Pi model",
+        Pane(Pi(PiCommand::Sessions)) => "Tip: Space ps finds saved Pi sessions",
+        Pane(Pi(PiCommand::Abort)) => "Tip: Space pa in Normal mode aborts the Pi turn",
+        Pane(Pi(PiCommand::Close)) => "Tip: Space pc closes the Pi session",
         _ => return None,
     })
 }
@@ -181,6 +185,14 @@ mod tests {
             ("bprevious", &[Char('['), Char('b')]),
             ("render", &[Char(' '), Char('m')]),
             ("gitdiffall", &[Char(' '), Char('g'), Char('d')]),
+            ("pi", &[Char(' '), Char('p'), Char('p')]),
+            ("piprompt", &[Char(' '), Char('p'), Char('i')]),
+            ("pitools", &[Char(' '), Char('p'), Char('t')]),
+            ("pimodel", &[Char(' '), Char('p'), Char('m')]),
+            ("pisessions", &[Char(' '), Char('p'), Char('s')]),
+            ("pisession", &[Char(' '), Char('p'), Char('s')]),
+            ("piabort", &[Char(' '), Char('p'), Char('a')]),
+            ("piclose", &[Char(' '), Char('p'), Char('c')]),
         ];
         for (text, keys) in pairs {
             let mut prompt = Modal::default();
@@ -211,6 +223,7 @@ mod tests {
             "bd!",
             "term",
             "pi abc123",
+            "piname test session",
         ] {
             assert_eq!(
                 ex_shortcut(&prompt.parse_prompt(text).unwrap()),

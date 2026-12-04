@@ -189,7 +189,7 @@ impl Workspace {
             | Target::Project(_)
             | Target::PiModel { .. }
             | Target::Nest { .. }
-            | Target::PiSession(_)
+            | Target::PiSession { .. }
             | Target::MarkdownHeading { .. } => return None,
         })
     }

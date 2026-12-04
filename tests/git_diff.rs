@@ -445,6 +445,28 @@ async fn repo_tree_matches_unstaged_scope_and_directional_focus_selects_in_place
 }
 
 #[tokio::test]
+async fn gitdiffall_opens_with_the_working_file_focused_and_changes_visible() {
+    for options in [":gitdiffall\n", ":gitdiffall --here\n"] {
+        let (_dir, root) = fixture();
+        let current = root.join("src/price.txt");
+        fs::write(&current, "working change\n").unwrap();
+        fs::write(root.join("another.txt"), "another\n").unwrap();
+        let mut w = Workspace::open(&current).unwrap();
+        diff(&mut w, options).await;
+        let (screen, caret) = frame_with_cursor(&mut w, 139, 20);
+        assert!(screen.contains("Changes") && screen.contains("another.txt"));
+        assert!(caret.x > 34, "the caret belongs in the comparison");
+        assert_eq!(w.document.path(), Some(current.as_path()));
+        keys(&mut w, "0i!\x1b");
+        assert_eq!(w.document.snapshot().to_string(), "!working change\n");
+        w.handle(Input::Control('h'));
+        assert!(frame_with_cursor(&mut w, 139, 20).1.x < 34);
+        w.handle(Input::Control('l'));
+        assert!(frame_with_cursor(&mut w, 139, 20).1.x > 34);
+    }
+}
+
+#[tokio::test]
 async fn changes_tree_keys_do_not_act_on_the_comparison_buffer() {
     let (_dir, root) = fixture();
     let current = root.join("src/price.txt");
@@ -453,6 +475,7 @@ async fn changes_tree_keys_do_not_act_on_the_comparison_buffer() {
     let mut w = Workspace::open(&current).unwrap();
     diff(&mut w, ":gitdiffall --here\n").await;
     frame(&mut w, 139, 20);
+    w.handle(Input::Control('h'));
     let check = |w: &mut Workspace, name: &str| {
         let (screen, caret) = frame_with_cursor(w, 139, 20);
         assert!(caret.x < 34);
@@ -477,6 +500,8 @@ async fn changes_tree_counts_and_page_sizes_move_only_its_caret() {
     }
     let mut w = Workspace::open(&root.join("row-01.txt")).unwrap();
     diff(&mut w, ":gitdiffall\n").await;
+    w.layout_panes(139, 12);
+    w.handle(Input::Control('h'));
     let check = |w: &mut Workspace, row: usize| {
         let (screen, caret) = frame_with_cursor(w, 139, 12);
         assert!(caret.x < 34);
@@ -515,6 +540,8 @@ async fn changes_tree_enter_cannot_land_after_the_rows_are_hidden() {
     let mut w = Workspace::open(&current).unwrap();
     keys(&mut w, "i!\x1b");
     diff(&mut w, ":gitdiffall --here\n").await;
+    w.layout_panes(139, 18);
+    w.handle(Input::Control('h'));
     for (width, height) in [(23, 18), (139, 1)] {
         w.layout_panes(139, 18);
         keys(&mut w, "gg");
@@ -539,9 +566,7 @@ async fn changes_tree_reload_rescans_without_switching_the_comparison() {
         let mut w = Workspace::open(&current).unwrap();
         diff(&mut w, options).await;
         frame(&mut w, 139, 20);
-        if options.contains("--tree") {
-            w.handle(Input::Control('h'));
-        }
+        w.handle(Input::Control('h'));
         keys(&mut w, "/another\n");
         let (screen, caret) = frame_with_cursor(&mut w, 139, 20);
         assert!(
@@ -824,6 +849,7 @@ async fn gitdiffrefresh_preserves_sidebar_focus_and_reports_failure_without_repl
     let mut w = Workspace::open(&compared).unwrap();
     diff(&mut w, ":gitdiffall\n").await;
     frame(&mut w, 139, 20);
+    w.handle(Input::Control('h'));
     keys(&mut w, "G");
     fs::write(root.join("a-new.txt"), "another file\n").unwrap();
     diff(&mut w, ":gitdiffrefresh\n").await;
@@ -1259,10 +1285,14 @@ async fn command_prompt_from_quickfix_cannot_edit_or_close_the_diff_behind_it() 
     assert!(frame(&mut w, 140, 24).contains("CHANGES"));
     w.handle(Input::Control('q'));
     assert!(frame(&mut w, 140, 24).contains("[Quickfix List]"));
+    assert!(keys(&mut w, "@:").is_none()); // Repeating :gitdiff cannot bypass Quickfix focus.
+    assert!(w.message.contains("Focus an editor"));
     assert!(matches!(
         keys(&mut w, ":health\n"),
         Some(Effect::ToolHealth(_))
     ));
+    w.handle(Input::Escape);
+    assert!(matches!(keys(&mut w, "@:"), Some(Effect::ToolHealth(_))));
     w.handle(Input::Escape);
     for command in [":e!\n", ":bd!\n", ":w\n"] {
         assert!(keys(&mut w, command).is_none());

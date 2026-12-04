@@ -121,6 +121,7 @@ impl Macros {
             | Command::Message(_)
             | Command::RecordMacro(_)
             | Command::OpenPrompt { .. }
+            | Command::RepeatEx
             | Command::GrepWord
             | Command::LiveGrep { .. }
             | Command::PickRecentFiles
