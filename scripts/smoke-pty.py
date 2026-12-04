@@ -211,8 +211,11 @@ with tempfile.TemporaryDirectory(prefix="den-close-choice-burst-") as directory:
         session.send(b"ddx", drain=False)
         session.drain(0.2)
         # Two Cancel keys in one write still cancel once; the suffix cannot
-        # reach the editor when the confirmation disappears.
+        # reach the editor when the confirmation disappears. Wait for the
+        # editor caret to return before the next, intentional command.
+        canceled = len(session.output)
         session.send(b"\x1b[27u\x1b[27uddQ")
+        session.wait_for(b"\x1b[?25h", since=canceled)
         session.send(b":w\r")
         session.wait_until(lambda: two.read_text() == "UNSAVED TWO_KEEP\nZEBRA_READY\n",
                            "save the active buffer before switching")
