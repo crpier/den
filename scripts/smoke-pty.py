@@ -536,9 +536,9 @@ with tempfile.TemporaryDirectory(prefix="den-smoke-") as directory:
         session.output = b""
         session.send(b"bar")
         session.wait_for(b"match.txt:2:3")
-        session.output = b""
+        landed = len(session.output)
         session.send(b"\r")
-        session.wait_for(b"match.txt")
+        session.wait_for(b" NORMAL  match.txt", since=landed)
         session.send(b"rX:wq\r")
         session.finish()
         assert hit.read_text() == "preview_before\n  X.b bar\npreview_after\n"
@@ -559,7 +559,10 @@ with tempfile.TemporaryDirectory(prefix="den-smoke-") as directory:
         session.output = b""
         session.send(b"\x15X[.]b bar$")
         session.wait_for(b"match.txt:2")
+        landed = len(session.output)
         session.send(b"\r")
+        # The selected row is visible before the open handoff has drained.
+        session.wait_for(b" NORMAL  match.txt", since=landed)
         session.send(b"rY:wq\r")
         session.finish()
         assert hit.read_text() == "preview_before\n  Y.b bar\npreview_after\n"
