@@ -9,6 +9,8 @@ use crate::{
     workspace::{Effect, PiAction, PiRequest, PiUpdate, Workspace, pi::run_child},
 };
 
+mod display;
+
 fn keys(workspace: &mut Workspace, sequence: &str) -> Option<Effect> {
     let mut effect = None;
     for key in sequence.chars() {

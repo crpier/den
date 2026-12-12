@@ -245,6 +245,104 @@ fn write_read_edit_and_generic_output_have_literal_content_and_semantic_accents(
 }
 
 #[test]
+fn closed_live_summary_keeps_meaningful_rows_and_omits_empty_reply_stops() {
+    let mut t = Transcript::default();
+    send(&mut t, json!({"role":"user", "content":"Check both files"}));
+    for (id, failed) in [("ok", false), ("missing", true)] {
+        send(
+            &mut t,
+            json!({"role":"assistant", "content":[
+                {"type":"text", "text":" \n "},
+                {"type":"toolCall", "id":id, "name":"read", "arguments":{"path":id}}
+            ]}),
+        );
+        send(
+            &mut t,
+            json!({"role":"toolResult", "toolName":"read", "toolCallId":id, "isError":failed, "content":"Recorded text"}),
+        );
+    }
+    send(
+        &mut t,
+        json!({"role":"assistant", "errorMessage":"Retrying the answer"}),
+    );
+    send(
+        &mut t,
+        json!({"role":"assistant", "content":[
+            {"type":"thinking", "thinking":"Checking the details"},
+            {"type":"text", "text":"One file exists."}
+        ]}),
+    );
+    t.turn_stats(None, "*Turn metrics*".into());
+    let collapsed = t.render(false).unwrap();
+    let replies = |doc: &Document| {
+        doc.rendered_markdown()
+            .unwrap()
+            .pi_entries
+            .iter()
+            .filter(|entry| entry.kind == PiEntryKind::Assistant)
+            .map(|entry| entry.key)
+            .collect::<Vec<_>>()
+    };
+    let ordinary_replies = replies(&collapsed);
+    assert_eq!(ordinary_replies.len(), 4);
+
+    t.change_tools(None);
+    let doc = t.render(false).unwrap();
+    let snapshot = doc.snapshot().to_string();
+    let expected_rows = [
+        "▸ Tools · 2 reads · 1 failure",
+        "Pi error\nRetrying the answer",
+        "━━ Pi",
+        "▸ Pi thinking",
+        "One file exists.",
+        "Turn metrics",
+    ];
+    let offsets = expected_rows.map(|row| snapshot.find(row).unwrap());
+    assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(snapshot.matches("━━ Pi").count(), 1);
+    assert_eq!(replies(&doc), ordinary_replies[3..]);
+    let reader = doc.rendered_markdown().unwrap();
+    for &key in &ordinary_replies[..3] {
+        assert_eq!(reader.pi_summary_for_hidden_message(key), Some(offsets[0]));
+    }
+    let summary = entry(&doc, PiEntryKind::Tool);
+    assert_eq!(entry(&doc, PiEntryKind::Error), summary);
+    t.toggle_thinking();
+    assert!(text(&t).contains("▾ Pi thinking\n\nChecking the details"));
+    assert_eq!(replies(&t.render(false).unwrap()), ordinary_replies[3..]);
+
+    t.change_tools(Some(summary));
+    let doc = t.render(false).unwrap();
+    let snapshot = doc.snapshot().to_string();
+    assert!(snapshot.contains("▾ Tools · 2 reads · 1 failure"));
+    assert!(snapshot.contains("▸ Read ok · finished"));
+    assert!(snapshot.contains("▸ Read missing · error"));
+    assert_eq!(replies(&doc), ordinary_replies);
+    let stops: Vec<_> = doc
+        .rendered_markdown()
+        .unwrap()
+        .pi_entries
+        .iter()
+        .filter(|entry| entry.kind == PiEntryKind::Tool)
+        .map(|entry| entry.key)
+        .collect();
+    assert_eq!(stops.len(), 2);
+    assert!(!stops.contains(&summary));
+
+    send(&mut t, json!({"role":"user", "content":"Read one more"}));
+    t.observe(&json!({"type":"message_start", "message":{"role":"assistant", "content":[]}}));
+    t.observe(&json!({"type":"tool_execution_start", "toolName":"read", "toolCallId":"running", "args":{"path":"another.txt"}}));
+    let streaming = t.render(true).unwrap();
+    assert!(
+        streaming
+            .snapshot()
+            .to_string()
+            .contains("▸ Tools · 1 read · 1 running")
+    );
+    assert_eq!(replies(&streaming), ordinary_replies);
+}
+
+#[test]
 fn a_closed_turn_summary_still_has_an_error_stop() {
     let mut t = Transcript::default();
     send(
@@ -369,11 +467,16 @@ fn live_thinking_has_its_own_fold_and_keeps_the_reply_and_continuation_keys() {
 #[test]
 fn compaction_is_folded_and_only_reports_counts_that_pi_supplied() {
     let mut t = Transcript::default();
-    t.observe(&json!({"type":"compaction_end", "aborted":true}));
-    assert!(!text(&t).contains("Compaction"));
-    t.observe(&json!({"type":"compaction_end", "aborted":false, "errorMessage":"provider rejected compaction"}));
+    t.compaction_failed("provider rejected compaction");
     let doc = t.render(false).unwrap();
-    assert!(doc.snapshot().to_string().contains("Compaction failed"));
+    let snapshot = doc.snapshot().to_string();
+    assert_eq!(
+        snapshot
+            .matches("Compaction: provider rejected compaction")
+            .count(),
+        1
+    );
+    assert!(!snapshot.contains("Compaction failed"));
     assert!(folds(&doc).next().is_none());
     assert_ne!(entry(&doc, PiEntryKind::Error), 0);
     t.observe(&json!({"type":"compaction_end", "result":{"tokensBefore":44100, "estimatedTokensAfter":8200, "summary":"Prior work summary"}}));

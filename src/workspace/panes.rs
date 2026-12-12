@@ -41,6 +41,7 @@ pub(super) mod refactor;
 
 pub use layout::{PaneArea, PaneId};
 use layout::{Tree, neighbor};
+use open_item::Placement;
 pub type DocumentId = usize;
 const MAX_PANES: usize = 32;
 
@@ -610,13 +611,18 @@ impl Workspace {
     pub(super) fn record_jump(&mut self, origin: Location) {
         // A comparison can retire its placeholder on departure. Neither a
         // retired placeholder nor one still behind a viewer is a text landing.
-        if matches!(origin, Location::Loaded { document, .. }
-            if self.diff_placeholder(document) || self.document_by_id(document).is_none())
-        {
+        if !self.is_jump_landing(&origin) {
             return;
         }
         if self.current_location() != origin {
             self.panes.jumps.record(self.panes.active, origin);
+        }
+    }
+
+    fn is_jump_landing(&self, location: &Location) -> bool {
+        match *location {
+            Location::Loaded { document, .. } => self.reusable_item(document).is_ok(),
+            Location::Saved { .. } => true,
         }
     }
 
@@ -678,18 +684,26 @@ impl Workspace {
         if self.modal.mode() != Mode::Normal || self.panes.opening.is_some() {
             return None;
         }
-        let Some(travel) =
-            self.panes
-                .jumps
-                .plan(self.panes.active, self.current_location(), backward, count)
-        else {
-            self.message = if backward {
-                "No older jump"
-            } else {
-                "No newer jump"
+        let current = self.current_location();
+        let current = self.is_jump_landing(&current).then_some(current);
+        let travel = loop {
+            let Some(travel) =
+                self.panes
+                    .jumps
+                    .plan(self.panes.active, current.as_ref(), backward, count)
+            else {
+                self.message = if backward {
+                    "No older jump"
+                } else {
+                    "No newer jump"
+                }
+                .into();
+                return None;
+            };
+            if self.is_jump_landing(&travel.target) {
+                break travel;
             }
-            .into();
-            return None;
+            self.panes.jumps.forget(self.panes.active, &travel);
         };
         match travel.target {
             Location::Loaded { document, .. } => {
@@ -1137,7 +1151,7 @@ impl Workspace {
 
     fn unload_buffer(&mut self) {
         let closed = self.panes.document;
-        self.unload_buffer_in_active_tab(closed);
+        self.unload_buffer_in_active_tab(closed, None);
         if !self.panes.tabs.open_elsewhere(closed) {
             self.drop_parked_buffer(closed);
         }
@@ -1149,21 +1163,21 @@ impl Workspace {
             self.picker = None;
             self.modal.leave_insert();
         }
-        self.unload_buffer_in_active_tab(closed);
-        self.unload_buffer_in_parked_tabs(closed);
+        self.unload_buffer_in_active_tab(closed, None);
+        self.unload_buffer_in_parked_tabs(closed, None);
         self.drop_parked_buffer(closed);
     }
 
-    fn unload_buffer_in_active_tab(&mut self, closed: DocumentId) {
+    fn unload_buffer_in_active_tab(&mut self, closed: DocumentId, replacement: Option<DocumentId>) {
         if !self.panes.recent.contains(&closed) {
             return;
         }
         let windows = self.panes.ids();
         let recent = self.panes.recent.clone();
-        if let Some(scratch) = self.replace_buffer_in_windows(closed, &windows, &recent)
-            && !self.panes.recent.contains(&scratch)
+        if let Some(added) = self.replace_buffer_in_windows(closed, &windows, &recent, replacement)
+            && !self.panes.recent.contains(&added)
         {
-            self.panes.recent.push(scratch);
+            self.panes.recent.push(added);
         }
         self.panes.recent.retain(|&id| id != closed);
         self.forget_markdown_positions(closed, &windows);
@@ -1175,13 +1189,14 @@ impl Workspace {
             .retain(|&(pane, id), _| id != buffer || !windows.contains(&pane));
     }
 
-    /// Replace a closed buffer wherever it is shown in this tab. Return a new
-    /// scratch only when the tab has no remaining buffer to display.
+    /// Replace a closed buffer wherever it is shown in this tab. Return its
+    /// replacement if that buffer must be added to the tab.
     fn replace_buffer_in_windows(
         &mut self,
         closed: DocumentId,
         windows: &[PaneId],
         recent: &[DocumentId],
+        replacement: Option<DocumentId>,
     ) -> Option<DocumentId> {
         let mut windows_showing_closed = windows
             .iter()
@@ -1191,25 +1206,16 @@ impl Workspace {
         self.panes
             .alternate
             .retain(|window, id| *id != closed || !windows.contains(window));
-        if windows_showing_closed.is_empty() {
-            return None;
-        }
-        let existing = recent
-            .iter()
-            .rev()
-            .copied()
-            .find(|&id| id != closed && !self.diff_placeholder(id));
-        let fallback = existing.unwrap_or_else(|| self.insert_scratch_buffer());
+        let mut added = None;
         // Rebind parked windows first, while the focused view still holds its own position.
         windows_showing_closed.sort_by_key(|&window| window == self.panes.active);
         for window in windows_showing_closed {
-            let id = self
-                .panes
-                .alternate
-                .get(&window)
-                .copied()
-                .filter(|&id| recent.contains(&id) && !self.diff_placeholder(id))
-                .unwrap_or(fallback);
+            let id = replacement
+                .or_else(|| self.window_replacement(window, recent, closed))
+                .unwrap_or_else(|| *added.get_or_insert_with(|| self.insert_scratch_buffer()));
+            if !recent.contains(&id) {
+                added = Some(id);
+            }
             if window == self.panes.active {
                 self.show_document(id, None);
                 self.panes.alternate.remove(&window);
@@ -1235,7 +1241,7 @@ impl Workspace {
                     .insert(window, ParkedPane { document: id, view });
             }
         }
-        existing.is_none().then_some(fallback)
+        added
     }
 
     fn retire_startup_scratch(&mut self) {
@@ -1244,7 +1250,6 @@ impl Workspace {
         };
         if self.panes.document != id && self.can_retire_startup_scratch(id) {
             self.panes.recent.retain(|&other| other != id);
-            self.panes.alternate.retain(|_, other| *other != id);
             self.drop_parked_buffer(id);
         }
     }
@@ -1262,6 +1267,7 @@ impl Workspace {
     }
 
     fn drop_parked_buffer(&mut self, closed: DocumentId) {
+        self.panes.alternate.retain(|_, id| *id != closed);
         self.panes
             .alternate_positions
             .retain(|_, (id, _)| *id != closed);
@@ -1343,6 +1349,7 @@ impl Workspace {
             .clone()
             .without(id)
             .expect("focused pane remains");
+        self.retire_unplaced_item(removed.document);
         self.retire_startup_scratch();
     }
 
@@ -1446,7 +1453,7 @@ impl Workspace {
                 self.panes.rejected_navigation = true;
             }
             PaneCommand::Split(axis) => {
-                if self.diff_placeholder(self.active_document_id()) {
+                if self.reusable_item(self.active_document_id()).is_err() {
                     self.message = "Comparison is read-only".into();
                     self.panes.rejected_navigation = true;
                 } else if let Some(tree) = self.panes.split_tree(axis) {
@@ -1532,7 +1539,7 @@ impl Workspace {
                 let ids: Vec<_> = self
                     .open_buffers()
                     .map(|(id, _)| id)
-                    .filter(|&id| id == active || !self.diff_placeholder(id))
+                    .filter(|&id| id == active || self.reusable_item(id).is_ok())
                     .collect();
                 let at = ids.partition_point(|&id| id < active);
                 let steps = count % ids.len();
@@ -1544,9 +1551,11 @@ impl Workspace {
                 self.switch_window_buffer(ids[next]);
             }
             PaneCommand::AlternateDocument => {
-                if let Some(&id) = self.panes.alternate.get(&self.active_pane())
-                    && self.document_by_id(id).is_some()
-                {
+                if let Some(id) = self.window_alternate(
+                    self.active_pane(),
+                    &self.panes.recent,
+                    self.active_document_id(),
+                ) {
                     self.switch_window_buffer(id);
                 } else {
                     self.message = "No alternate buffer".into();
@@ -2037,23 +2046,28 @@ impl Workspace {
                 None
             }
             Target::Document { id, .. } => {
-                if self.document_by_id(*id).is_none() {
-                    self.message = "This buffer is no longer open".into();
-                    return None;
-                }
-                if self.diff_placeholder(*id) {
-                    if split.is_some() {
-                        self.message = "Cannot split a Git comparison; press Enter to focus it".into();
-                    } else if self.focus_buffer_window(*id) {
-                        self.message.clear();
-                    } else {
-                        self.message = "Git comparison has no window; reopen with :gitdiff".into();
-                    }
-                } else {
-                    self.land_document(OpenResult::Existing(*id), split, OpenIntent::Existing);
-                }
+                self.place_selected_buffer(*id, split);
                 None
             }
+        }
+    }
+
+    fn place_selected_buffer(&mut self, id: DocumentId, split: Option<Axis>) {
+        match self.item_placement(id) {
+            Some(Placement::Reusable) => {
+                self.land_document(OpenResult::Existing(id), split, OpenIntent::Existing);
+            }
+            Some(Placement::ExistingWindowOnly) if split.is_some() => {
+                self.message = "Cannot split a Git comparison; press Enter to focus it".into();
+            }
+            Some(Placement::ExistingWindowOnly) => {
+                self.message = self
+                    .focus_open_item_window(id)
+                    .err()
+                    .unwrap_or_default()
+                    .into();
+            }
+            None => self.message = "This buffer is no longer open".into(),
         }
     }
 
@@ -2189,10 +2203,7 @@ impl Workspace {
         {
             let current = self.lookup_origin();
             let valid = if let Some(generation) = pi_generation {
-                origin.same_view(current)
-                    && self
-                        .attached_pi_directory()
-                        .is_some_and(|(active, _)| active == generation)
+                origin.same_view(current) && self.attached_pi_generation() == Some(generation)
             } else {
                 origin == current
             };
@@ -2245,6 +2256,15 @@ impl Workspace {
                         *target = OpenResult::Existing(id);
                     }
                 }
+                // A buffered result can outlive an item. Validate the whole
+                // group before changing focus, closing the picker or registering a buffer.
+                if let Err(message) = std::iter::once(&document)
+                    .chain(&others)
+                    .try_for_each(|target| self.check_open_landing(target))
+                {
+                    self.message = message.into();
+                    return;
+                }
                 if let OpenIntent::Quickfix {
                     generation,
                     index,
@@ -2268,12 +2288,6 @@ impl Workspace {
                     }
                 }
                 if from_picker {
-                    if std::iter::once(&document).chain(&others).any(|item| {
-                        matches!(item, OpenResult::Existing(id) if self.document_by_id(*id).is_none())
-                    }) {
-                        self.message = "A selected buffer is no longer open".into();
-                        return;
-                    }
                     if let OpenIntent::Grep(hit) = &intent {
                         let target = match &document {
                             OpenResult::Existing(id) => self.document_by_id(*id),
@@ -2393,23 +2407,11 @@ impl Workspace {
 
     fn hide_terminal_buffer(&mut self) {
         let alternate = self
-            .panes
-            .alternate
-            .get(&self.active_pane())
-            .copied()
-            .filter(|&id| {
-                self.panes.recent.contains(&id)
-                    && id != self.active_document_id()
-                    && !self.diff_placeholder(id)
-            })
-            .or_else(|| {
-                self.panes
-                    .recent
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&id| id != self.active_document_id() && !self.diff_placeholder(id))
-            })
+            .window_replacement(
+                self.active_pane(),
+                &self.panes.recent,
+                self.active_document_id(),
+            )
             .unwrap_or_else(|| self.insert_scratch_buffer());
         self.show_document(alternate, None);
     }
@@ -2601,8 +2603,8 @@ impl Workspace {
     }
 
     fn land_document(&mut self, document: OpenResult, split: Option<Axis>, intent: OpenIntent) {
-        if matches!(&document, OpenResult::Existing(id) if self.diff_placeholder(*id)) {
-            self.message = "Git comparison can only open in its own window".into();
+        if let Err(message) = self.check_open_landing(&document) {
+            self.message = message.into();
             return;
         }
         if let OpenIntent::Quickfix {
@@ -2806,8 +2808,8 @@ impl Workspace {
 
     fn switch_window_buffer(&mut self, id: DocumentId) {
         if id != self.active_document_id() {
-            if self.diff_placeholder(id) {
-                self.message = "Git comparison can only open in its own window".into();
+            if let Err(message) = self.reusable_item(id) {
+                self.message = message.into();
                 self.panes.rejected_navigation = true;
                 return;
             }
@@ -2826,12 +2828,14 @@ impl Workspace {
         }
         self.install_window_buffer(id, tree);
         if changing_window {
-            self.retire_diff_placeholder(prior, id, pane);
+            self.retire_unplaced_item(prior);
         }
     }
 
     fn show_document_for_diff(&mut self, id: DocumentId) {
+        let prior = self.active_document_id();
         self.install_window_buffer(id, None);
+        self.retire_unplaced_item(prior);
     }
 
     fn markdown_position(&self, pane: PaneId, id: DocumentId) -> Option<Position> {

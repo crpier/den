@@ -172,6 +172,7 @@ impl TerminalSession {
         let now = Instant::now();
         let feedback = workspace.take_feedback();
         let tip = workspace.take_shortcut_tip();
+        let compaction = workspace.take_pi_compaction_toast();
         if workspace.search_prompt_feedback().is_some()
             && self
                 .toast
@@ -180,10 +181,13 @@ impl TerminalSession {
         {
             self.toast = None;
         }
-        let feedback = if workspace.search_prompt_feedback().is_none() {
-            feedback
-        } else {
+        let feedback = if workspace.search_prompt_feedback().is_some() {
             String::new()
+        } else if feedback.is_empty() {
+            // Compaction diagnostics have already been recorded by the workspace.
+            compaction.unwrap_or_default()
+        } else {
+            feedback
         };
         if let Some(toast) = toast::command_feedback(feedback, tip, now) {
             self.toast = Some(toast);

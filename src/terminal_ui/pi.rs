@@ -11,6 +11,8 @@ use unicode_segmentation::UnicodeSegmentation;
 #[cfg(test)]
 mod annotation_peek_tests;
 #[cfg(test)]
+mod progress_tests;
+#[cfg(test)]
 mod tests;
 
 pub(super) fn status_details(

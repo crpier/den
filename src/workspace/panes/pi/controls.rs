@@ -1,9 +1,6 @@
 use std::path::PathBuf;
 
-use crate::{
-    editing::{Command, Mode},
-    workspace::pi::{self, PiControl, PiModel, PiRequest, PiThinkingLevels},
-};
+use crate::workspace::pi::{self, PiControl, PiModel, PiRequest, PiThinkingLevels};
 
 use super::{
     DraftKey, Effect, MAX_HELD_DRAFTS, State, Workspace,
@@ -33,7 +30,6 @@ impl Workspace {
                 }
                 // Block submission or a second switch until Pi acknowledges this one.
                 self.pi.state = State::Switching;
-                self.message = "Starting a fresh Pi session…".into();
             }
             _ => {}
         }
@@ -84,12 +80,9 @@ impl Workspace {
             return;
         }
         if Some(self.active_document_id()) == self.pi.draft {
-            self.modal.cancel_pending();
-            if matches!(self.modal.mode(), Mode::Insert | Mode::Visual(_)) {
-                self.execute(Command::LeaveInsert);
-            }
+            self.leave_pi_view_editing();
         }
-        self.retire_pi_history();
+        self.retire_pi_session_views();
         self.clear_pi_question();
         self.pi.interaction = questions::Interaction::default();
         self.disconnect_pi_delivery();
@@ -109,6 +102,8 @@ impl Workspace {
                 notice = "Fresh Pi session; recover the old draft via :piqueue";
             }
         }
+        // Pi's new_session stays in the attached session's logical cwd, even
+        // before the new JSONL exists.
         self.pi.draft_key = None;
         self.pi.session_file = None;
         self.pi.session_id = None;

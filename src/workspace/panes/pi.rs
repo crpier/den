@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    MarkdownPosition, Position,
+    MarkdownPosition, PaneId, Position,
     agent_draft::{AgentChoice, Destination},
     position_after_render,
     tabs::TabId,
@@ -66,10 +66,11 @@ impl DraftKey {
 pub(in crate::workspace) struct Pi {
     generation: u64,
     state: State,
-    directory: PathBuf,
+    directory: Option<PathBuf>,
     transcript: Option<DocumentId>,
     cached: Option<Box<Document>>,
     tab: Option<TabId>,
+    reading_pane: Option<PaneId>,
     interaction: questions::Interaction,
     commands: commands::Catalog,
     annotation: Option<Box<annotations::AnnotationOverlay>>,
@@ -281,10 +282,11 @@ impl Workspace {
         let directory = self.pi_directory()?;
         match (attached, session) {
             (true, Some(session)) => {
-                self.focus_pi_draft();
+                if self.is_pi_tab() {
+                    self.focus_pi_draft();
+                }
                 self.pi.switch_draft = Some(self.pi_draft_value());
                 self.pi.state = State::Switching;
-                self.message = "Switching Pi sessions…".into();
                 Some(Effect::Pi(PiRequest::Switch(PiResume {
                     directory,
                     session,
@@ -309,14 +311,19 @@ impl Workspace {
         };
         self.pi.cached = Some(Box::new(document));
         self.pi.reset_transcript = true;
-        if focus && !self.show_pi_transcript() {
-            self.pi.cached = None;
-            return None;
+        if focus {
+            if !self.show_pi_transcript() {
+                self.pi.cached = None;
+                return None;
+            }
+        } else {
+            self.flush_pi_view();
         }
         self.pi.generation = self.pi.generation.wrapping_add(1);
         self.pi.selection_epoch = self.pi.selection_epoch.wrapping_add(1);
         self.pi.state = State::Starting;
-        self.pi.directory.clone_from(&directory);
+        // On resume Pi resolves IDs and uses the saved cwd, not the spawn cwd.
+        self.pi.directory = session.is_none().then(|| directory.clone());
         if let Some(key) = self.pi.draft_key.take()
             && self.has_pi_draft()
         {
@@ -328,6 +335,9 @@ impl Workspace {
         self.pi.session_file = None;
         self.pi.submitted = false;
         // Never allow undo to cross a conversation boundary.
+        if self.pi.draft == Some(self.active_document_id()) {
+            self.leave_pi_view_editing();
+        }
         self.replace_pi_draft(draft);
         if focus {
             self.focus_pi_draft();
@@ -339,12 +349,17 @@ impl Workspace {
         })
     }
 
-    pub(in crate::workspace) fn attached_pi_directory(&self) -> Option<(u64, &Path)> {
+    pub(in crate::workspace) fn attached_pi_generation(&self) -> Option<u64> {
         matches!(
             self.pi.state,
             State::Starting | State::Idle | State::Running
         )
-        .then_some((self.pi.generation, &self.pi.directory))
+        .then_some(self.pi.generation)
+    }
+
+    pub(in crate::workspace) fn attached_pi_directory(&self) -> Option<&Path> {
+        self.attached_pi_generation()?;
+        self.pi.directory.as_deref()
     }
 
     fn pi_directory(&mut self) -> Option<std::path::PathBuf> {
@@ -401,11 +416,10 @@ impl Workspace {
         if let Some(tab) = self.pi.tab
             && self.focus_tab(tab)
         {
-            if !self.focus_pi_window(id) {
-                self.leave_quickfix_window();
-                self.leave_terminal_input();
-                self.switch_window_buffer(id);
+            if !self.focus_pi_window(id) && !self.restore_pi_reading_pane(id) {
+                return false;
             }
+            self.pi.reading_pane = Some(self.active_pane());
             return true;
         }
         let reuse = self.document.is_empty()
@@ -422,7 +436,45 @@ impl Workspace {
             return false;
         }
         self.pi.tab = Some(self.active_tab_id());
+        self.pi.reading_pane = Some(self.active_pane());
         true
+    }
+
+    fn restore_pi_reading_pane(&mut self, transcript: DocumentId) -> bool {
+        self.leave_quickfix_window();
+        let windows = self.panes.ids();
+        let active = self.active_pane();
+        let can_show = |&pane: &PaneId| self.pane_document_id(pane) != self.pi.draft;
+        let pane = self
+            .pi
+            .reading_pane
+            .filter(|pane| windows.contains(pane))
+            .filter(can_show)
+            .or_else(|| can_show(&active).then_some(active))
+            .or_else(|| windows.into_iter().find(can_show));
+        if let Some(pane) = pane {
+            if pane != self.active_pane() {
+                self.focus_existing_pane(pane);
+            }
+            self.switch_window_buffer(transcript);
+        } else {
+            // The reader was closed manually. Reopen it without replacing the draft.
+            let Some(tree) = self.panes.split_tree(Axis::Rows) else {
+                self.message =
+                    "Resize the Pi window to show the transcript next to the draft".into();
+                return false;
+            };
+            let position = self.panes.documents[&transcript].position;
+            self.split_pane(tree, transcript, position.into());
+        }
+        true
+    }
+
+    fn open_pi_reading_snapshot(&mut self, id: DocumentId) {
+        if self.is_pi_tab() {
+            self.pi.reading_pane = Some(self.active_pane());
+        }
+        self.switch_window_buffer(id);
     }
 
     fn focus_pi_draft(&mut self) -> bool {
@@ -497,7 +549,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|previous| previous != &path)
         {
-            self.retire_pi_history();
+            self.retire_pi_session_views();
         }
         self.pi.session_file = Some(path.clone());
         let key = DraftKey::File(path);
@@ -628,6 +680,7 @@ impl Workspace {
             PiEvent::Busy => {}
             PiEvent::Model(model) => self.pi.model = model,
             PiEvent::SessionFile(path) => self.identify_pi_draft(path),
+            PiEvent::SessionWorkingDirectory(path) => self.pi.directory = Some(path),
             PiEvent::HistoryLeaf { request, result } => {
                 self.finish_pi_history_leaf(request, result)
             }
@@ -809,8 +862,47 @@ impl Workspace {
         None
     }
 
-    fn disconnect_pi(&mut self) {
+    fn retire_pi_session_views(&mut self) {
         self.retire_pi_history();
+        if let Some(id) = self.pi.result.take() {
+            self.retire_pi_snapshot(id);
+        }
+        if let Some(id) = self.pi.session_info.take() {
+            self.retire_pi_snapshot(id);
+        }
+    }
+
+    fn retire_pi_snapshot(&mut self, id: DocumentId) {
+        let focused = self.active_document_id() == id;
+        if focused {
+            self.leave_pi_view_editing();
+        }
+        // If the live buffer was explicitly closed, recover its cached view only
+        // when there is a snapshot window to refill.
+        if self.pi.tab.is_some()
+            && self.pi.transcript.is_none()
+            && (focused || self.panes.views.values().any(|pane| pane.document == id))
+        {
+            self.flush_pi_view();
+        }
+        let replacement = self.pi.tab.zip(self.pi.transcript);
+        let active = replacement
+            .filter(|&(tab, _)| tab == self.active_tab_id())
+            .map(|(_, document)| document);
+        self.unload_buffer_in_active_tab(id, active);
+        self.unload_buffer_in_parked_tabs(id, replacement);
+        self.drop_parked_buffer(id);
+    }
+
+    fn leave_pi_view_editing(&mut self) {
+        self.modal.cancel_pending();
+        if matches!(self.modal.mode(), Mode::Insert | Mode::Visual(_)) {
+            self.execute(Command::LeaveInsert);
+        }
+    }
+
+    fn disconnect_pi(&mut self) {
+        self.retire_pi_session_views();
         self.clear_pi_question();
         self.pi.interaction = questions::Interaction::default();
         self.pi.state = State::Disconnected;
@@ -836,6 +928,7 @@ impl Workspace {
     pub fn flush_pi_view(&mut self) {
         let focused = Some(self.active_document_id()) == self.pi.transcript;
         if focused
+            && !self.pi.reset_transcript
             && (!self.modal.is_idle_normal()
                 || self.picker.is_some()
                 || self.prompt.is_some()
@@ -849,6 +942,10 @@ impl Workspace {
             return;
         };
         let reset = std::mem::take(&mut self.pi.reset_transcript);
+        if focused && reset {
+            self.dismiss_search_for_context_change();
+            self.leave_pi_view_editing();
+        }
         if let Some(id) = self
             .pi
             .transcript
@@ -1112,6 +1209,12 @@ fn position_after_pi_render(
         let exact = new_blocks
             .iter()
             .position(|&(_, candidate)| block == candidate);
+        if exact.is_none()
+            && let PiBlock::Message(key) = block
+            && let Some(summary) = next_markdown.pi_summary_for_hidden_message(key)
+        {
+            return Some(summary);
+        }
         let target = exact.or_else(|| {
             new_blocks
                 .iter()
@@ -1175,6 +1278,9 @@ fn position_after_pi_render(
         }
     }
 }
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {

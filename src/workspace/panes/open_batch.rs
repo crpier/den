@@ -93,8 +93,9 @@ impl Workspace {
                 self.message = "A selected location is no longer available".into();
                 return None;
             };
-            if matches!(buffer, BufferTarget::Existing(id) if self.diff_placeholder(id)) {
-                self.message = "Cannot batch-open a Git comparison; clear marks to focus it with Enter".into();
+            if matches!(buffer, BufferTarget::Existing(id) if self.reusable_item(id).is_err()) {
+                self.message =
+                    "Cannot batch-open a Git comparison; clear marks to focus it with Enter".into();
                 return None;
             }
             if first.is_none() {

@@ -39,20 +39,25 @@ impl Workspace {
         let entries = &self.document.rendered_markdown()?.pi_entries;
         // A caret anywhere on the label is already at that stop.
         let line = self.document.line_start(self.cursor_line());
-        let matches = |entry: &&crate::document::rendered_markdown::PiEntry| entry.kind == kind;
-        let index = count.saturating_sub(1);
+        let mut remaining = count.max(1);
+        let mut visit = |entry: &crate::document::rendered_markdown::PiEntry| {
+            if entry.kind != kind {
+                return None;
+            }
+            remaining -= 1;
+            (remaining == 0).then_some(entry.offset)
+        };
         let target = if backward {
             let end = entries.partition_point(|entry| entry.offset < line);
-            entries[..end].iter().rev().filter(matches).nth(index)
+            entries[..end].iter().rev().find_map(&mut visit)
         } else {
             let start = entries.partition_point(|entry| entry.offset <= line);
-            entries[start..].iter().filter(matches).nth(index)
+            entries[start..].iter().find_map(&mut visit)
         };
-        if let Some(entry) = target {
-            self.land_on_pi_entry(entry.offset);
-        } else if kind == PiEntryKind::User && (self.pi_history_focused() || backward) {
-            self.view.pi_reading = true;
-            return self.pi_history_boundary(backward);
+        if let Some(offset) = target {
+            self.land_on_pi_entry(offset);
+        } else if kind == PiEntryKind::User {
+            return self.jump_pi_prompt_boundary(backward, remaining);
         } else {
             let direction = if backward { "previous" } else { "next" };
             let label = match kind {
@@ -109,9 +114,9 @@ impl Workspace {
     }
 
     fn pi_block_under_caret(&self) -> Option<PiBlock> {
-        let blocks = &self.document.rendered_markdown()?.pi_blocks;
-        let index = blocks.partition_point(|&(start, _)| start <= self.view.cursor);
-        Some(blocks.get(index.checked_sub(1)?)?.1)
+        self.document
+            .rendered_markdown()?
+            .pi_block_at(self.document.line_start(self.cursor_line()))
     }
 
     pub(in crate::workspace) fn pi_fold_key_at_caret(&self) -> Option<u64> {
@@ -149,8 +154,13 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn open_pi_tool_result(&mut self) -> bool {
-        let Some(PiBlock::Tool { key, .. }) = self.pi_block_under_caret() else {
-            return false;
+        let key = match self.pi_block_under_caret() {
+            Some(PiBlock::Tool { key, .. }) => key,
+            Some(PiBlock::Summary(_)) => {
+                self.message = "Enter reveals hidden calls · K inspects an individual call".into();
+                return true;
+            }
+            _ => return false,
         };
         let Some(detail) = self
             .document
@@ -174,7 +184,7 @@ impl Workspace {
         };
         self.pi.result = Some(id);
         self.view.pi_reading = true;
-        self.switch_window_buffer(id);
+        self.open_pi_reading_snapshot(id);
         self.view.top_line = 0;
         self.view.wrap_top = None;
         self.land_at(0);

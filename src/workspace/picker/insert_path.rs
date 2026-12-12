@@ -32,7 +32,7 @@ impl Workspace {
             return None;
         }
         let pi_generation = if self.document.is_pi_draft() {
-            Some(self.attached_pi_directory()?.0)
+            Some(self.attached_pi_generation()?)
         } else {
             None
         };
@@ -196,6 +196,131 @@ mod tests {
             assert_eq!(w.document.line(0), before);
             assert!(w.message.contains("Original caret or buffer changed"));
         }
+    }
+
+    fn complete_marker(w: &mut Workspace, expected: &str) {
+        w.execute(Command::Pane(PaneCommand::Pi(PiCommand::Prompt)));
+        assert!(w.document.is_pi_draft());
+        assert!(w.handle(Input::Char('.')).is_none());
+        let Some(Effect::PathCompletion(path)) = w.handle(Input::Char('/')) else {
+            panic!("expected path completion in the draft");
+        };
+        w.finish_completion(path.run());
+        let view = w.completion_view().unwrap();
+        assert_eq!(view.items.len(), 1);
+        assert_eq!(view.items[0].label, expected);
+        w.handle(Input::Escape);
+        w.handle(Input::Char('u'));
+    }
+
+    #[test]
+    fn resumed_and_fresh_pi_drafts_use_the_logical_cwd_without_repinning_den() {
+        let launch = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        fs::write(launch.path().join("only-a.txt"), "").unwrap();
+        fs::write(checkout.path().join("only-b.txt"), "").unwrap();
+        let saved = storage.path().join("saved.jsonl");
+        let mut w = Workspace::new(Document::from_text(""));
+        w.layout_panes(100, 25);
+        w.set_project_root(Some(launch.path().to_owned()));
+        let open = |path: &Path| {
+            Command::Pane(PaneCommand::Pi(PiCommand::Open(Some(
+                path.to_str().unwrap().to_owned(),
+            ))))
+        };
+        let Some(Effect::Pi(PiRequest::Open {
+            generation,
+            directory,
+            ..
+        })) = w.execute(open(&saved))
+        else {
+            panic!("expected a local Pi resume request");
+        };
+        assert_eq!(directory, launch.path());
+        assert_eq!(w.editor_path_base(), None);
+        for event in [
+            PiEvent::SessionWorkingDirectory(checkout.path().to_owned()),
+            PiEvent::SessionFile(saved.clone()),
+            PiEvent::Ready,
+        ] {
+            w.finish_pi(PiUpdate { generation, event });
+        }
+
+        w.execute(Command::Pane(PaneCommand::Pi(PiCommand::SessionInfo)));
+        assert!(
+            w.document
+                .snapshot()
+                .to_string()
+                .contains(&format!("Working directory: {}", checkout.path().display()))
+        );
+        complete_marker(&mut w, "only-b.txt");
+
+        // Den's file discovery still starts in A. Paths from A must be
+        // inserted absolutely so that Pi does not interpret them under B.
+        let effect = w.start_filesystem_picker();
+        complete_picker(&mut w, effect);
+        assert_eq!(w.picker().unwrap().label(0), Some("only-a.txt"));
+        w.handle(INSERT);
+        assert_eq!(
+            w.document.line(0),
+            launch.path().join("only-a.txt").to_str().unwrap()
+        );
+        w.handle(Input::Char('u'));
+
+        w.set_project_root(Some(checkout.path().to_owned()));
+        let effect = w.start_filesystem_picker();
+        complete_picker(&mut w, effect);
+        w.handle(INSERT);
+        assert_eq!(w.document.line(0), "./only-b.txt");
+        w.handle(Input::Char('u'));
+        w.set_project_root(Some(launch.path().to_owned()));
+
+        assert!(matches!(
+            w.execute(Command::Pane(PaneCommand::Pi(PiCommand::New))),
+            Some(Effect::Pi(PiRequest::Control(_)))
+        ));
+        for event in [
+            PiEvent::FreshSession {
+                previous_file: Some(saved),
+            },
+            PiEvent::SessionFile(storage.path().join("prospective.jsonl")),
+            PiEvent::Ready,
+        ] {
+            w.finish_pi(PiUpdate { generation, event });
+        }
+        complete_marker(&mut w, "only-b.txt");
+
+        let Some(Effect::Pi(PiRequest::Switch(target))) =
+            w.execute(open(&storage.path().join("other.jsonl")))
+        else {
+            panic!("expected a switch back");
+        };
+        let Some(PiRequest::Open {
+            generation: next, ..
+        }) = w.finish_pi(PiUpdate {
+            generation,
+            event: PiEvent::SwitchClosed(target),
+        })
+        else {
+            panic!("expected the new attachment");
+        };
+        w.finish_pi(PiUpdate {
+            generation,
+            event: PiEvent::SessionWorkingDirectory(checkout.path().to_owned()),
+        });
+        assert_eq!(w.attached_pi_directory(), None);
+        for event in [
+            PiEvent::SessionWorkingDirectory(launch.path().to_owned()),
+            PiEvent::Ready,
+        ] {
+            w.finish_pi(PiUpdate {
+                generation: next,
+                event,
+            });
+        }
+        complete_marker(&mut w, "only-a.txt");
+        assert_eq!(w.pinned_project(), Some(launch.path()));
     }
 
     #[test]

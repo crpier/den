@@ -379,7 +379,6 @@ impl Workspace {
             delivery.compact_since = delivery.automatic_compaction;
             delivery.compact = Some(delivery.row(PiQueueKind::Compact, value));
         }
-        self.message = "Pi will compact after pending work".into();
         self.next_pi_delivery()
     }
 
@@ -470,15 +469,15 @@ impl Workspace {
         match result {
             Err(error) => {
                 delivery.compact = None;
-                self.pi_delivery_feedback(
+                self.pi_compaction_feedback(
                     PiNoticeLevel::Error,
-                    format!("Pi compaction was not started: {error}"),
+                    format!("Compaction not started: {error}"),
                 );
             }
             Ok(_) if self.pi.state != State::Idle || !delivery.follow_ups.is_empty() => {}
             Ok(true) => {
                 delivery.compact = None;
-                self.pi_delivery_feedback(
+                self.pi_compaction_feedback(
                     PiNoticeLevel::Info,
                     "Pi already compacted after the last work".into(),
                 );
@@ -525,14 +524,12 @@ impl Workspace {
         {
             self.pi.delivery.compact_active = None;
             match result {
-                Ok(()) => self.pi_delivery_feedback(
+                Ok(()) => self.pi_compaction_feedback(
                     PiNoticeLevel::Info,
                     "Pi compacted the conversation".into(),
                 ),
-                Err(error) => self.pi_delivery_feedback(
-                    PiNoticeLevel::Warning,
-                    format!("Pi compaction did not complete: {error}"),
-                ),
+                Err(error) => self
+                    .pi_compaction_feedback(PiNoticeLevel::Warning, format!("Compaction: {error}")),
             }
         }
     }

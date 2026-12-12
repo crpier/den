@@ -17,10 +17,11 @@ use serde_json::Value;
 
 use super::{Document, DocumentId, Effect, PiRequest, State, Workspace};
 use crate::{
+    document::rendered_markdown::PiEntryKind,
     editing::panes::PiHistoryAction,
     workspace::{
         PaneId,
-        pi::transcript::{MAX_BLOCKS, SavedDisplay, SavedLayout, Transcript},
+        pi::transcript::{MAX_BLOCKS, SavedDisplay, SavedLayout, Transcript, prompt_fingerprint},
     },
 };
 
@@ -31,6 +32,8 @@ const MAX_ID_BYTES: usize = 128;
 const PAGE_INPUT_BYTES: usize = 256 * 1024;
 const PAGE_ENTRIES: usize = 48;
 
+#[cfg(test)]
+mod prompt_tests;
 #[cfg(test)]
 mod tests;
 
@@ -48,7 +51,7 @@ struct Reader {
     snapshot: Arc<Snapshot>,
     page: usize,
     transcript: Box<Transcript>,
-    directory: PathBuf,
+    directory: Option<PathBuf>,
     generation: u64,
     session_file: PathBuf,
 }
@@ -59,10 +62,53 @@ struct Pending {
     pane: PaneId,
     document: DocumentId,
     cursor: usize,
-    directory: PathBuf,
+    revision: u64,
+    directory: Option<PathBuf>,
     session_file: PathBuf,
     cancel: Arc<AtomicBool>,
-    at_end: bool,
+    landing: Landing,
+}
+
+enum Landing {
+    Start,
+    End,
+    Prompt(PromptMotion),
+}
+
+#[derive(Clone)]
+enum PromptMotion {
+    BeforeLive {
+        anchor: PromptAnchor,
+        count: usize,
+    },
+    BeyondPage {
+        page: usize,
+        backward: bool,
+        count: usize,
+    },
+}
+
+impl PromptMotion {
+    fn backward(&self) -> bool {
+        !matches!(
+            self,
+            Self::BeyondPage {
+                backward: false,
+                ..
+            }
+        )
+    }
+}
+
+#[derive(Clone)]
+enum PromptAnchor {
+    Native(Arc<str>),
+    Fingerprint([u8; 32]),
+}
+
+enum PromptMiss {
+    Boundary,
+    UnknownAnchor,
 }
 
 pub struct PiHistoryRequest {
@@ -78,8 +124,9 @@ pub struct PiHistoryReply {
 
 enum Work {
     Index(PathBuf),
-    First(Index, String),
+    First(Box<Index>, String, Option<PromptMotion>),
     Page(Arc<Snapshot>, usize),
+    Prompt(Arc<Snapshot>, PromptMotion),
 }
 
 enum Reply {
@@ -89,17 +136,27 @@ enum Reply {
         page: usize,
         document: Box<Document>,
         transcript: Box<Transcript>,
+        prompt: Option<Arc<str>>,
     },
+    PromptMiss(PromptMiss),
 }
 
 impl PiHistoryRequest {
     pub fn run(self) -> PiHistoryReply {
         let result = match self.work {
             Work::Index(path) => Index::read(path, &self.cancel).map(Reply::Index),
-            Work::First(index, leaf) => index
-                .branch(&leaf)
-                .and_then(|snapshot| render_page(Arc::new(snapshot), 0, &self.cancel)),
-            Work::Page(snapshot, page) => render_page(snapshot, page, &self.cancel),
+            Work::First(index, leaf, prompt) => {
+                index.branch(&leaf, &self.cancel).and_then(|snapshot| {
+                    let snapshot = Arc::new(snapshot);
+                    if let Some(motion) = prompt {
+                        render_prompt(snapshot, motion, &self.cancel)
+                    } else {
+                        render_page(snapshot, 0, None, &self.cancel)
+                    }
+                })
+            }
+            Work::Page(snapshot, page) => render_page(snapshot, page, None, &self.cancel),
+            Work::Prompt(snapshot, motion) => render_prompt(snapshot, motion, &self.cancel),
         };
         PiHistoryReply {
             id: self.id,
@@ -137,7 +194,9 @@ impl Workspace {
 
     pub(super) fn pi_history_directory(&self) -> Option<&Path> {
         let reader = self.pi.history.reader.as_ref()?;
-        (self.active_document_id() == reader.document).then_some(reader.directory.as_path())
+        (self.active_document_id() == reader.document)
+            .then_some(reader.directory.as_deref())
+            .flatten()
     }
 
     pub(super) fn change_pi_history_display(&mut self, change: SavedDisplay) {
@@ -154,13 +213,18 @@ impl Workspace {
         let result = reader
             .transcript
             .change_saved_display(&reader.snapshot.layout(reader.page), change);
+        let feedback = match change {
+            SavedDisplay::Tools(None) => Some(reader.transcript.tool_display_feedback()),
+            SavedDisplay::Thinking => Some(reader.transcript.thinking_display_feedback()),
+            SavedDisplay::Tools(Some(_)) => None,
+        };
         self.pi.history.cancel();
         match result {
             Ok(document) => {
                 self.dismiss_search_for_context_change();
                 self.view.pi_reading = true;
                 self.update_pi_buffer(id, document, false);
-                self.message.clear();
+                self.message = feedback.map_or_else(String::new, |mode| format!("{mode} (saved)"));
             }
             Err(error) => self.message = format!("Cannot change Pi history display: {error}"),
         }
@@ -169,24 +233,65 @@ impl Workspace {
     pub(super) fn retire_pi_history(&mut self) {
         self.pi.history.cancel();
         if let Some(reader) = self.pi.history.reader.take() {
-            self.unload_buffer_in_active_tab(reader.document);
-            self.unload_buffer_in_parked_tabs(reader.document);
-            self.drop_parked_buffer(reader.document);
+            self.retire_pi_snapshot(reader.document);
         }
     }
 
-    pub(in crate::workspace) fn pi_history_boundary(&mut self, backward: bool) -> Option<Effect> {
+    pub(super) fn jump_pi_prompt_boundary(
+        &mut self,
+        backward: bool,
+        count: usize,
+    ) -> Option<Effect> {
         if self.pi_history_focused() {
-            self.pi_history_command(if backward {
-                PiHistoryAction::Older
-            } else {
-                PiHistoryAction::Newer
-            })
-        } else if backward && Some(self.active_document_id()) == self.pi.transcript {
-            self.open_pi_history(true)
-        } else {
-            None
+            let reader = self.pi.history.reader.as_ref()?;
+            if reader.generation != self.pi.generation
+                || self.pi.session_file.as_ref() != Some(&reader.session_file)
+            {
+                self.message = "Pi changed sessions; use :pihistory live to return".into();
+                return None;
+            }
+            if (backward && reader.page + 1 == reader.snapshot.pages.len())
+                || (!backward && reader.page == 0)
+            {
+                self.message = missing_prompt(backward).into();
+                return None;
+            }
+            let motion = PromptMotion::BeyondPage {
+                page: reader.page,
+                backward,
+                count,
+            };
+            return self.read_pi_history(
+                Work::Prompt(Arc::clone(&reader.snapshot), motion.clone()),
+                reader.directory.clone(),
+                Landing::Prompt(motion),
+            );
         }
+        if !backward || Some(self.active_document_id()) != self.pi.transcript {
+            self.message = missing_prompt(backward).into();
+            return None;
+        }
+        let anchor = self
+            .document
+            .rendered_markdown()
+            .and_then(|rendered| {
+                rendered
+                    .pi_entries
+                    .iter()
+                    .find(|entry| entry.kind == PiEntryKind::User)
+            })
+            .and_then(|entry| {
+                if let Some(id) = &entry.native_id {
+                    Some(PromptAnchor::Native(Arc::clone(id)))
+                } else {
+                    entry.prompt_fingerprint.map(PromptAnchor::Fingerprint)
+                }
+            });
+        let Some(anchor) = anchor else {
+            self.message = UNKNOWN_PROMPT_ANCHOR.into();
+            return None;
+        };
+        self.open_pi_history(Landing::Prompt(PromptMotion::BeforeLive { anchor, count }))
     }
 
     pub(super) fn pi_history_command(&mut self, action: PiHistoryAction) -> Option<Effect> {
@@ -237,7 +342,11 @@ impl Workspace {
             return self.read_pi_history(
                 Work::Page(snapshot, page),
                 cwd,
-                action != PiHistoryAction::Newer,
+                if action == PiHistoryAction::Newer {
+                    Landing::Start
+                } else {
+                    Landing::End
+                },
             );
         }
         if action == PiHistoryAction::Open
@@ -250,26 +359,31 @@ impl Workspace {
             self.message = "Open :pihistory before paging forward".into();
             return None;
         }
-        self.open_pi_history(false)
+        self.open_pi_history(Landing::Start)
     }
 
-    fn open_pi_history(&mut self, at_end: bool) -> Option<Effect> {
-        let Some((_, directory)) = self.attached_pi_directory() else {
+    fn open_pi_history(&mut self, landing: Landing) -> Option<Effect> {
+        if self.attached_pi_generation().is_none() {
             self.message = "Attach a Pi session to read its saved history".into();
             return None;
-        };
+        }
         let Some(path) = self.pi.session_file.clone() else {
             self.message = "No saved history yet; Pi has not saved this session".into();
             return None;
         };
-        let directory = directory.to_owned();
+        let directory = self.attached_pi_directory().map(Path::to_owned);
         if Some(self.active_document_id()) != self.pi.transcript && !self.show_pi_transcript() {
             return None;
         }
-        self.read_pi_history(Work::Index(path), directory, at_end)
+        self.read_pi_history(Work::Index(path), directory, landing)
     }
 
-    fn read_pi_history(&mut self, work: Work, directory: PathBuf, at_end: bool) -> Option<Effect> {
+    fn read_pi_history(
+        &mut self,
+        work: Work,
+        directory: Option<PathBuf>,
+        landing: Landing,
+    ) -> Option<Effect> {
         self.pi.history.cancel();
         let session_file = self.pi.session_file.clone()?;
         let id = self.pi.history.serial.wrapping_add(1);
@@ -281,16 +395,16 @@ impl Workspace {
             pane: self.active_pane(),
             document: self.active_document_id(),
             cursor: self.view.cursor,
-            at_end,
+            revision: self.document.revision(),
+            landing,
             cancel: Arc::clone(&cancel),
             directory,
             session_file,
         });
-        self.message = "Reading saved Pi history… · Esc cancels".into();
         Some(Effect::PiHistory(PiHistoryRequest { id, cancel, work }))
     }
 
-    pub(super) fn pi_history_waiting_here(&self) -> bool {
+    pub(crate) fn pi_history_waiting_here(&self) -> bool {
         self.pi
             .history
             .pending
@@ -306,6 +420,8 @@ impl Workspace {
                 && pending.pane == self.active_pane()
                 && pending.document == self.active_document_id()
                 && pending.cursor == self.view.cursor
+                && (!matches!(pending.landing, Landing::Prompt(_))
+                    || pending.revision == self.document.revision())
                 && matches!(
                     self.pi.state,
                     State::Idle | State::Running | State::Starting
@@ -329,6 +445,18 @@ impl Workspace {
             true
         } else {
             false
+        }
+    }
+
+    pub(in crate::workspace) fn cancel_pi_prompt_read(&mut self) {
+        if self
+            .pi
+            .history
+            .pending
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.landing, Landing::Prompt(_)))
+        {
+            self.pi.history.cancel();
         }
     }
 
@@ -368,9 +496,59 @@ impl Workspace {
                 snapshot,
                 page,
                 document,
-                transcript,
+                mut transcript,
+                prompt,
             }) => {
                 let pending = self.pi.history.pending.take()?;
+                let document = if let Some(reader) = self
+                    .pi
+                    .history
+                    .reader
+                    .as_ref()
+                    .filter(|reader| Arc::ptr_eq(&reader.snapshot, &snapshot))
+                {
+                    match transcript
+                        .inherit_saved_display(&reader.transcript, &snapshot.layout(page))
+                    {
+                        Ok(revised) => revised.unwrap_or(*document),
+                        Err(error) => {
+                            self.message = format!("Cannot read Pi history: {error}");
+                            return None;
+                        }
+                    }
+                } else {
+                    *document
+                };
+                let offset = match &pending.landing {
+                    Landing::Start => 0,
+                    Landing::End => document
+                        .rendered_markdown()
+                        .and_then(|rendered| rendered.pi_entries.last())
+                        .map_or(0, |entry| entry.offset),
+                    Landing::Prompt(_) => {
+                        let found = prompt.as_deref().and_then(|id| {
+                            document
+                                .rendered_markdown()?
+                                .pi_entries
+                                .iter()
+                                .find(|entry| {
+                                    entry.kind == PiEntryKind::User
+                                        && entry.native_id.as_deref() == Some(id)
+                                })
+                        });
+                        let Some(entry) = found else {
+                            self.message =
+                                "Cannot display the saved Pi prompt · browse with Space pB".into();
+                            return None;
+                        };
+                        entry.offset
+                    }
+                };
+                let cross_buffer_origin = matches!(
+                    pending.landing,
+                    Landing::Prompt(PromptMotion::BeforeLive { .. })
+                )
+                .then(|| self.current_location());
                 let reader_id = self
                     .pi
                     .history
@@ -380,12 +558,12 @@ impl Workspace {
                     .filter(|&id| self.document_by_id(id).is_some());
                 let id = if let Some(id) = reader_id {
                     self.dismiss_search_for_context_change();
-                    self.update_pi_buffer(id, *document, true);
+                    self.update_pi_buffer(id, document, true);
                     id
                 } else {
-                    self.register_open_document(*document, false).0
+                    self.register_open_document(document, false).0
                 };
-                let directory = snapshot.directory.clone().unwrap_or(pending.directory);
+                let directory = snapshot.directory.clone().or(pending.directory);
                 self.pi.history.reader = Some(Reader {
                     document: id,
                     snapshot,
@@ -396,16 +574,26 @@ impl Workspace {
                     session_file: pending.session_file,
                 });
                 self.switch_window_buffer(id);
-                let offset = if pending.at_end {
-                    self.document
-                        .rendered_markdown()
-                        .and_then(|rendered| rendered.pi_entries.last())
-                        .map_or(0, |entry| entry.offset)
-                } else {
-                    0
-                };
                 self.land_at(offset);
-                self.message.clear();
+                if matches!(pending.landing, Landing::Prompt(_)) {
+                    self.view.pi_reading = true;
+                    self.prepare_active_viewport();
+                    self.message.clear();
+                }
+                if let Some(origin) = cross_buffer_origin {
+                    self.record_jump(origin);
+                }
+                None
+            }
+            Ok(Reply::PromptMiss(miss)) => {
+                let pending = self.pi.history.pending.take()?;
+                if let Landing::Prompt(motion) = pending.landing {
+                    self.message = match miss {
+                        PromptMiss::Boundary => missing_prompt(motion.backward()),
+                        PromptMiss::UnknownAnchor => UNKNOWN_PROMPT_ANCHOR,
+                    }
+                    .into();
+                }
                 None
             }
             Err(error) => {
@@ -444,13 +632,31 @@ impl Workspace {
             self.pi.history.queued = Some(PiHistoryRequest {
                 id,
                 cancel: Arc::clone(&pending.cancel),
-                work: Work::First(index, leaf),
+                work: Work::First(
+                    Box::new(index),
+                    leaf,
+                    match &pending.landing {
+                        Landing::Prompt(motion) => Some(motion.clone()),
+                        _ => None,
+                    },
+                ),
             });
         }
     }
 
     pub fn next_pi_history_page(&mut self) -> Option<PiHistoryRequest> {
         self.pi.history.queued.take()
+    }
+}
+
+const UNKNOWN_PROMPT_ANCHOR: &str =
+    "Cannot match the live prompt to saved history · browse with Space pB";
+
+fn missing_prompt(backward: bool) -> &'static str {
+    if backward {
+        "No previous Pi prompt"
+    } else {
+        "No next Pi prompt"
     }
 }
 
@@ -491,12 +697,14 @@ struct Indexed {
     parent: Option<String>,
     visible: Option<Span>,
     first_kept: Option<String>,
+    prompt_fingerprint: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpanKind {
     Assistant,
     Result,
+    User,
     Other,
 }
 
@@ -513,7 +721,14 @@ struct Snapshot {
     /// Visible entries in root-to-leaf order. Page 0 is newest.
     branch: Vec<Span>,
     pages: Vec<Range<usize>>,
+    prompts: Vec<SavedPrompt>,
     pre_compaction: usize,
+}
+
+struct SavedPrompt {
+    position: usize,
+    id: Arc<str>,
+    fingerprint: Option<[u8; 32]>,
 }
 
 pub(super) fn history_file(path: &Path) -> io::Result<File> {
@@ -622,8 +837,16 @@ impl Index {
         let visible = match (record.kind, record.message.and_then(|message| message.role)) {
             ("message", Some("assistant")) => Some(SpanKind::Assistant),
             ("message", Some("toolResult")) => Some(SpanKind::Result),
-            ("message", Some("user")) | ("compaction", _) => Some(SpanKind::Other),
+            ("message", Some("user")) => Some(SpanKind::User),
+            ("compaction", _) => Some(SpanKind::Other),
             _ => None,
+        };
+        let prompt_fingerprint = if visible == Some(SpanKind::User) {
+            serde_json::from_slice::<Value>(row)
+                .ok()
+                .and_then(|value| prompt_fingerprint(&value["message"]))
+        } else {
+            None
         };
         self.latest = Some(record.id.to_owned());
         self.entries.insert(
@@ -640,17 +863,20 @@ impl Index {
                     .first_kept_entry_id
                     .filter(|_| latest_compaction)
                     .map(str::to_owned),
+                prompt_fingerprint,
             },
         );
         Ok(())
     }
 
-    fn branch(mut self, leaf: &str) -> io::Result<Snapshot> {
+    fn branch(mut self, leaf: &str, cancel: &AtomicBool) -> io::Result<Snapshot> {
         let mut next = Some(leaf.to_owned());
         let mut branch = Vec::new();
+        let mut prompts = Vec::new();
         let mut compaction = None;
         let mut retained_visible = None;
         while let Some(id) = next {
+            interrupted(cancel)?;
             let Some(entry) = self.entries.remove(&id) else {
                 return Err(io::Error::other(
                     "active branch changed or is not saved yet; retry :pihistory",
@@ -660,6 +886,13 @@ impl Index {
                 compaction = entry.first_kept;
             }
             if let Some(span) = entry.visible {
+                if span.kind == SpanKind::User {
+                    prompts.push(SavedPrompt {
+                        position: branch.len(),
+                        id: Arc::from(id.as_str()),
+                        fingerprint: entry.prompt_fingerprint,
+                    });
+                }
                 branch.push(span);
             }
             if compaction.as_deref() == Some(&id) {
@@ -674,9 +907,14 @@ impl Index {
         }
         let pre_compaction = retained_visible.map_or(0, |retained| branch.len() - retained);
         branch.reverse();
+        prompts.reverse();
+        for prompt in &mut prompts {
+            prompt.position = branch.len() - 1 - prompt.position;
+        }
         let mut pages = Vec::new();
         let mut end = branch.len();
         while end > 0 {
+            interrupted(cancel)?;
             let mut start = end - 1;
             let mut bytes = branch[start].len;
             while start > 0
@@ -694,12 +932,59 @@ impl Index {
             directory: self.directory,
             branch,
             pages,
+            prompts,
             pre_compaction,
         })
     }
 }
 
 impl Snapshot {
+    fn prompt_target(&self, motion: PromptMotion) -> Result<&SavedPrompt, PromptMiss> {
+        let index = match motion {
+            PromptMotion::BeforeLive { anchor, count } => {
+                let mut matches =
+                    self.prompts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, prompt)| match &anchor {
+                            PromptAnchor::Native(id) => prompt.id == *id,
+                            PromptAnchor::Fingerprint(fingerprint) => {
+                                prompt.fingerprint == Some(*fingerprint)
+                            }
+                        });
+                let (index, _) = matches.next().ok_or(PromptMiss::UnknownAnchor)?;
+                // Identical messages can have the same timestamp. Refuse rather than
+                // guessing where the visible suffix starts.
+                if matches.next().is_some() {
+                    return Err(PromptMiss::UnknownAnchor);
+                }
+                index.checked_sub(count)
+            }
+            PromptMotion::BeyondPage {
+                page,
+                backward,
+                count,
+            } => {
+                let edge = if backward {
+                    self.pages[page].start
+                } else {
+                    self.pages[page].end
+                };
+                let index = self
+                    .prompts
+                    .partition_point(|prompt| prompt.position < edge);
+                if backward {
+                    index.checked_sub(count)
+                } else {
+                    index.checked_add(count - 1)
+                }
+            }
+        };
+        index
+            .and_then(|index| self.prompts.get(index))
+            .ok_or(PromptMiss::Boundary)
+    }
+
     fn layout(&self, page: usize) -> SavedLayout {
         SavedLayout {
             page,
@@ -738,7 +1023,32 @@ impl Snapshot {
     }
 }
 
-fn render_page(snapshot: Arc<Snapshot>, page: usize, cancel: &AtomicBool) -> io::Result<Reply> {
+fn render_prompt(
+    snapshot: Arc<Snapshot>,
+    motion: PromptMotion,
+    cancel: &AtomicBool,
+) -> io::Result<Reply> {
+    interrupted(cancel)?;
+    let target = match snapshot.prompt_target(motion) {
+        Ok(target) => target,
+        Err(miss) => return Ok(Reply::PromptMiss(miss)),
+    };
+    // Index searches skip every intervening page, including tool-only pages.
+    // Only the destination and its fold context are actually read and rendered.
+    let page = snapshot
+        .pages
+        .partition_point(|range| range.start > target.position);
+    let id = Arc::clone(&target.id);
+    render_page(snapshot, page, Some(id), cancel)
+}
+
+fn render_page(
+    snapshot: Arc<Snapshot>,
+    page: usize,
+    prompt: Option<Arc<str>>,
+    cancel: &AtomicBool,
+) -> io::Result<Reply> {
+    interrupted(cancel)?;
     let mut file = history_file(&snapshot.path)?;
     let layout = snapshot.layout(page);
     let (prior_call, records) = snapshot.page_context(&layout.entries);
@@ -759,11 +1069,14 @@ fn render_page(snapshot: Arc<Snapshot>, page: usize, cancel: &AtomicBool) -> io:
             .map_err(|_| io::Error::other("invalid saved Pi message"))?;
         Ok((index, entry))
     }))?;
+    interrupted(cancel)?;
     let document = transcript.render_saved(&layout)?;
+    interrupted(cancel)?;
     Ok(Reply::Page {
         snapshot,
         page,
         document: Box::new(document),
         transcript,
+        prompt,
     })
 }

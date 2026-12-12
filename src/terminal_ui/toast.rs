@@ -111,16 +111,12 @@ mod tests {
     #[test]
     fn successful_command_feedback_and_its_shortcut_share_one_toast() {
         let now = Instant::now();
-        let toast = command_feedback(
-            "Pi will compact after pending work".into(),
-            Some("Tip: Space pC requests compaction"),
-            now,
-        )
-        .unwrap();
+        let toast =
+            command_feedback("Saved".into(), Some("Tip: Ctrl-s saves the file"), now).unwrap();
         assert!(toast.kind == Kind::Feedback);
         assert_eq!(
             toast.text_at(now),
-            Some("Pi will compact after pending work · Tip: Space pC requests compaction")
+            Some("Saved · Tip: Ctrl-s saves the file")
         );
     }
 

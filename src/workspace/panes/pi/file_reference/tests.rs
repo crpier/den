@@ -24,7 +24,7 @@ fn show_pi(workspace: &mut Workspace, cwd: &Path, rows: Vec<PiSection<'_>>) {
     let document = render_pi_transcript(rows, 0).unwrap();
     let id = workspace.register_open_document(document, false).0;
     workspace.pi.transcript = Some(id);
-    workspace.pi.directory = cwd.to_owned();
+    workspace.pi.directory = Some(cwd.to_owned());
     workspace.pi.state = super::super::State::Idle;
     workspace.open_tab_for(id);
     workspace.layout_panes(48, 12);
@@ -147,17 +147,48 @@ fn tool_header_follows_exact_argument_not_result_text_or_truncated_label() {
 }
 
 #[test]
-fn a_cross_checkout_resume_uses_the_cwd_in_pis_session_header() {
+fn a_cross_checkout_resume_uses_the_cached_native_cwd_for_file_jumps() {
+    use crate::workspace::{PiEvent, PiUpdate};
+
     let launch = tempfile::tempdir().unwrap();
     let checkout = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
     let path = checkout.path().join("main.rs");
     fs::write(&path, "native checkout\n").unwrap();
     fs::write(launch.path().join("main.rs"), "wrong checkout\n").unwrap();
     let mut workspace = Workspace::new(Document::from_text(""));
     show_pi(&mut workspace, launch.path(), vec![body("`main.rs`")]);
-    let session = launch.path().join("saved.jsonl");
-    fs::write(&session, format!("{}\n", serde_json::json!({"type":"session", "id":"session", "version":3, "cwd":checkout.path()}))).unwrap();
-    workspace.pi.session_file = Some(session);
+    // The JSONL can be outside either checkout and need not be reread on gf.
+    for event in [
+        PiEvent::SessionWorkingDirectory(checkout.path().to_owned()),
+        PiEvent::SessionFile(storage.path().join("saved.jsonl")),
+    ] {
+        workspace.finish_pi(PiUpdate {
+            generation: workspace.pi.generation,
+            event,
+        });
+    }
     assert!(follow(&mut workspace, 'f'));
     assert_eq!(workspace.document.path(), Some(path.as_path()));
+}
+
+#[test]
+fn relative_transcript_paths_do_not_escape_an_unavailable_working_directory() {
+    let launch = tempfile::tempdir().unwrap();
+    let target = launch.path().join("main.rs");
+    fs::write(&target, "wrong checkout\n").unwrap();
+    let mut workspace = Workspace::new(Document::from_text(""));
+    show_pi(
+        &mut workspace,
+        &launch.path().join("missing"),
+        vec![body("[destination](../main.rs)")],
+    );
+    let reader = workspace.active_document_id();
+    assert!(!follow(&mut workspace, 'f'));
+    assert_eq!(workspace.active_document_id(), reader);
+    assert!(
+        workspace
+            .message
+            .contains("Pi working directory is unavailable")
+    );
 }

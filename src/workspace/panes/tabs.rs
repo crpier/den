@@ -111,7 +111,11 @@ impl Workspace {
         None
     }
 
-    pub(super) fn unload_buffer_in_parked_tabs(&mut self, closed: DocumentId) {
+    pub(super) fn unload_buffer_in_parked_tabs(
+        &mut self,
+        closed: DocumentId,
+        replacement: Option<(TabId, DocumentId)>,
+    ) {
         let affected: Vec<_> = self
             .panes
             .tabs
@@ -125,7 +129,10 @@ impl Workspace {
             })
             .collect();
         for (id, windows, recent) in affected {
-            let scratch = self.replace_buffer_in_windows(closed, &windows, &recent);
+            let preferred = replacement
+                .filter(|&(tab, _)| tab == id)
+                .map(|(_, document)| document);
+            let added = self.replace_buffer_in_windows(closed, &windows, &recent, preferred);
             self.forget_markdown_positions(closed, &windows);
             let tab = self
                 .panes
@@ -134,7 +141,7 @@ impl Workspace {
                 .get_mut(&id)
                 .expect("parked tab remains open");
             tab.recent.retain(|&id| id != closed);
-            tab.recent.extend(scratch);
+            tab.recent.extend(added);
         }
     }
 
@@ -208,38 +215,68 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn focus_buffer_window(&mut self, document: DocumentId) -> bool {
-        let comparison = self.diff_placeholder(document);
-        let shows_document = |pane| {
-            self.pane_document_id(pane) == Some(document)
-                && (!comparison || self.diff_viewer(pane).is_some())
-        };
+        self.focus_open_item_window(document).is_ok()
+    }
+
+    pub(super) fn find_open_item_window(
+        &self,
+        document: DocumentId,
+        placement: super::Placement,
+    ) -> Option<(TabId, PaneId)> {
+        let shows_document = |pane| self.window_shows_item(pane, document, placement);
+        let tabs = &self.panes.tabs;
         if shows_document(self.active_pane()) {
-            if comparison && self.quickfix_focused() {
-                self.leave_quickfix_window();
-            }
-            return true;
+            return Some((tabs.active, self.active_pane()));
         }
-        if let Some(pane) = self.panes.ids().into_iter().find(|&pane| shows_document(pane)) {
-            self.focus_existing_pane(pane);
-            return true;
+        if let Some(pane) = self
+            .panes
+            .ids()
+            .into_iter()
+            .find(|&pane| shows_document(pane))
+        {
+            return Some((tabs.active, pane));
         }
-        let destination = self.panes.tabs.parked.iter().find_map(|(&id, layout)| {
+        tabs.parked.iter().find_map(|(&id, layout)| {
             let mut windows = Vec::new();
             layout.tree.ids(&mut windows);
-            windows.into_iter().find(|&pane| shows_document(pane)).map(|pane| (id, pane))
-        });
-        if let Some((id, pane)) = destination {
-            self.activate_tab(id);
-            if self.quickfix_focused() {
+            windows
+                .into_iter()
+                .find(|&pane| shows_document(pane))
+                .map(|pane| (id, pane))
+        })
+    }
+
+    pub(in crate::workspace) fn focus_open_item_window(
+        &mut self,
+        document: DocumentId,
+    ) -> Result<(), &'static str> {
+        let placement = self
+            .item_placement(document)
+            .ok_or("This buffer is no longer open")?;
+        let (tab, pane) = self
+            .find_open_item_window(document, placement)
+            .ok_or_else(|| placement.missing_window())?;
+        if tab == self.panes.tabs.active {
+            if pane != self.active_pane() {
+                self.focus_existing_pane(pane);
+            } else if placement == super::Placement::ExistingWindowOnly && self.quickfix_focused() {
                 self.leave_quickfix_window();
-                if self.active_pane() == pane && self.is_terminal_buffer(document) {
-                    self.enter_terminal_input();
-                }
             }
-            self.focus_existing_pane(pane);
-            return self.active_document_id() == document;
+            return Ok(());
         }
-        false
+        self.activate_tab(tab);
+        if self.quickfix_focused() {
+            self.leave_quickfix_window();
+            if self.active_pane() == pane && self.is_terminal_buffer(document) {
+                self.enter_terminal_input();
+            }
+        }
+        self.focus_existing_pane(pane);
+        if self.active_document_id() == document {
+            Ok(())
+        } else {
+            Err(placement.missing_window())
+        }
     }
 
     pub(super) fn focus_pane_in_parked_tab(&mut self, pane: PaneId) -> bool {

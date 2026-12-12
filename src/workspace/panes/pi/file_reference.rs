@@ -1,6 +1,6 @@
 //! Working-file references in Pi's live transcript and saved history reader.
 use std::{
-    io::{self, BufRead, BufReader, Read},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -23,45 +23,13 @@ mod tests;
 pub(in crate::workspace::panes) struct WorkingPath {
     name: String,
     markdown: bool,
-    directory: PathBuf,
-    session: Option<PathBuf>,
+    directory: Option<PathBuf>,
 }
 
 impl WorkingPath {
     pub(in crate::workspace::panes) fn resolve(self) -> io::Result<PathBuf> {
-        let directory = if Path::new(&self.name).is_relative()
-            && !self.name.starts_with("~/")
-            && let Some(path) = self.session
-        {
-            session_directory(&path)?
-        } else {
-            self.directory
-        };
-        working_path(&directory, &self.name, self.markdown).map_err(io::Error::other)
+        working_path(self.directory.as_deref(), &self.name, self.markdown).map_err(io::Error::other)
     }
-}
-
-fn session_directory(path: &Path) -> io::Result<PathBuf> {
-    // Native Pi can resume in a different checkout from the process launch
-    // directory. The session header, not its storage folder, owns that cwd.
-    let file = super::history::history_file(&path.canonicalize()?)?;
-    let mut line = Vec::new();
-    BufReader::new(file)
-        .take(64 * 1024)
-        .read_until(b'\n', &mut line)?;
-    let missing = || io::Error::other("Cannot verify the Pi checkout from its session header");
-    if !line.ends_with(b"\n") {
-        return Err(missing());
-    }
-    let header: serde_json::Value = serde_json::from_slice(&line).map_err(|_| missing())?;
-    let cwd = header["cwd"]
-        .as_str()
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute());
-    if header["type"] != "session" {
-        return Err(missing());
-    }
-    cwd.ok_or_else(missing)
 }
 
 impl Workspace {
@@ -105,19 +73,16 @@ impl Workspace {
         if is_web_url(&reference.name) {
             return self.open_reference(reference.name, reference.position, with_line, false);
         }
-        let Some((generation, directory)) = self.attached_pi_directory() else {
+        let Some(generation) = self.attached_pi_generation() else {
             return self.reject_file_reference("Attach a Pi session to resolve transcript paths");
         };
-        let history_dir = self.pi_history_directory();
         let target = WorkingPath {
             name: reference.name,
             markdown,
-            directory: history_dir.unwrap_or(directory).to_owned(),
-            session: if history_dir.is_none() {
-                self.pi.session_file.clone()
-            } else {
-                None
-            },
+            directory: self
+                .pi_history_directory()
+                .or_else(|| self.attached_pi_directory())
+                .map(Path::to_owned),
         };
         self.request_local_target(
             LocalPath::Pi(target),
@@ -228,7 +193,11 @@ fn hash_line(mut reference: Reference, with_line: bool) -> Result<Reference, &'s
     Ok(reference)
 }
 
-fn working_path(directory: &Path, name: &str, markdown: bool) -> Result<PathBuf, &'static str> {
+fn working_path(
+    directory: Option<&Path>,
+    name: &str,
+    markdown: bool,
+) -> Result<PathBuf, &'static str> {
     if name.is_empty() || name.starts_with("//") || name.chars().any(char::is_control) {
         return Err("Expected a local Pi file reference");
     }
@@ -240,7 +209,15 @@ fn working_path(directory: &Path, name: &str, markdown: bool) -> Result<PathBuf,
             home.ok_or("Cannot resolve ~ without an absolute HOME")?,
             tail.trim_start_matches('/'),
         )
+    } else if Path::new(name).is_absolute() {
+        (PathBuf::from("/"), name)
     } else {
+        let directory = directory.ok_or("Cannot verify Pi working directory")?;
+        // URL resolution normalizes ".." lexically. Do not follow a link
+        // out of a checkout that no longer exists.
+        if !directory.is_dir() {
+            return Err("Pi working directory is unavailable");
+        }
         (directory.to_owned(), name)
     };
     if markdown {
@@ -253,9 +230,7 @@ fn working_path(directory: &Path, name: &str, markdown: bool) -> Result<PathBuf,
             .ok()
             .and_then(|target| target.to_file_path().ok())
             .ok_or("Invalid Pi file link")
-    } else if base.is_absolute() || Path::new(name).is_absolute() {
-        Ok(base.join(name))
     } else {
-        Err("Cannot resolve Pi working directory")
+        Ok(base.join(name))
     }
 }

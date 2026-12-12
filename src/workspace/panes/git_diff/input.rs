@@ -37,14 +37,10 @@ impl Workspace {
         {
             return Some(&reader.buffer);
         }
-        let viewer = self.diff_viewer(self.active_pane())?;
         if self.quickfix_focused() {
-            None
-        } else if viewer.tree_focus {
-            Some(&viewer.tree)
-        } else {
-            viewer.snapshot.as_ref().map(|patch| &patch.buffer)
+            return None;
         }
+        self.diff_viewer(self.active_pane())?.text_target()
     }
 
     pub(crate) fn diff_text_mut(&mut self) -> Option<&mut ModalTarget> {

@@ -2,7 +2,9 @@
 use std::{collections::HashMap, io, ops::Range, sync::Arc};
 
 use super::super::tools::{Display, Outcome, Tool};
-use super::{COMPACTION, Call, Compaction, ERROR, Entry, SUMMARY, Section, THINKING, Transcript};
+use super::{
+    COMPACTION, Call, Compaction, ERROR, Entry, Message, SUMMARY, Section, THINKING, Transcript,
+};
 use crate::document::{
     Document,
     rendered_markdown::{
@@ -18,6 +20,7 @@ pub(in crate::workspace) struct SavedLayout {
     pub pre_compaction: usize,
 }
 
+#[derive(Clone, Copy)]
 pub(in crate::workspace) enum SavedDisplay {
     Tools(Option<u64>),
     Thinking,
@@ -101,6 +104,22 @@ impl Transcript {
         project(false).or_else(|_| project(true))
     }
 
+    /// Keep a reader's global modes when installing another page. Fold keys
+    /// belong to one page projection, so never copy its individual overrides.
+    pub(in crate::workspace) fn inherit_saved_display(
+        &mut self,
+        previous: &Self,
+        layout: &SavedLayout,
+    ) -> io::Result<Option<Document>> {
+        if self.display == previous.display && self.thinking_expanded == previous.thinking_expanded
+        {
+            return Ok(None);
+        }
+        self.display = previous.display;
+        self.thinking_expanded = previous.thinking_expanded;
+        self.render_saved(layout).map(Some)
+    }
+
     pub(in crate::workspace) fn change_saved_display(
         &mut self,
         layout: &SavedLayout,
@@ -133,6 +152,17 @@ impl Transcript {
     }
 
     pub(in crate::workspace) fn render(&self, busy: bool) -> io::Result<Document> {
+        let mut document = self.render_live(busy)?;
+        let fingerprints = self
+            .history
+            .iter()
+            .filter_map(|section| Some((section.key, section.prompt_fingerprint?)))
+            .collect();
+        document.set_pi_prompt_fingerprints(&fingerprints);
+        Ok(document)
+    }
+
+    fn render_live(&self, busy: bool) -> io::Result<Document> {
         let prefix = [
             Some("# Pi"),
             self.history_unavailable.then_some("*Saved history exceeds Den’s RPC limit. Open native Pi to read it. New messages are shown below.*"),
@@ -155,8 +185,9 @@ impl Transcript {
             let notice = "*Some transcript content omitted: Markdown exceeded Den’s rendering limits. Native Pi history is unaffected.*";
             let prefix = ["# Pi", notice];
             let mut rows: Vec<_> = prefix.into_iter().map(markdown).collect();
-            if let Some(live) = &self.live { self.section_rows(&mut rows, live); }
-            else if let Some(latest) = self.history.back() { self.section_rows(&mut rows, latest); }
+            if let Some(section) = self.live.as_ref().or_else(|| self.history.back()) {
+                self.section_rows(&mut rows, section, None);
+            }
             rows.extend(status.map(markdown));
             render_pi_transcript(rows, self.tool_layout).or_else(|_| {
                 render_pi_transcript(prefix.into_iter().chain(status).map(markdown), self.tool_layout)
@@ -223,6 +254,14 @@ impl Transcript {
             .find(|section| visible(section))
             .map_or(SUMMARY, |section| section.key + SUMMARY);
         let open = self.display != Display::Summary || self.overrides.contains(&turn_key);
+        let hide_empty_headings = !open
+            && (!items.is_empty()
+                || sections.iter().any(|&(_, section)| {
+                    visible(section)
+                        && (!section.calls().is_empty()
+                            || matches!(section.entry, Entry::Result { .. }))
+                }));
+        let mut hidden_messages = Vec::new();
         let mut cursor = ToolRows {
             summary_at: None,
             counts: ToolCounts::default(),
@@ -242,7 +281,11 @@ impl Transcript {
                 row.line("── Retained by latest compaction ──", PiTone::Compaction);
                 rows.push(row);
             }
-            self.section_rows(rows, section);
+            self.section_rows(
+                rows,
+                section,
+                hide_empty_headings.then_some(&mut hidden_messages),
+            );
             for Call { key, tool } in section.calls() {
                 let recorded = results.get(&(round, tool.id.as_str())).copied();
                 let running = live.and_then(|live| live.get(tool.id.as_str()));
@@ -284,7 +327,11 @@ impl Transcript {
             }
         }
         if last && let Some(live) = &self.live {
-            self.section_rows(rows, live);
+            self.section_rows(
+                rows,
+                live,
+                hide_empty_headings.then_some(&mut hidden_messages),
+            );
         }
         for tool in items {
             cursor.call(
@@ -299,62 +346,36 @@ impl Transcript {
         if self.display == Display::Summary
             && let Some(at) = cursor.summary_at
         {
-            rows.insert(at, cursor.counts.row(turn_key, open));
+            let mut summary = cursor.counts.row(turn_key, open);
+            summary.hidden_messages = hidden_messages;
+            rows.insert(at, summary);
         }
     }
 
-    fn section_rows<'a>(&self, rows: &mut Vec<PiSection<'a>>, section: &'a Section) {
+    fn section_rows<'a>(
+        &self,
+        rows: &mut Vec<PiSection<'a>>,
+        section: &'a Section,
+        hidden_messages: Option<&mut Vec<u64>>,
+    ) {
         let key = section.key;
         match &section.entry {
             Entry::Message(message) => {
-                let (heading, kind) = if message.user {
-                    (PI_USER_HEADING, PiEntryKind::User)
-                } else {
-                    (PI_ASSISTANT_HEADING, PiEntryKind::Assistant)
-                };
-                let mut row = markdown(heading);
-                row.block = Some(PiBlock::Message(key));
-                row.entries.push((key, kind, section.native_id.clone()));
-                if message.truncated {
-                    row.line("Message truncated in Den.", PiTone::Muted);
-                }
-                for (&index, block) in &message.blocks {
-                    if block.text.is_empty() {
-                        continue;
-                    }
-                    if block.thinking {
-                        let think = key + THINKING + index as u64;
-                        let open =
-                            self.thinking_expanded ^ self.thinking_overrides.contains(&think);
-                        if !row.fragments.is_empty() {
-                            rows.push(row);
-                        }
-                        row = PiSection {
-                            block: Some(PiBlock::Thinking(think)),
-                            ..PiSection::default()
-                        };
-                        row.line(
-                            if open {
-                                "▾ Pi thinking"
+                let empty_reply = || {
+                    !message.user
+                        && !message.truncated
+                        && message.blocks.values().all(|block| {
+                            if block.thinking {
+                                block.text.is_empty()
                             } else {
-                                "▸ Pi thinking"
-                            },
-                            PiTone::Thinking,
-                        );
-                        if open {
-                            row.fragments.push(PiFragment::Markdown(&block.text));
-                        }
-                        rows.push(row);
-                        row = PiSection::default();
-                    } else {
-                        if row.block.is_none() {
-                            row.block = Some(PiBlock::Body(key, index));
-                        }
-                        row.fragments.push(PiFragment::Markdown(&block.text));
-                    }
-                }
-                if !row.fragments.is_empty() {
-                    rows.push(row);
+                                block.text.trim().is_empty()
+                            }
+                        })
+                };
+                if let Some(hidden) = hidden_messages.filter(|_| empty_reply()) {
+                    hidden.push(key);
+                } else {
+                    self.message_rows(rows, section, message);
                 }
                 if let Some(error) = message.error.as_deref() {
                     rows.push(error_row(
@@ -370,13 +391,74 @@ impl Transcript {
                 section.native_id.clone(),
                 self.compactions_expanded.contains(&(key + COMPACTION)),
             )),
-            Entry::CompactionError(error) => rows.push(error_row(
-                key + ERROR,
-                section.native_id.clone(),
-                "Compaction failed",
-                error,
-            )),
+            Entry::CompactionError(error) => rows.push(PiSection {
+                block: Some(PiBlock::Error(key + ERROR)),
+                entries: vec![(key + ERROR, PiEntryKind::Error, section.native_id.clone())],
+                fragments: vec![PiFragment::Literal(
+                    format!("Compaction: {error}").into(),
+                    None,
+                    PiTone::Trouble,
+                )],
+                ..PiSection::default()
+            }),
             _ => {}
+        }
+    }
+
+    fn message_rows<'a>(
+        &self,
+        rows: &mut Vec<PiSection<'a>>,
+        section: &'a Section,
+        message: &'a Message,
+    ) {
+        let key = section.key;
+        let (heading, kind) = if message.user {
+            (PI_USER_HEADING, PiEntryKind::User)
+        } else {
+            (PI_ASSISTANT_HEADING, PiEntryKind::Assistant)
+        };
+        let mut row = markdown(heading);
+        row.block = Some(PiBlock::Message(key));
+        row.entries.push((key, kind, section.native_id.clone()));
+        if message.truncated {
+            row.line("Message truncated in Den.", PiTone::Muted);
+        }
+        for (&index, block) in &message.blocks {
+            if block.text.is_empty() {
+                continue;
+            }
+            if block.thinking {
+                let think = key + THINKING + index as u64;
+                let open = self.thinking_expanded ^ self.thinking_overrides.contains(&think);
+                if !row.fragments.is_empty() {
+                    rows.push(row);
+                }
+                row = PiSection {
+                    block: Some(PiBlock::Thinking(think)),
+                    ..PiSection::default()
+                };
+                row.line(
+                    if open {
+                        "▾ Pi thinking"
+                    } else {
+                        "▸ Pi thinking"
+                    },
+                    PiTone::Thinking,
+                );
+                if open {
+                    row.fragments.push(PiFragment::Markdown(&block.text));
+                }
+                rows.push(row);
+                row = PiSection::default();
+            } else {
+                if row.block.is_none() {
+                    row.block = Some(PiBlock::Body(key, index));
+                }
+                row.fragments.push(PiFragment::Markdown(&block.text));
+            }
+        }
+        if !row.fragments.is_empty() {
+            rows.push(row);
         }
     }
 }
@@ -444,8 +526,11 @@ impl ToolCounts {
             block: Some(PiBlock::Summary(key)),
             ..PiSection::default()
         };
-        if !open && self.failed > 0 {
-            row.entries.push((key, PiEntryKind::Error, None));
+        if !open {
+            row.entries.push((key, PiEntryKind::Tool, None));
+            if self.failed > 0 {
+                row.entries.push((key, PiEntryKind::Error, None));
+            }
         }
         let mut title = vec![(if open { "▾ Tools" } else { "▸ Tools" }.into(), Tool)];
         for (count, single, plural, tone) in [

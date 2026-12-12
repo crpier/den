@@ -15,7 +15,7 @@ pub use diagnostics::{Diagnostic, Severity};
 pub(crate) use rich_text::PLAIN_DESTINATION;
 pub use rich_text::{ImageReference, RichPart, RichSpan, RichText};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs,
     io::{self, Write},
     ops::Range,
@@ -575,6 +575,14 @@ impl Document {
 
     pub(crate) fn rendered_markdown(&self) -> Option<&rendered_markdown::RenderedMarkdown> {
         self.rendered_markdown.as_ref()
+    }
+
+    pub(crate) fn set_pi_prompt_fingerprints(&mut self, fingerprints: &HashMap<u64, [u8; 32]>) {
+        if let Some(rendered) = &mut self.rendered_markdown {
+            for entry in &mut rendered.pi_entries {
+                entry.prompt_fingerprint = fingerprints.get(&entry.key).copied();
+            }
+        }
     }
 
     pub(crate) fn from_generated_text(

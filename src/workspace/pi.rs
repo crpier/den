@@ -1,9 +1,11 @@
 //! A bounded client for one native Pi RPC conversation. Pi owns persistence.
 mod commands;
+mod compaction;
 mod controls;
 mod delivery;
 mod history_leaf;
 pub(in crate::workspace) mod interaction;
+mod session_directory;
 mod tools;
 pub(super) mod transcript;
 
@@ -166,6 +168,7 @@ pub enum PiEvent {
     Ready,
     Model(Option<PiModel>),
     SessionFile(PathBuf),
+    SessionWorkingDirectory(PathBuf),
     HistoryLeaf {
         request: u64,
         result: Result<Option<String>, String>,
@@ -272,8 +275,7 @@ struct Turn {
 struct ManualCompact {
     wire: String,
     id: u64,
-    observed_end: bool,
-    failure: Option<String>,
+    end: Option<compaction::End>,
 }
 
 struct Steering {
@@ -530,13 +532,23 @@ async fn run_child(
                         }
                     }
                 }
-                Some(PiAction::Tools(key)) => transcript.change_tools(key),
+                Some(PiAction::Tools(key)) => {
+                    transcript.change_tools(key);
+                    if key.is_none() {
+                        let feedback = transcript.tool_display_feedback();
+                        let _ = report(PiEvent::Notice(format!("{feedback} (live)"))).await;
+                    }
+                }
                 Some(PiAction::DiscoverCommands(sequence)) => {
                     let wire = format!("commands:{sequence}");
                     request(&mut writer, "get_commands", &wire).await?;
                     commands_pending = Some((sequence, wire, Instant::now() + RPC_TIMEOUT));
                 }
-                Some(PiAction::ToggleThinking) => transcript.toggle_thinking(),
+                Some(PiAction::ToggleThinking) => {
+                    transcript.toggle_thinking();
+                    let feedback = transcript.thinking_display_feedback();
+                    let _ = report(PiEvent::Notice(format!("{feedback} (live)"))).await;
+                }
                 Some(PiAction::Reply(reply)) => {
                     // Even if select! picks the input before the elapsed timer, don't send it.
                     let timed_out = turn.dialog.expired(Instant::now());
@@ -609,7 +621,7 @@ async fn run_child(
                         let wire = turn.wire_id("compact");
                         let mut command = json!({"type":"compact", "id":wire});
                         if !instructions.is_empty() { command["customInstructions"] = json!(instructions); }
-                        turn.compact = Some(ManualCompact { wire, id, observed_end: false, failure: None });
+                        turn.compact = Some(ManualCompact { wire, id, end: None });
                         turn.expect("compact");
                         write(&mut writer, command).await?;
                     }
@@ -726,18 +738,21 @@ async fn run_child(
                                         if let Some(count) = state.pending_messages { turn.remote_pending = count > 0; }
                                         let next_model = PiModel::parse(&data["model"]);
                                         context.model_window = data["model"]["contextWindow"].as_u64().filter(|&window| window > 0);
+                                        if id == "state" { refresh_stats = true; }
+                                        if let Some(path) = saved_session_file(data) {
+                                            if session_file.as_ref() != Some(&path) {
+                                                if let Some(directory) = session_directory::read(path.clone()).await {
+                                                    let _ = report(PiEvent::SessionWorkingDirectory(directory)).await;
+                                                }
+                                                let _ = report(PiEvent::SessionFile(path.clone())).await;
+                                            }
+                                            session_file = Some(path);
+                                        }
                                         let _ = report(PiEvent::SessionInfo {
                                             id: data["sessionId"].as_str().filter(|id| !id.is_empty()).map(brief),
                                             name: data["sessionName"].as_str().map(brief),
                                             thinking: thinking(&data["model"], &data["thinkingLevel"]),
                                         }).await;
-                                        if id == "state" { refresh_stats = true; }
-                                        if let Some(path) = saved_session_file(data) {
-                                            if session_file.as_ref() != Some(&path) {
-                                                let _ = report(PiEvent::SessionFile(path.clone())).await;
-                                            }
-                                            session_file = Some(path);
-                                        }
                                         if model != next_model {
                                             model = next_model;
                                             let _ = report(PiEvent::Model(model.clone())).await;
@@ -943,18 +958,18 @@ async fn run_child(
                                     }
                                     Some(id) if turn.compact.as_ref().is_some_and(|compact| id == compact.wire) && turn.completed("compact") => {
                                         if let Some(compact) = turn.compact.take() {
-                                            let result = if let Some(failure) = compact.failure { Err(failure) }
-                                                else if !success { Err(error()) }
-                                                else if compact.observed_end || message["data"]["summary"].is_string() { Ok(()) }
-                                                else { Err("Pi did not confirm a compaction result".into()) };
-                                            if result.is_ok() && !compact.observed_end {
+                                            let result = compaction::resolve(compact.end.as_ref(), &message);
+                                            if let Err(reason) = &result {
+                                                transcript.compaction_failed(reason);
+                                            } else if compact.end.is_none() {
                                                 let event = json!({"type":"compaction_end","reason":"manual","result":message["data"]});
+                                                transcript.observe(&event);
                                                 context.observe(&event);
                                                 let _ = report(PiEvent::ContextCompacted { estimated: context.estimated, window: context.model_window, automatic: context.automatic }).await;
                                             }
                                             turn.compacting = false;
                                             if !turn.running { turn.abort_pending = None; }
-                                            let _ = report(PiEvent::CompactFinished { id: compact.id, result }).await;
+                                            let _ = report(PiEvent::CompactFinished { id: compact.id, result: result.map_err(|reason| reason.chars().take(500).map(|ch| if ch.is_control() { ' ' } else { ch }).collect()) }).await;
                                             refresh_stats = true;
                                             refresh_saved = true;
                                         }
@@ -984,27 +999,25 @@ async fn run_child(
                                     let _ = report(PiEvent::Queue { steering, follow_up }).await;
                                 }
                             }
-                            Some("compaction_start" | "compaction_end") => {
-                                turn.compacting = message["type"] == "compaction_start";
-                                if !turn.compacting {
-                                    refresh_stats = true;
-                                    let failure = if message["aborted"] == true { Some("Compaction was aborted".into()) }
-                                        else if let Some(error) = message["errorMessage"].as_str() { Some(brief(error)) }
-                                        else if !message["result"].is_object() { Some("Pi did not return a compaction result".into()) }
-                                        else { None };
-                                    if let Some(compact) = &mut turn.compact && message["reason"] == "manual" {
-                                        compact.observed_end = true;
-                                        compact.failure = failure;
-                                    } else {
-                                        let (level, message) = failure.map_or_else(
-                                            || (PiNoticeLevel::Info, "Pi compacted the conversation".into()),
-                                            |error| (PiNoticeLevel::Warning, format!("Pi compaction did not complete: {error}")),
-                                        );
-                                        let _ = report(PiEvent::Feedback { level, message }).await;
-                                    }
+                            Some("compaction_start") => turn.compacting = true,
+                            Some("compaction_end") => {
+                                turn.compacting = false;
+                                refresh_stats = true;
+                                let end = compaction::End::parse(&message);
+                                if end.reason().is_none() {
+                                    transcript.observe(&message);
                                 }
-                                if let Some(error) = transcript.observe(&message) {
-                                    let _ = report(PiEvent::Notice(error)).await;
+                                if let Some(compact) = &mut turn.compact && message["reason"] == "manual" {
+                                    // The matching RPC response is the only feedback path for this attempt.
+                                    compact.end = Some(end);
+                                } else {
+                                    let (level, message) = if let Some(reason) = end.reason() {
+                                        transcript.compaction_failed(reason);
+                                        (PiNoticeLevel::Warning, format!("Compaction: {}", brief(reason)))
+                                    } else {
+                                        (PiNoticeLevel::Info, "Pi compacted the conversation".into())
+                                    };
+                                    let _ = report(PiEvent::Feedback { level, message }).await;
                                 }
                             }
                             Some("message_start" | "message_end" | "message_update" | "tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {

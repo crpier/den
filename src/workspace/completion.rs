@@ -366,8 +366,7 @@ impl Workspace {
 
     fn path_completion_pi_generation(&self) -> Option<u64> {
         if self.document.is_pi_draft() {
-            self.attached_pi_directory()
-                .map(|(generation, _)| generation)
+            self.attached_pi_generation()
         } else {
             None
         }

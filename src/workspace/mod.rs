@@ -351,6 +351,9 @@ impl Workspace {
     }
 
     pub fn handle(&mut self, input: Input) -> Option<Effect> {
+        if !matches!(input, Input::Escape | Input::Control('c')) {
+            self.cancel_pi_prompt_read();
+        }
         self.track_coverage_input(|workspace| workspace.handle_input(input))
     }
 

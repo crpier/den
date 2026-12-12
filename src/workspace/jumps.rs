@@ -209,7 +209,7 @@ impl Jumps {
     pub fn plan(
         &self,
         pane: PaneId,
-        current: Location,
+        current: Option<&Location>,
         backward: bool,
         count: usize,
     ) -> Option<Travel> {
@@ -219,10 +219,10 @@ impl Jumps {
             Some(index) => (index, None),
             None if backward => {
                 let last = trail.entries.back()?;
-                if last.location == current {
+                if current == Some(&last.location) {
                     (len - 1, None)
                 } else {
-                    (len, Some(Jump::new(current)))
+                    (len, current.cloned().map(Jump::new))
                 }
             }
             None => return None,

@@ -1,6 +1,8 @@
 use super::*;
 use crate::{
-    document::rendered_markdown::{PiSection, PiToolDiff, PiToolResult, render_pi_transcript},
+    document::rendered_markdown::{
+        PiFragment, PiSection, PiToolDiff, PiToolResult, render_pi_transcript,
+    },
     editing::Input,
     terminal_ui::render_with_theme,
     theme::Theme,
@@ -377,6 +379,46 @@ fn folding_thinking_and_compaction_returns_hidden_body_to_its_own_header() {
         );
         w.update_pi_buffer(w.active_document_id(), render(1, false), false);
         assert!(w.document.line(w.cursor_line()).starts_with("▸ Fold label"));
+    }
+}
+
+#[test]
+fn tool_actions_ignore_live_separators_but_reach_literal_blank_lines() {
+    for expanded in [false, true] {
+        let output = "First line\n\nLast line\n";
+        let mut call = tool(false, output);
+        if expanded {
+            call.fragments
+                .push(PiFragment::Literal(output.into(), None, PiTone::Plain));
+        }
+        let doc =
+            render_pi_transcript([call, message(2, PiEntryKind::Assistant, "Reply")], 0).unwrap();
+        let mut w = workspace(doc);
+        let transcript = w.active_document_id();
+        assert_eq!(w.pi_fold_key_at_caret(), Some(12));
+        if expanded {
+            let internal_blank = w.document.line_start(2);
+            w.land_at(internal_blank);
+            assert_eq!(w.document.line(w.cursor_line()), "");
+            keys(&mut w, "K");
+            assert_eq!(w.document.generated_label(), Some("Pi tool result"));
+            input(&mut w, Input::Control('o'));
+            assert_eq!(w.active_document_id(), transcript);
+            assert_eq!(w.view.cursor, internal_blank);
+            assert!(matches!(
+                w.handle(Input::Enter),
+                Some(Effect::Pi(PiRequest::Tools(Some(12))))
+            ));
+        }
+        let separator = w.document.line_of(header(&w, 2)) - 1;
+        w.land_at(w.document.line_start(separator));
+        assert_eq!(w.document.line(w.cursor_line()), "");
+        assert_eq!(w.pi_fold_key_at_caret(), None);
+        keys(&mut w, "K");
+        assert_eq!(w.active_document_id(), transcript);
+        assert_eq!(w.message, "No link under the caret");
+        input(&mut w, Input::Enter);
+        assert!(w.document.is_pi_draft());
     }
 }
 

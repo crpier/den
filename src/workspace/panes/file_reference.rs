@@ -70,8 +70,7 @@ impl Workspace {
         let reader = self.document.rendered_markdown();
         let web_base = self.document.web_snapshot_url();
         let pi_generation = if self.document.is_pi() {
-            self.attached_pi_directory()
-                .map(|(generation, _)| generation)
+            self.attached_pi_generation()
         } else {
             None
         };

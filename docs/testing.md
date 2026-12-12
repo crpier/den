@@ -233,6 +233,18 @@ In private Ghostty (1120×580, 108×24 cells, 13 pt JetBrainsMono Nerd Font), a 
 
 ## Pi conversation
 
+### Session, transcript and history regressions
+
+Use disposable Pi 1.10.0 sessions and a loopback model. These are manual terminal checks in addition to the automated suites below.
+
+- Give directories A and B different `marker.txt` contents and unique filenames. Store sessions elsewhere. Launch in A, resume B by absolute path and through `Space ps` → `Ctrl-f`. Compare `Space pS`, draft `./`, native `pwd` and `read`, and `gf`. Insert A’s file from `sF`: it must not become a relative B path. Repeat after `Space pn`, switch back to A, and check a missing B directory is reported. Put a rename between two 85 KiB padding records and search for the attached name.
+- Leave unsent text below the transcript. Open session info or a tool result, focus the draft and return with `Ctrl-c` twice at 65×17. Compare the pane boundary and caret with the original. Switch and start fresh from snapshot views, then cycle buffers. Resume the old conversation to check its draft.
+- Use five tool-only rounds (one failed) and one answer. Compare live and saved summaries, tool and error motions, `K`, Enter on a separator versus a detail line, and `Space pf` before and after `Ctrl-f` (one prompt, two total passages). Revisit a saved page after changing tools and thinking, and compare with live.
+- Check `[p` at the oldest prompt of a one-page session. In a compacted session with a tool-only middle page, jump backward from the first live prompt, then forward with a count across the gap. Pause the disposable RPC process during a read, cancel, resume it and request another page. Only the outstanding read should offer Esc.
+- Try compaction on a tiny session, refuse summarization at the loopback provider both immediately and after a queued turn, and abort a delayed compaction. Check for one cause per attempt in `:messages`, no progress entries and no success on failure. The queue suite below covers success.
+
+### PTY suites
+
 `python3 scripts/nest-pty.py --binary target/debug/den` uses an isolated offline Nest fixture and a Unix-socket stub. It checks checkout creation, attach and fork, queued follow-ups and steers, draft recovery, annotations, partial replies before commitment, inline cache warnings, and live and reattached tool history. The Pi PTY runs a real `read` against a disposable file and checks that its call, argument, and result remain visible on resume without a new model request. A workspace regression opens Pi in a new tab while Nest stays attached and verifies that the Nest draft remains separate.
 
 `python3 scripts/pi-pty.py --binary target/debug/den` drives Den and real Pi 1.10 RPC in a controlling terminal. It uses a disposable home, private extension and session directories and a loopback model, not user credentials or configuration. To isolate one group, pass `--suite baseline`, `--suite questions` or `--suite queue`.
@@ -246,7 +258,11 @@ Workspace tests cover an acknowledgment arriving after the draft tab closed, pre
 
 ## Git diff viewer
 
+**Open Buffers:** Stage a change and make a different working edit to the same file. Open `:gitdiffall --staged`, move onto a removed row, then `gT` and filter `:buffers` for `Git diff`. The preview must highlight that row in the patch. Enter must return to the same review row, not empty editable text. Check that `Ctrl-v` and a marked batch refuse without opening a split or changing files. With `Space E` beside the review, close just the review or run `:only` from Explorer. The comparison must disappear from Open Buffers and alternate history without disturbing the working file. Repeat with an unstaged working file: splitting, editing and saving must still work.
+
 For `Space xx`, use distinct HEAD, index, working-tree and unsaved versions. Verify that an unstaged edit appears in the original tab and can be undone there. Focus Changes, move inside a path, search and yank part of the name, then paste in the working file. In a staged or [historical review](../tests/revision_diff.rs), check the visible caret, search, Visual yank and `gf` without losing the comparison. On a deleted path, verify the historical text is still navigable after `gf` and the path stays absent. For a deletion inside a surviving file, use `]u` to reach the removed text, then return to the live buffer. Check disk and index independently.
+
+Private Ghostty (1120×640, 111×28 cells, JetBrainsMono Nerd Font 13, 68 frames at 8 Hz) showed a staged `price + shipping` in the picker instead of the working `price.saturating_add(shipping)`. Enter restored the caret on the removed `price` line. `j` moved to the addition and `gf` opened the working file.
 
 Private offscreen Ghostty (1120×580, 111×26 cells, JetBrainsMono Nerd Font 13, sampled at 8 fps) captured `Space xx` → Unstaged changes, inserting `// ` in `rename.rs`, `gT` to the original tab, `gt` back, undo, `Ctrl-h`, word motions within the path, Visual yank and `Ctrl-l`. Separate stills show a Visual selection in the index version and `gf` returning to the buffer with an unsaved prefix. Constrained PTYs also checked horizontal movement in Changes at 35×9 and a staged selection across widths from 42 down to 17 columns.
 

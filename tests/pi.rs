@@ -345,14 +345,18 @@ fn pi_compaction_waits_for_new_arrivals_during_idle_preflight() {
         (next, instructions.as_str(), next_since),
         (id, "Keep the tests", since)
     );
+    w.take_feedback();
     event(
         &mut w,
         PiEvent::CompactFinished {
             id,
-            result: Err("aborted".into()),
+            result: Err("Canceled".into()),
         },
     );
-    assert!(w.message.contains("did not complete: aborted"));
+    assert!(
+        w.take_feedback().is_empty(),
+        "the result is not logged again as command feedback"
+    );
     assert!(event(&mut w, PiEvent::Ready).is_none());
 }
 
@@ -383,7 +387,10 @@ fn pi_auto_compaction_satisfies_only_a_request_for_that_work() {
         )
         .is_none()
     );
-    assert!(w.message.contains("already compacted"));
+    assert!(
+        w.take_feedback().is_empty(),
+        "the result is not logged again as command feedback"
+    );
     assert!(matches!(
         keys(&mut w, " pC"),
         Some(Effect::Pi(PiRequest::CompactCheck { since: 1, .. }))

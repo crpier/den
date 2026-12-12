@@ -58,9 +58,13 @@ Pi 1.10.0 exposes tree reading but not navigation over standard RPC. A Pi extens
 
 **Agreed scope:** Keep Pi’s transcript and draft together in a dedicated tab. Display context, activity, queue counts and ongoing extension status there, not in other tabs or the global tab bar. Switching tabs does not stop Pi.
 
-**Implemented:** `Space ps` / `:pisessions` starts in the current checkout or the working directory outside Git. Toggle all checkouts with `Ctrl-f`; scope applies before the 256-session cap. `*` marks the attached session and `!` marks a checkout mismatch. Filter by name, opening prompt or working directory. Browse while working; switch when idle. `:piname NAME` renames the attached idle session.
+**Implemented:** `Space ps` / `:pisessions` starts in the current checkout or the working directory outside Git. Toggle all checkouts with `Ctrl-f`; scope applies before the 256-session cap. `*` marks the attached session and `!` marks a checkout mismatch. Filter by name, opening prompt or working directory. Browse while working; switch when idle. `:piname NAME` renames the attached idle session. Use Pi’s reported name for the attached file, including for filtering. Other files use bounded head/tail samples; a missed rename can hide a match. When names are sampled, offer `:pi /absolute/session.jsonl` rather than reading entire sessions during discovery.
 
 Use the same picker for `/resume`. `Space pn` (`:pinew`) starts a fresh session; `Space pN` opens `:piname ` to rename the active session. The `/new` and `/name` actions open editable commands for confirmation. Preserve unsent drafts with their originating sessions. Neither starting nor resuming sends a prompt or changes Den’s project pin.
+
+The transcript, session info, tool output and saved history share the reading pane above the draft. Returning through the draft restores the transcript there at its previous position. Switching sessions or starting fresh retires the previous session’s generated snapshots, including from buffer cycling.
+
+Pi’s logical working directory can differ from both the launch directory and the session file’s parent. On resume, read the header of the file Pi actually attached (up to 64 KiB). Use that directory for session info, draft path completion, path insertion and relative transcript references. A fresh session inherits it. If the directory cannot be established, don’t silently resolve Pi paths against Den’s checkout.
 
 ## Model and thinking controls
 
@@ -94,9 +98,13 @@ Use the same picker for `/resume`. `Space pn` (`:pinew`) starts a fresh session;
 
 **Controls:** In the transcript, use `]p` / `[p` for user prompts, `]a` / `[a` for assistant replies, `]t` / `[t` for tool calls and `]e` / `[e` for errors. Keep tool motions local to the transcript: in source buffers `]t` / `[t` still navigate TODOs. Enter toggles the fold under the caret. Preserve the reader’s position through streaming, folding and refresh. `G` jumps to the latest activity and resumes following it. Load older history on demand, including pre-compaction entries. Reading history does not restore model context.
 
-Use `Space pf` to preview an exchange and jump to it in the current transcript, not to switch sessions or change the next prompt. Search user prompts by default; `Ctrl-f` includes assistant replies. Ordinary transcript search remains available.
+Use `Space pf` to preview an exchange and jump to it in the current transcript, not to switch sessions or change the next prompt. Search user prompts by default; `Ctrl-f` adds substantive replies, including image placeholders, not tool-only or thinking-only rounds. Count matches against the selected scope. Ordinary transcript search remains available.
 
-`Space pB` / `:pihistory` reads the saved active branch, confirming Pi’s current leaf with a `get_entries` cursor rather than assuming the newest record belongs to that branch. Repeat for older pages, use `:pihistory newer` to go forward or `:pihistory live` to return. The reader bounds the snapshot (512 MiB, 250,000 entries, 32 MiB per record), pages (up to 48 entries, targeting 256 KiB of input with a single larger entry allowed) and message previews. Saved pages use the same fold display as the live transcript. Enter, `Space pt` and `Space pT` on a saved page change only its local view. It does not reconstruct missing history or navigate branches.
+Summary mode omits empty assistant headings for hidden calls. A closed summary is one tool stop (also an error stop if any call failed). Enter reveals the individual calls, which replace the summary as tool stops. `K` inspects one call, not the group. Fold actions include detail lines, even internal blank lines in literal output, but exclude separators.
+
+Prompt motions count prompts, not pages. At the start of live context, match the first live prompt on the active saved branch by entry ID or, when RPC omits IDs, a unique match on timestamp and full content. Jump strictly before it. If the match is ambiguous or missing, stay put and suggest explicit browsing. Within saved history, skip pages without prompts in either direction. A miss at either end leaves the reader in place.
+
+`Space pB` / `:pihistory` reads the saved active branch, confirming Pi’s current leaf with a `get_entries` cursor rather than assuming the newest record belongs to that branch. Repeat for older pages, use `:pihistory newer` to go forward or `:pihistory live` to return. The reader bounds the snapshot (512 MiB, 250,000 entries, 32 MiB per record), pages (up to 48 entries, targeting 256 KiB of input with a single larger entry allowed) and message previews. Saved pages use the same fold display as the live transcript. Tool and thinking display choices on a saved page last across pages of that snapshot, independently of live settings. Enter overrides are page-local. Reopening from live starts at the defaults. It does not reconstruct missing history or navigate branches.
 
 ## Paths and annotations
 

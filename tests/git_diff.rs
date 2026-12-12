@@ -1580,7 +1580,10 @@ fn complete_picker(w: &mut Workspace, mut effect: Option<Effect>) {
     while let Some(Effect::Picker(request)) = effect {
         effect = w.finish_picker(request.run());
     }
-    assert!(effect.is_none(), "unexpected effect while filtering buffers");
+    assert!(
+        effect.is_none(),
+        "unexpected effect while filtering buffers"
+    );
 }
 
 fn filter_buffer_picker(w: &mut Workspace, query: &str) {
@@ -1606,7 +1609,11 @@ async fn buffer_picker_refuses_to_split_a_staged_comparison() {
     filter_open_buffers(&mut w, "Git diff");
     for input in [Input::Control('v'), Input::Control('s')] {
         assert!(w.handle(input).is_none());
-        assert_eq!(w.active_pane(), owner, "must not open a bare snapshot split");
+        assert_eq!(
+            w.active_pane(),
+            owner,
+            "must not open a bare snapshot split"
+        );
         assert_eq!(w.pane_count(), 1);
         assert!(w.message.contains("Cannot split a Git comparison"));
         assert!(w.picker().is_some());
@@ -1618,6 +1625,98 @@ async fn buffer_picker_refuses_to_split_a_staged_comparison() {
         assert_eq!(w.pane_count(), 1);
         assert!(w.prompt().is_none() && !w.should_quit);
     }
+}
+
+#[tokio::test]
+async fn buffer_picker_previews_and_focuses_a_parked_staged_review() {
+    let (_dir, root) = fixture();
+    let path = root.join("src/price.txt");
+    fs::write(&path, "disk_working_marker\na\nb\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    keys(&mut w, "ccunsaved_working_marker\x1b");
+    let source = w.active_pane();
+    let source_caret = (w.cursor_line(), w.cursor_column());
+    diff(&mut w, ":gitdiffall --staged\n").await;
+    let owner = w.active_pane();
+    frame(&mut w, 139, 20);
+    keys(&mut w, "jjl");
+
+    let mut terminal = Terminal::new(TestBackend::new(139, 20)).unwrap();
+    let mut preview = |w: &mut Workspace, caret_text: &str| {
+        let selection = w.picker().unwrap().selection();
+        let reply = w.next_picker_preview().unwrap().run();
+        w.finish_picker_preview(reply);
+        assert_eq!(w.picker().unwrap().selection(), selection);
+        assert!(w.next_picker_preview().is_none());
+        assert_eq!(w.active_pane(), source);
+        assert_eq!((w.cursor_line(), w.cursor_column()), source_caret);
+        terminal
+            .draw(|frame| terminal_ui::render(frame, w))
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        let rows: Vec<_> = (1..18)
+            .map(|y| {
+                let text: String = (70..129).map(|x| screen[(x, y)].symbol()).collect();
+                // The preview highlights the caret's line, not just the first row.
+                if text.contains(caret_text) {
+                    assert_eq!(
+                        screen[(70, y)].bg,
+                        den::theme::Theme::default().picker_preview_line.into()
+                    );
+                }
+                text
+            })
+            .collect();
+        let text = rows.join("\n");
+        assert!(text.contains(caret_text), "{text}");
+        text
+    };
+
+    for (focus_tree, input) in [(false, Input::Enter), (true, Input::Control('o'))] {
+        if focus_tree {
+            w.handle(Input::Control('h'));
+            keys(&mut w, "Gl");
+        }
+        let (_, parked_caret) = frame_with_cursor(&mut w, 139, 20);
+        keys(&mut w, "gT");
+        filter_open_buffers(&mut w, "Git diff");
+        let text = preview(
+            &mut w,
+            if focus_tree {
+                "staged-only.txt"
+            } else {
+                "staged_price"
+            },
+        );
+        assert_eq!(text.contains("original_price"), !focus_tree);
+        assert!(!text.contains("working_marker"), "{text}");
+        assert!(frame(&mut w, 139, 20).contains("Buffers · Enter open · Ctrl-o focus"));
+
+        // Change the query after previewing; the picker still owns input.
+        w.handle(Input::Control('u'));
+        filter_buffer_picker(&mut w, "price.txt");
+        let text = preview(&mut w, "unsaved_working_marker");
+        assert!(!text.contains("disk_working_marker") && !text.contains("staged_price"));
+        w.handle(Input::Control('u'));
+        filter_buffer_picker(&mut w, "Git diff");
+        assert!(w.handle(input).is_none());
+        assert_eq!(w.active_pane(), owner);
+        assert!(w.picker().is_none());
+        assert_eq!(frame_with_cursor(&mut w, 139, 20).1, parked_caret);
+    }
+}
+
+#[tokio::test]
+async fn buffer_picker_reports_an_empty_staged_review() {
+    let (_dir, root) = fixture();
+    git(&root, &["reset", "-q", "HEAD", "--", "."]);
+    let mut w = Workspace::open(&root.join("src/price.txt")).unwrap();
+    diff(&mut w, ":gitdiffall --staged\n").await;
+    keys(&mut w, "gT");
+    filter_open_buffers(&mut w, "Git diff");
+    let reply = w.next_picker_preview().unwrap().run();
+    w.finish_picker_preview(reply);
+    assert!(frame(&mut w, 139, 20).contains("No text to preview"));
 }
 
 #[tokio::test]
@@ -1664,7 +1763,10 @@ async fn buffer_picker_refuses_a_batch_with_a_marked_comparison_even_when_filter
     complete_picker(&mut w, effect);
     filter_buffer_picker(&mut w, "price.txt");
     for input in [Input::Enter, Input::Control('v')] {
-        assert!(w.handle(input).is_none(), "batch must be refused before loading");
+        assert!(
+            w.handle(input).is_none(),
+            "batch must be refused before loading"
+        );
         assert_eq!(w.active_pane(), source);
         assert_eq!(w.pane_count(), 1);
         assert_eq!(w.document.path(), Some(path.as_path()));
@@ -1689,8 +1791,15 @@ async fn buffer_picker_still_splits_and_writes_the_live_comparison_file() {
     assert_ne!(w.active_pane(), comparison);
     assert_eq!(w.pane_count(), 2);
     keys(&mut w, "gg0iSAVED_\x1b");
-    let Some(Effect::Save { request, quit_after }) = keys(&mut w, ":wq\n") else {
-        panic!("expected a backing-file write from the split: {}", w.message);
+    let Some(Effect::Save {
+        request,
+        quit_after,
+    }) = keys(&mut w, ":wq\n")
+    else {
+        panic!(
+            "expected a backing-file write from the split: {}",
+            w.message
+        );
     };
     assert!(quit_after);
     w.finish_pane_save(document, w.active_pane(), request.write(), quit_after);
@@ -1698,7 +1807,39 @@ async fn buffer_picker_still_splits_and_writes_the_live_comparison_file() {
     assert_eq!(w.pane_count(), 1);
     assert_eq!(w.active_document_id(), document);
     assert!(!w.document.is_dirty());
-    assert!(fs::read_to_string(path).unwrap().starts_with("SAVED_working_staged_price\n"));
+    assert!(
+        fs::read_to_string(path)
+            .unwrap()
+            .starts_with("SAVED_working_staged_price\n")
+    );
+}
+
+#[tokio::test]
+async fn closing_a_buffer_beside_a_snapshot_does_not_reuse_the_comparison_as_fallback() {
+    let (_dir, root) = fixture();
+    let path = root.join("src/price.txt");
+    let mut w = Workspace::open(&path).unwrap();
+    let file = w.active_document_id();
+    w.layout_panes(139, 20);
+    diff(&mut w, ":gitdiffall --staged\n").await;
+    let owner = w.active_pane();
+    let comparison = w.active_document_id();
+    let Some(Effect::Open(request)) = keys(&mut w, &format!(":vsplit {}\n", path.display())) else {
+        panic!("expected a split with the working file: {}", w.message);
+    };
+    w.finish_open(request.read(None));
+    let editor = w.active_pane();
+    w.handle(Input::Control('6'));
+    assert_eq!(w.active_pane(), editor);
+    assert_eq!(w.active_document_id(), file);
+    keys(&mut w, ":bd\n");
+    assert_eq!(w.active_pane(), editor);
+    assert_ne!(w.active_document_id(), comparison);
+    assert!(w.document.path().is_none() && w.document.is_empty());
+    filter_open_buffers(&mut w, "Git diff");
+    w.handle(Input::Enter);
+    assert_eq!(w.active_pane(), owner);
+    assert_eq!(w.active_document_id(), comparison);
 }
 
 #[tokio::test]
@@ -1725,19 +1866,93 @@ async fn closing_the_comparison_does_not_make_its_placeholder_reopenable() {
     keys(&mut w, ":close\n");
     assert_eq!(w.active_pane(), working);
     assert_eq!(w.pane_count(), 1);
-    filter_open_buffers(&mut w, "Git diff");
-    for input in [Input::Enter, Input::Control('o')] {
-        assert!(w.handle(input).is_none());
-        assert!(w.message.contains("Git comparison has no window"));
-        assert_eq!(w.document.path(), Some(path.as_path()));
-        assert!(w.picker().is_some());
-    }
+    let effect = keys(&mut w, ":buffers\n");
+    complete_picker(&mut w, effect);
+    assert_eq!(
+        w.picker().unwrap().len(),
+        1,
+        "only the working file remains"
+    );
+    let effect = w.handle(Input::Paste("Git diff".into()));
+    complete_picker(&mut w, effect);
+    assert!(w.picker().unwrap().is_empty());
     w.handle(Input::Control('c'));
+    w.handle(Input::Control('6'));
+    assert_eq!(w.message, "No alternate buffer");
     keys(&mut w, ":bd\n");
     keys(&mut w, "inew scratch\x1b");
     assert_eq!(w.document.snapshot().to_string(), "new scratch");
     assert!(keys(&mut w, ":w\n").is_none());
     assert_eq!(w.prompt().unwrap().text, "w ");
+}
+
+#[tokio::test]
+async fn removing_the_comparison_beside_explorer_keeps_other_tabs_and_rejects_stale_rows() {
+    use den::editing::{Command as EditCommand, panes::PaneCommand};
+
+    for command in [":close\n", ":only\n", "stale picker"] {
+        let (_dir, root) = fixture();
+        let path = root.join("src/price.txt");
+        let disk = fs::read_to_string(&path).unwrap();
+        let mut w = Workspace::open(&path).unwrap();
+        let source = w.active_pane();
+        let file = w.active_document_id();
+        keys(&mut w, "iunsaved_\x1b");
+        frame(&mut w, 139, 20);
+        diff(&mut w, ":gitdiffall --staged\n").await;
+        let owner = w.active_pane();
+        let Some(Effect::Explorer(open)) = keys(&mut w, " E") else {
+            panic!(
+                "expected Explorer beside the staged comparison: {}",
+                w.message
+            );
+        };
+        w.finish_explorer(open.run().await);
+        let explorer = w.active_pane();
+        let explorer_item = w.active_document_id();
+        assert_ne!(explorer, owner);
+        assert_eq!(w.pane_count(), 2);
+
+        if command == "stale picker" {
+            filter_open_buffers(&mut w, "Git diff");
+            // Remove the owner while a picker still has its old candidate list.
+            assert!(w.execute(EditCommand::Pane(PaneCommand::Only)).is_none());
+            let reply = w.next_picker_preview().unwrap().run();
+            w.finish_picker_preview(reply);
+            assert!(frame(&mut w, 139, 20).contains("Buffer preview unavailable"));
+            for input in [Input::Enter, Input::Control('o'), Input::Control('v')] {
+                assert!(w.handle(input).is_none());
+                assert_eq!(w.message, "This buffer is no longer open");
+                assert!(w.picker().is_some());
+            }
+            w.handle(Input::Control('c'));
+        } else {
+            if command == ":close\n" {
+                w.handle(Input::Control('l'));
+                assert_eq!(w.active_pane(), owner);
+            }
+            keys(&mut w, command);
+        }
+        assert_eq!(w.active_pane(), explorer);
+        assert_eq!(w.active_document_id(), explorer_item);
+        assert_eq!(w.pane_count(), 1);
+        assert_eq!(w.tab_count(), 2);
+        w.handle(Input::Control('6'));
+        assert_eq!(w.message, "No alternate buffer");
+        let effect = keys(&mut w, ":buffers\n");
+        complete_picker(&mut w, effect);
+        assert_eq!(
+            w.picker().unwrap().len(),
+            2,
+            "only Explorer and the source file remain"
+        );
+        w.handle(Input::Control('c'));
+        keys(&mut w, "gT");
+        assert_eq!(w.active_pane(), source);
+        assert_eq!(w.active_document_id(), file);
+        assert_eq!(w.document.snapshot().to_string(), format!("unsaved_{disk}"));
+        assert_eq!(fs::read_to_string(path).unwrap(), disk);
+    }
 }
 
 #[tokio::test]

@@ -80,7 +80,7 @@ impl Workspace {
             self.register_open_document(report, false).0
         };
         self.pi.session_info = Some(id);
-        self.switch_window_buffer(id);
+        self.open_pi_reading_snapshot(id);
         self.prepare_active_viewport();
     }
 
@@ -103,6 +103,17 @@ impl Workspace {
     pub(crate) fn pi_pending_label(&self) -> Option<String> {
         let pending = self.pi_pending();
         let queued = pending.steers + pending.pi_follow_ups + pending.den_follow_ups;
+        if self.pi.state == State::Idle
+            && queued == 0
+            && self
+                .pi
+                .delivery
+                .compact
+                .as_ref()
+                .is_some_and(|row| self.pi.delivery.compact_probe == Some(row.id))
+        {
+            return Some("Checking compaction…".into());
+        }
         match (queued, pending.compact) {
             (0, false) => None,
             (0, true) => Some("Compact queued".into()),
@@ -142,7 +153,11 @@ impl Workspace {
             .session_file
             .as_ref()
             .map(|file| file.to_string_lossy());
-        let directory = self.pi.directory.to_string_lossy();
+        let directory = self
+            .pi
+            .directory
+            .as_deref()
+            .map(|cwd| cwd.to_string_lossy());
         let model = self.pi_model().map(|model| model.label());
         let context = stats.and_then(|stats| stats.context).map(|(used, window)| {
             let used = match used {
@@ -176,7 +191,11 @@ impl Workspace {
                 file.as_deref().unwrap_or("Not reported"),
                 Plain,
             ),
-            ("Working directory", &directory, Plain),
+            (
+                "Working directory",
+                directory.as_deref().unwrap_or("Unverified"),
+                Plain,
+            ),
             ("Model", model.as_deref().unwrap_or("Unavailable"), Plain),
             (
                 "Thinking effort",

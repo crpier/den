@@ -86,6 +86,7 @@ enum Input {
     Grep(super::grep::Hit),
     GrepBuffer(super::grep::Hit, Rope),
     Buffer(Rope, Option<PathBuf>, Option<usize>),
+    Message(&'static str),
     Directory(PathBuf),
     Register(crate::editing::registers::RegisterValue),
     Diff(PathBuf, String),
@@ -266,7 +267,12 @@ impl Workspace {
             };
             Some(match target {
                 Target::Path { root, relative } => Input::File(root.join(relative), None),
-                Target::Document { id, .. } => return buffer(*id, self.picker_buffer_line(*id)),
+                Target::Document { id, .. } => match self.open_item_preview(*id) {
+                    Ok((doc, line)) => {
+                        Input::Buffer(doc.snapshot(), doc.path().map(Path::to_path_buf), line)
+                    }
+                    Err(message) => Input::Message(message),
+                },
                 Target::Diagnostic {
                     document, issue, ..
                 } => return buffer(*document, Some(issue.line)),
@@ -476,6 +482,7 @@ impl PickerPreviewRequest {
                 })
             }
             Input::Buffer(text, path, line) => Ok(text_preview(text, path.as_deref(), line)),
+            Input::Message(message) => Ok(Preview::Message(message)),
             Input::Directory(path) => directory(&path, &self.token).map(Preview::Directory),
             Input::Register(value) => Ok(register_preview(value.text())),
             Input::Diff(path, status) => diff(&path, &status, &self.token).map(Preview::Diff),

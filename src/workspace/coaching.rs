@@ -420,7 +420,8 @@ mod tests {
         ] {
             assert!(press(&mut w, keys).is_none());
             assert_eq!(w.take_shortcut_tip(), tip);
-            assert!(w.take_feedback().contains("after pending work"));
+            assert!(w.take_feedback().is_empty());
+            assert_eq!(w.pi_pending_label().as_deref(), Some("Compact queued"));
             assert_eq!(w.pi_queue_count(), 1);
         }
         assert!(press(&mut w, ":piqueue\n").is_none());

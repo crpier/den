@@ -443,13 +443,16 @@ impl DiffViewer {
         }
     }
 
-    fn owns_pending_text_input(&self) -> bool {
-        let target = if self.tree_focus {
-            Some(&*self.tree)
+    pub(super) fn text_target(&self) -> Option<&ModalTarget> {
+        if self.tree_focus {
+            Some(&self.tree)
         } else {
             self.snapshot.as_ref().map(|patch| &patch.buffer)
-        };
-        target.is_some_and(|target| {
+        }
+    }
+
+    fn owns_pending_text_input(&self) -> bool {
+        self.text_target().is_some_and(|target| {
             !target.modal.is_idle_normal() || target.direct_search_feedback().is_some()
         })
     }
@@ -580,10 +583,6 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|restore| restore.document == id)
         })
-    }
-
-    pub(in crate::workspace) fn diff_placeholder(&self, id: DocumentId) -> bool {
-        self.panes.diffs.placeholders.contains(&id)
     }
 
     pub(super) fn start_git_diff(&mut self, options: GitDiffOptions) -> Option<Effect> {
@@ -1127,7 +1126,7 @@ impl Workspace {
             Load::Open(options) => {
                 let restore = if !options.here {
                     None
-                } else if self.diff_placeholder(pending.document) {
+                } else if self.panes.diffs.placeholders.contains(&pending.document) {
                     // Replacing a snapshot cannot make its backing placeholder
                     // the previous editor view.
                     self.diff_viewer(pending.pane)
@@ -1201,7 +1200,6 @@ impl Workspace {
         } else {
             self.panes.diffs.items.insert(pending.pane, viewer);
             self.show_document_for_diff(document);
-            self.retire_diff_placeholder(pending.document, document, pending.pane);
             if editable
                 && (changing_buffer || matches!(pending.kind, Load::Open(_)))
                 && let Some(line) = first_hunk
@@ -1389,30 +1387,6 @@ impl Workspace {
         });
     }
 
-    pub(super) fn retire_diff_placeholder(
-        &mut self,
-        prior: DocumentId,
-        current: DocumentId,
-        pane: PaneId,
-    ) {
-        // A temporary missing-file/empty view is not another scratch file.
-        if prior == current
-            || !self.panes.diffs.placeholders.contains(&prior)
-            || self.panes.views.values().any(|view| view.document == prior)
-            || self.panes.tabs.open_elsewhere(prior)
-        {
-            return;
-        }
-        if self.diff_keeps_buffer(prior) {
-            return;
-        }
-        self.panes.diffs.placeholders.remove(&prior);
-        self.panes.recent.retain(|&id| id != prior);
-        self.panes.alternate.retain(|_, id| *id != prior);
-        debug_assert_eq!(self.active_pane(), pane);
-        self.drop_parked_buffer(prior);
-    }
-
     fn enter_diff_tree(&mut self) -> Option<Effect> {
         let pane = self.active_pane();
         let viewer = self.panes.diffs.items.get_mut(&pane)?;
@@ -1576,12 +1550,8 @@ impl Workspace {
                 else {
                     return Routing::PassThrough;
                 };
-                let placeholder = (!viewer.editable).then_some(viewer.document);
                 self.panes.diffs.items.remove(&pane);
                 self.show_document(restore.document, None);
-                if let Some(id) = placeholder {
-                    self.retire_diff_placeholder(id, restore.document, pane);
-                }
                 self.view = restore.position.into();
                 self.view.normalize_positions(&self.document, true);
                 self.bind_current_jumps();

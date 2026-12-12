@@ -33,7 +33,7 @@ fn plain_char(ch: char) -> bool {
 impl Workspace {
     pub(in crate::workspace) fn editor_path_base(&self) -> Option<&Path> {
         if self.document.is_pi_draft() {
-            return self.attached_pi_directory().map(|(_, directory)| directory);
+            return self.attached_pi_directory();
         }
         self.document
             .path()

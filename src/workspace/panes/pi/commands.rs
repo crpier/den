@@ -84,7 +84,7 @@ pub(in crate::workspace) struct Row<'a> {
 
 impl Workspace {
     pub(in crate::workspace) fn pi_command_epoch(&self) -> Option<u64> {
-        self.attached_pi_directory()
+        self.attached_pi_generation()
             .map(|_| self.pi.selection_epoch)
     }
 
@@ -113,7 +113,7 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn pi_command_notice(&self) -> Option<&str> {
-        if self.attached_pi_directory().is_none() {
+        if self.attached_pi_generation().is_none() {
             Some("Pi session changed")
         } else if self.pi.commands.pending.is_some() {
             Some("Discovering Pi commands…")

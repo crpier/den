@@ -50,9 +50,11 @@ struct Projection {
     style: u8,
     images: Vec<(Range<usize>, String, MediaKind)>,
     paragraph_separators: Vec<usize>,
+    last_break: Range<usize>,
     verbatim: Vec<Range<usize>>,
     fences: Vec<CodeFence>,
-    pi_blocks: Vec<(usize, PiBlock)>,
+    pi_blocks: Vec<(Range<usize>, PiBlock)>,
+    pi_hidden_messages: HashMap<u64, usize>,
     pi_entries: Vec<PiEntry>,
     pi_details: HashMap<u64, PiToolDetail>,
     pi_tones: Vec<(Range<usize>, PiTone)>,
@@ -90,6 +92,9 @@ pub(crate) struct RenderedMarkdown {
     pub(crate) fences: Arc<[CodeFence]>,
     pub(crate) pi_folds: Vec<(usize, u64)>,
     pub(crate) pi_blocks: Vec<(usize, PiBlock)>,
+    // Ends align with the block starts, but exclude generated separators.
+    pi_block_ends: Vec<usize>,
+    pi_hidden_messages: HashMap<u64, usize>,
     pub(crate) pi_entries: Vec<PiEntry>,
     pub(crate) pi_details: HashMap<u64, PiToolDetail>,
     pub(crate) pi_tool_layout: u64,
@@ -149,6 +154,7 @@ pub(crate) struct PiEntry {
     pub(crate) key: u64,
     pub(crate) kind: PiEntryKind,
     pub(crate) native_id: Option<Arc<str>>,
+    pub(crate) prompt_fingerprint: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,6 +235,8 @@ pub(crate) struct PiSection<'a> {
     pub(crate) entries: Vec<(u64, PiEntryKind, Option<Arc<str>>)>,
     pub(crate) fragments: Vec<PiFragment<'a>>,
     pub(crate) detail: Option<PiToolDetail>,
+    // Assistant headings elided by this summary, for caret remapping.
+    pub(crate) hidden_messages: Vec<u64>,
 }
 
 impl<'a> PiSection<'a> {
@@ -379,6 +387,18 @@ impl RenderedMarkdown {
             .is_some_and(|range| range.contains(&offset))
     }
 
+    pub(crate) fn pi_block_at(&self, offset: usize) -> Option<PiBlock> {
+        let index = self
+            .pi_blocks
+            .partition_point(|&(start, _)| start <= offset)
+            .checked_sub(1)?;
+        (offset < self.pi_block_ends[index]).then_some(self.pi_blocks[index].1)
+    }
+
+    pub(crate) fn pi_summary_for_hidden_message(&self, key: u64) -> Option<usize> {
+        self.pi_hidden_messages.get(&key).copied()
+    }
+
     pub(crate) fn pi_tone_at(&self, offset: usize) -> PiTone {
         PiTone::at(&self.pi_tones, offset)
     }
@@ -514,6 +534,7 @@ pub(crate) fn render_pi_transcript<'a>(
         entries,
         fragments,
         detail,
+        hidden_messages,
     } in sections
     {
         let compact = fragments.len() == 1
@@ -550,9 +571,17 @@ pub(crate) fn render_pi_transcript<'a>(
                 ));
             }
         }
-        if output.text.len() > start {
+        let end = if output.last_break.end == output.text.len() {
+            output.last_break.start
+        } else {
+            output.text.len()
+        };
+        if start < end {
             if let Some(block) = block {
-                output.pi_blocks.push((start, block));
+                output.pi_blocks.push((start..end, block));
+                output
+                    .pi_hidden_messages
+                    .extend(hidden_messages.into_iter().map(|key| (key, start)));
                 if let (PiBlock::Tool { key, .. }, Some(detail)) = (block, detail) {
                     output.pi_details.insert(key, detail);
                 }
@@ -564,6 +593,7 @@ pub(crate) fn render_pi_transcript<'a>(
                     key,
                     kind,
                     native_id,
+                    prompt_fingerprint: None,
                 }));
         }
     }
@@ -582,6 +612,7 @@ fn render_projection(
         verbatim,
         fences,
         pi_blocks,
+        pi_hidden_messages,
         pi_entries,
         pi_details,
         pi_tones,
@@ -628,6 +659,10 @@ fn render_projection(
             }
         })
         .collect();
+    let (pi_blocks, pi_block_ends): (Vec<_>, Vec<_>) = pi_blocks
+        .into_iter()
+        .map(|(range, block)| ((range.start, block), range.end.min(text.len())))
+        .unzip();
     let mut document = Document::from_text(&text);
     document.rendered_markdown = Some(RenderedMarkdown {
         source,
@@ -638,6 +673,8 @@ fn render_projection(
             .filter_map(|&(at, block)| Some((at, block.fold()?)))
             .collect(),
         pi_blocks,
+        pi_block_ends,
+        pi_hidden_messages,
         pi_entries,
         pi_details,
         pi_tones,
@@ -800,7 +837,10 @@ impl Projection {
         for (_, at) in &mut self.origins {
             *at = map(*at);
         }
-        for (at, _) in &mut self.pi_blocks {
+        for (range, _) in &mut self.pi_blocks {
+            *range = map(range.start)..map(range.end);
+        }
+        for at in self.pi_hidden_messages.values_mut() {
             *at = map(*at);
         }
         for entry in &mut self.pi_entries {
@@ -870,12 +910,19 @@ impl Projection {
     }
 
     fn break_at(&mut self, blank: bool) {
+        let before = self.text.len();
         if !self.text.is_empty() && !self.text.ends_with('\n') {
             self.text.push('\n');
         }
         if blank && !self.text.is_empty() && !self.text.ends_with("\n\n") {
             self.paragraph_separators.push(self.text.len());
             self.text.push('\n');
+        }
+        if before < self.text.len() {
+            if self.last_break.end != before {
+                self.last_break.start = before;
+            }
+            self.last_break.end = self.text.len();
         }
     }
 }
@@ -1508,6 +1555,8 @@ And ordinary prose survives."#;
             fences: Arc::default(),
             pi_folds: Vec::new(),
             pi_blocks: Vec::new(),
+            pi_block_ends: Vec::new(),
+            pi_hidden_messages: HashMap::new(),
             pi_entries: Vec::new(),
             pi_details: HashMap::new(),
             pi_tones: Vec::new(),

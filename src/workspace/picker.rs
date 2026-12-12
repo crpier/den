@@ -107,6 +107,7 @@ pub(super) enum Target {
         title_bytes: usize,
         named: bool,
         attached: bool,
+        name_sampled: bool,
         outside_scope: bool,
         last_message_age: Option<String>,
         opening_prompt: Option<String>,
@@ -137,10 +138,9 @@ impl Target {
             Self::PiExchange(passage) => Some([label, &passage.text]),
             Self::Nest { choice, .. } => Some([label, &choice.detail]),
             Self::PiCommand { detail, .. } => Some([label, detail]),
-            Self::PiSession {
-                opening_prompt: Some(prompt),
-                ..
-            } => Some([label, prompt]),
+            Self::PiSession { opening_prompt, .. } => {
+                Some([label, opening_prompt.as_deref().unwrap_or(label)])
+            }
             Self::ChangedPath { status, .. } => Some([label, status]),
             Self::Diagnostic { detail, .. } | Self::Keybinding(_, detail) => Some([label, detail]),
             _ => None,
@@ -316,6 +316,7 @@ pub struct Picker {
     pi_sessions: Option<pi_sessions::Listing>,
     pi_commands: Option<pi_commands::List>,
     pi_replies: bool,
+    pi_search: Option<pi_conversation::Search>,
     question_title: Option<String>,
     display_root: Option<String>,
     preview: preview::Selection,
@@ -361,6 +362,7 @@ impl Picker {
             pi_sessions: None,
             pi_commands: None,
             pi_replies: false,
+            pi_search: None,
             question_title: None,
             display_root: std::env::current_dir()
                 .ok()
@@ -519,7 +521,7 @@ impl Picker {
                 "Pi · {}",
                 self.question_title.as_deref().unwrap_or("Choose")
             ),
-            Source::Documents => "Buffers · Enter here · Ctrl-o focus".into(),
+            Source::Documents => "Buffers · Enter open · Ctrl-o focus".into(),
             Source::PiSessions if self.shows_all_pi_sessions() => "Pi sessions · All".into(),
             Source::PiSessions => "Pi sessions · Current".into(),
             Source::PiConversation if self.pi_replies => "Pi · Prompts & replies".into(),
@@ -747,6 +749,11 @@ impl Picker {
     }
 
     pub(crate) fn candidate_count(&self) -> usize {
+        if !self.pi_replies
+            && let Some(search) = &self.pi_search
+        {
+            return search.prompt_count;
+        }
         self.candidates.as_ref().map_or(0, |items| items.len())
     }
     pub fn filter_mode(&self) -> &'static str {
@@ -849,6 +856,12 @@ impl Picker {
                         "No saved Pi conversations found"
                     } else {
                         "No saved Pi conversations here · Ctrl-f: show all"
+                    })
+                } else if self.source == Source::PiSessions && self.pi_session_names_sampled() {
+                    Some(if self.is_empty() {
+                        "No matches · Names sampled; use :pi /absolute/session.jsonl"
+                    } else {
+                        "Name may be incomplete · :pi /absolute/session.jsonl"
                     })
                 } else if self.source == Source::PiConversation && self.is_empty() {
                     Some(if self.pi_replies {
@@ -1041,13 +1054,14 @@ impl Picker {
         self.selected = 0;
         self.first_visible = 0;
         self.matches.clear();
-        if self.source == Source::PiConversation && self.query().is_empty() {
-            self.cancel();
-            self.error = None;
-            self.matches = (0..candidates.len())
-                .filter(|&index| self.exchange_visible(&candidates[index]))
-                .collect();
-            return None;
+        if let Some(search) = &mut self.pi_search {
+            search.clear_query_results();
+            if self.query().is_empty() {
+                self.cancel();
+                self.error = None;
+                self.matches = self.scope_exchange_matches((0..candidates.len()).collect());
+                return None;
+            }
         }
         if self.is_exploration() {
             self.error = None;
@@ -1968,7 +1982,11 @@ impl Workspace {
     }
 
     pub(super) fn start_pi_sessions_picker(&mut self, directory: PathBuf) -> Option<Effect> {
-        let listing = pi_sessions::Listing::new(directory, self.active_pi_session_path());
+        let attached = self
+            .attached_pi_generation()
+            .and_then(|_| self.active_pi_session_path())
+            .map(|path| (path, self.pi_session_name()));
+        let listing = pi_sessions::Listing::new(directory, attached);
         self.start_picker_work(Source::PiSessions, Work::PiSessions(listing))
     }
 
@@ -2235,8 +2253,8 @@ impl Workspace {
                 Some(picker.request(Work::Filesystem(scope)))
             }
             TogglePiReplies => {
-                picker.pi_replies = !picker.pi_replies;
-                picker.refresh()
+                picker.toggle_pi_replies();
+                None
             }
             RefreshPiCommands => self.refresh_pi_commands_picker(),
             TogglePiSessionScope => {
@@ -2364,13 +2382,12 @@ impl Workspace {
                 let id = *id;
                 let last = LastPicker::capture(picker);
                 self.record_usage_key("Picker", &input);
-                if self.focus_buffer_window(id) {
-                    self.picker = None;
-                    self.last_picker = last;
-                } else if self.diff_placeholder(id) {
-                    self.message = "Git comparison has no window; reopen with :gitdiff".into();
-                } else {
-                    self.message = "Buffer has no window; Enter shows it here".into();
+                match self.focus_open_item_window(id) {
+                    Ok(()) => {
+                        self.picker = None;
+                        self.last_picker = last;
+                    }
+                    Err(message) => self.message = message.into(),
                 }
                 None
             }
@@ -2391,6 +2408,7 @@ impl Workspace {
                 effect
             }
             Previous | Next => {
+                let selected = picker.selected;
                 picker.selected = if action == Previous {
                     picker
                         .selected
@@ -2399,6 +2417,11 @@ impl Workspace {
                 } else {
                     (picker.selected + 1).checked_rem(picker.len()).unwrap_or(0)
                 };
+                if selected != picker.selected
+                    && let Some(search) = &mut picker.pi_search
+                {
+                    search.clear_hidden_reply();
+                }
                 if picker.is_exploration() {
                     picker.error = None;
                 }
@@ -2517,13 +2540,8 @@ impl Workspace {
                     picker.refresh()
                 }
             }
-            Ok(Output::Matches(mut matches)) => {
-                if picker.source == Source::PiConversation
-                    && let Some(candidates) = &picker.candidates
-                {
-                    matches.retain(|&index| picker.exchange_visible(&candidates[index]));
-                }
-                picker.matches = matches;
+            Ok(Output::Matches(matches)) => {
+                picker.matches = picker.scope_exchange_matches(matches);
                 picker.finish_ranking();
                 if let Some(path) = picker.reselect_bookmark.take()
                     && let Some(index) = (0..picker.len()).find(|&row| matches!(picker.target(row), Some(Target::SavedPath(candidate)) if *candidate == path))

@@ -12,6 +12,8 @@ use crate::{
     workspace::{PiEvent, PiUpdate},
 };
 
+mod display;
+
 fn fixture(path: &Path, entries: &[Value]) {
     let mut file = File::create(path).unwrap();
     writeln!(file, r#"{{"type":"session","version":3,"id":"session"}}"#).unwrap();
@@ -26,7 +28,7 @@ fn message(id: &str, parent: Option<&str>, content: &str) -> Value {
 
 fn page_document(snapshot: Arc<Snapshot>, page: usize) -> Box<Document> {
     let Reply::Page { document, .. } =
-        render_page(snapshot, page, &AtomicBool::new(false)).unwrap()
+        render_page(snapshot, page, None, &AtomicBool::new(false)).unwrap()
     else {
         panic!("expected a history page");
     };
@@ -57,7 +59,7 @@ fn verified_leaf_excludes_an_abandoned_physical_tail_hidden_entries_and_context_
     );
     let index = Index::read(path, &AtomicBool::new(false)).unwrap();
     assert_eq!(index.latest.as_deref(), Some("abandoned"));
-    let snapshot = Arc::new(index.branch("active").unwrap());
+    let snapshot = Arc::new(index.branch("active", &AtomicBool::new(false)).unwrap());
     assert_eq!(snapshot.pre_compaction, 1);
     let text = page_text(snapshot, 0);
     let positions: Vec<_> = [
@@ -102,7 +104,7 @@ fn pages_cover_history_beyond_rpc_and_live_byte_limits_and_reach_oldest() {
     }
     fixture(&path, &entries);
     let index = Index::read(path, &AtomicBool::new(false)).unwrap();
-    let snapshot = Arc::new(index.branch("n89").unwrap());
+    let snapshot = Arc::new(index.branch("n89", &AtomicBool::new(false)).unwrap());
     let mut older_entries = 0;
     let pages: Vec<_> = (0..snapshot.pages.len())
         .map(|page| {
@@ -135,15 +137,15 @@ fn partial_tail_unknown_leaf_and_changed_records_fail_closed() {
     let cancel = AtomicBool::new(false);
     let index = Index::read(path.clone(), &cancel).unwrap();
     assert_eq!(index.latest.as_deref(), Some("complete"));
-    assert!(index.branch("not-saved").is_err());
+    assert!(index.branch("not-saved", &cancel).is_err());
     let snapshot = Arc::new(
         Index::read(path.clone(), &cancel)
             .unwrap()
-            .branch("complete")
+            .branch("complete", &cancel)
             .unwrap(),
     );
     fixture(&path, &[message("complete", None, "Modified")]);
-    assert!(render_page(snapshot, 0, &cancel).is_err());
+    assert!(render_page(snapshot, 0, None, &cancel).is_err());
     fixture(&path, &[message("orphan", Some("missing"), "Not a root")]);
     assert!(Index::read(path, &cancel).is_err());
 }
@@ -152,7 +154,7 @@ fn attached(path: &Path) -> Workspace {
     let mut workspace =
         Workspace::new(render_conversation(["# Live Pi\n\nThe reader stays here."]).unwrap());
     workspace.pi.transcript = Some(workspace.active_document_id());
-    workspace.pi.directory = path.parent().unwrap().to_owned();
+    workspace.pi.directory = path.parent().map(Path::to_owned);
     workspace.pi.session_file = Some(path.to_owned());
     workspace.pi.state = State::Idle;
     workspace.layout_panes(48, 12);
@@ -225,7 +227,7 @@ fn reading_does_not_replace_live_cursor_or_allow_edits_and_stale_replies_do_not_
         workspace.item_label(reader).as_deref(),
         Some("Pi history · 1/2")
     );
-    let older = work(workspace.pi_history_boundary(true));
+    let older = work(action(&mut workspace, PiHistoryAction::Older));
     workspace.finish_pi_history(older.run());
     assert_eq!(workspace.active_document_id(), reader);
     assert_eq!(
@@ -282,6 +284,132 @@ fn keys(workspace: &mut Workspace, keys: &str) {
 
 fn saved_text(workspace: &Workspace) -> String {
     workspace.document.snapshot().to_string()
+}
+
+#[test]
+fn saved_summary_motions_and_folds_use_only_visible_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("summary.jsonl");
+    let call =
+        |id, name, args| json!([{"type":"toolCall", "id":id, "name":name, "arguments":args}]);
+    fixture(
+        &path,
+        &[
+            message("prompt", None, "Check both files"),
+            assistant(
+                "read",
+                "prompt",
+                call("r", "read", json!({"path":"found.txt"})),
+            ),
+            result("read-result", "read", "r", "read", "Contents", false),
+            assistant(
+                "bash",
+                "read-result",
+                call("b", "bash", json!({"command":"false"})),
+            ),
+            result(
+                "bash-result",
+                "bash",
+                "b",
+                "bash",
+                "First line\n\nLast line",
+                true,
+            ),
+            assistant(
+                "reply",
+                "bash-result",
+                json!([
+                    {"type":"thinking", "thinking":"Checking the details"},
+                    {"type":"text", "text":"First answer"}
+                ]),
+            ),
+            json!({"type":"compaction", "id":"compact", "parentId":"reply", "firstKeptEntryId":"reply", "summary":"Context condensed"}),
+            message("next", Some("compact"), "Read another file"),
+            assistant(
+                "next-read",
+                "next",
+                call("n", "read", json!({"path":"other.txt"})),
+            ),
+            result("next-result", "next-read", "n", "read", "Contents", false),
+            assistant("last", "next-result", json!("Second answer")),
+        ],
+    );
+    let mut w = attached(&path);
+    let request = work(action(&mut w, PiHistoryAction::Open));
+    let Some(PiRequest::HistoryLeaf {
+        request: serial, ..
+    }) = w.finish_pi_history(request.run())
+    else {
+        panic!("expected Pi leaf probe");
+    };
+    w.finish_pi_history_leaf(serial, Ok(Some("last".into())));
+    let page = w.next_pi_history_page().unwrap();
+    assert!(w.finish_pi_history(page.run()).is_none());
+    assert!(w.pi_history_focused());
+    let reader = w.active_document_id();
+    let enter = |w: &mut Workspace| assert!(w.handle(Input::Enter).is_none());
+    let offset = |w: &Workspace, label| saved_text(w).find(label).unwrap();
+    let separator_after = |w: &mut Workspace, label| {
+        let line = w.document.line_of(offset(w, label)) + 1;
+        assert_eq!(w.document.line(line), "");
+        w.land_at(w.document.line_start(line));
+        assert_eq!(w.pi_fold_key_at_caret(), None);
+        let text = saved_text(w);
+        keys(w, "K");
+        assert_eq!(w.active_document_id(), reader);
+        assert_eq!(w.message, "No link under the caret");
+        enter(w);
+        assert_eq!(saved_text(w), text);
+    };
+    separator_after(&mut w, "▸ Tool: bash");
+
+    w.land_at(0);
+    keys(&mut w, "2]a");
+    keys(&mut w, " pt");
+    let first = "▸ Tools · 1 command · 1 read · 1 failure";
+    let second = "▸ Tools · 1 read";
+    assert_eq!(w.view.cursor, offset(&w, first));
+    assert_eq!(saved_text(&w).matches("━━ Pi").count(), 2);
+    keys(&mut w, "gg2]t");
+    assert_eq!(w.view.cursor, offset(&w, second));
+    w.land_at(w.document.line_start(w.document.line_count() - 1));
+    keys(&mut w, "2[t");
+    assert_eq!(w.view.cursor, offset(&w, first));
+    keys(&mut w, "gg]e");
+    assert_eq!(w.view.cursor, offset(&w, first));
+    keys(&mut w, "K");
+    assert_eq!(w.active_document_id(), reader);
+    assert!(w.message.contains("Enter reveals hidden calls"));
+    separator_after(&mut w, first);
+    separator_after(&mut w, "▸ Pi thinking");
+    separator_after(&mut w, "Context condensed");
+
+    keys(&mut w, "gg]a");
+    assert_eq!(w.view.cursor, offset(&w, "━━ Pi"));
+    assert!(w.view.cursor > offset(&w, first));
+    keys(&mut w, "gg]t");
+    enter(&mut w);
+    assert_eq!(w.view.cursor, offset(&w, "▾ Tools"));
+    keys(&mut w, "gg]t");
+    assert_eq!(w.view.cursor, offset(&w, "▸ Read found.txt"));
+    keys(&mut w, "]t");
+    assert_eq!(w.view.cursor, offset(&w, "▸ Tool: bash"));
+    enter(&mut w);
+    let inner_line = w.document.line_of(offset(&w, "First line")) + 1;
+    assert_eq!(w.document.line(inner_line), "");
+    w.land_at(w.document.line_start(inner_line));
+    assert!(w.pi_fold_key_at_caret().is_some());
+    keys(&mut w, "K");
+    assert_eq!(w.document.generated_label(), Some("Pi tool result"));
+    w.handle(Input::Control('o'));
+    assert_eq!(w.active_document_id(), reader);
+    assert_eq!(w.cursor_line(), inner_line);
+    separator_after(&mut w, "Last line");
+    keys(&mut w, "gg]e");
+    assert_eq!(w.view.cursor, offset(&w, "▾ Tool: bash"));
+    enter(&mut w);
+    keys(&mut w, "]t");
+    assert_eq!(w.view.cursor, offset(&w, second));
 }
 
 #[test]
@@ -472,7 +600,7 @@ fn tool_round_crossing_two_page_boundaries_keeps_calls_and_recorded_results() {
     let snapshot = Arc::new(
         Index::read(path, &AtomicBool::new(false))
             .unwrap()
-            .branch("reply")
+            .branch("reply", &AtomicBool::new(false))
             .unwrap(),
     );
     assert_eq!(snapshot.pages.len(), 3);
@@ -549,7 +677,7 @@ fn literal_fallback_keeps_saved_messages_folds_result_details_and_anchors() {
     let snapshot = Arc::new(
         Index::read(path, &AtomicBool::new(false))
             .unwrap()
-            .branch("result")
+            .branch("result", &AtomicBool::new(false))
             .unwrap(),
     );
     let layout = snapshot.layout(0);
@@ -557,7 +685,7 @@ fn literal_fallback_keeps_saved_messages_folds_result_details_and_anchors() {
         document,
         mut transcript,
         ..
-    } = render_page(snapshot, 0, &AtomicBool::new(false)).unwrap()
+    } = render_page(snapshot, 0, None, &AtomicBool::new(false)).unwrap()
     else {
         panic!("expected a history page");
     };

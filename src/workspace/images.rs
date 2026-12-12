@@ -34,11 +34,7 @@ struct Pending {
 
 impl Workspace {
     fn image_origin(&self) -> (Origin, Option<u64>) {
-        (
-            self.lookup_origin(),
-            self.attached_pi_directory()
-                .map(|(generation, _)| generation),
-        )
+        (self.lookup_origin(), self.attached_pi_generation())
     }
 
     pub(super) fn choose_pi_attachment(&mut self) {

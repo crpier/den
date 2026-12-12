@@ -24,6 +24,7 @@ pub(super) struct Interaction {
     statuses: BTreeMap<String, String>,
     pub(super) retry: Option<String>,
     notice: Option<(PiNoticeLevel, String)>,
+    compaction_toast: Option<String>,
 }
 
 struct Pending {
@@ -409,6 +410,18 @@ impl Workspace {
     pub(super) fn pi_feedback(&mut self, level: PiNoticeLevel, message: String) {
         self.record_pi_feedback(level, &message);
         self.pi.interaction.notice = Some((level, message));
+    }
+
+    pub(super) fn pi_compaction_feedback(&mut self, level: PiNoticeLevel, message: String) {
+        if self.is_pi_tab() {
+            self.pi.interaction.compaction_toast = Some(message.clone());
+        }
+        self.pi_feedback(level, message);
+    }
+
+    pub(crate) fn take_pi_compaction_toast(&mut self) -> Option<String> {
+        let toast = self.pi.interaction.compaction_toast.take();
+        toast.filter(|_| self.is_pi_tab())
     }
 
     pub(super) fn record_pi_feedback(&mut self, level: PiNoticeLevel, message: &str) {

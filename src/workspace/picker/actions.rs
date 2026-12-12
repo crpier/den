@@ -478,7 +478,7 @@ const BINDINGS: &[Binding] = &[
     bind!(Accept, All, Some(Input::Enter), "Enter", "", "Open marked buffers or accept the current result"),
     bind!(SplitBelow, All, Some(Input::Control('s')), "Ctrl-s", "", "Open in a split below"),
     bind!(SplitRight, Insert, Some(Input::Control('v')), "Ctrl-v", "", "Open result in a split right"),
-    bind!(FocusWindow, All, Some(Input::Control('o')), "Ctrl-o", "", "Focus an existing window for this buffer; Enter shows it here"),
+    bind!(FocusWindow, All, Some(Input::Control('o')), "Ctrl-o", "", "Focus an existing window for this buffer"),
     bind!(InsertPath, All, Some(Input::Control('y')), "Ctrl-y", "", "Insert the selected file path at the original caret; clear marks first"),
     bind!(Mark, All, Some(Input::Tab), "Tab", "", "Toggle result mark and advance"),
     bind!(ReviewMarks, All, Some(Input::Control('g')), "Ctrl-g", "", "Review marked results or return to the filter"),

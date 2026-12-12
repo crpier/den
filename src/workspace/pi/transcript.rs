@@ -6,6 +6,7 @@ use std::{
 };
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::{
     brief,
@@ -49,6 +50,7 @@ pub(in crate::workspace) struct Transcript {
 struct Section {
     key: u64,
     native_id: Option<Arc<str>>,
+    prompt_fingerprint: Option<[u8; 32]>,
     saved_position: Option<usize>,
     timestamp: Option<u64>,
     entry: Entry,
@@ -106,6 +108,7 @@ impl Section {
         Self {
             key: 0,
             native_id: None,
+            prompt_fingerprint: None,
             saved_position: None,
             timestamp,
             entry,
@@ -195,7 +198,7 @@ impl Transcript {
         self.sequence
     }
 
-    pub(super) fn load(&mut self, messages: &Value) -> io::Result<()> {
+    pub(in crate::workspace) fn load(&mut self, messages: &Value) -> io::Result<()> {
         let messages = list(messages, "Pi returned no message list")?;
         self.replace_history(
             messages
@@ -445,6 +448,22 @@ impl Transcript {
         self.layout_changed();
     }
 
+    pub(in crate::workspace) fn tool_display_feedback(&self) -> &'static str {
+        match self.display {
+            Display::Collapsed => "Tools: collapsed",
+            Display::Summary => "Tools: summary",
+            Display::Expanded => "Tools: expanded",
+        }
+    }
+
+    pub(in crate::workspace) fn thinking_display_feedback(&self) -> &'static str {
+        if self.thinking_expanded {
+            "Thinking text: shown"
+        } else {
+            "Thinking text: collapsed"
+        }
+    }
+
     fn layout_changed(&mut self) {
         self.tool_layout = self.tool_layout.wrapping_add(1);
         self.changed = true;
@@ -482,6 +501,14 @@ impl Transcript {
         self.changed = true;
     }
 
+    pub(super) fn compaction_failed(&mut self, reason: &str) {
+        self.push(Section::new(
+            Entry::CompactionError(error_text(reason)),
+            None,
+        ));
+        self.changed = true;
+    }
+
     pub(super) fn observe(&mut self, event: &Value) -> Option<String> {
         let message = &event["message"];
         match event["type"].as_str() {
@@ -503,11 +530,6 @@ impl Transcript {
             Some("compaction_end") if event["aborted"] != true => {
                 if let Some(compaction) = Compaction::parse(&event["result"]) {
                     self.push(Section::new(Entry::Compaction(compaction), None));
-                } else if let Some(error) = event["errorMessage"].as_str() {
-                    self.push(Section::new(
-                        Entry::CompactionError(error_text(error)),
-                        None,
-                    ));
                 }
             }
             _ => return None,
@@ -805,7 +827,21 @@ fn section(value: &Value, source: NativeSource) -> Option<Section> {
         "compactionSummary" => Entry::Compaction(Compaction::parse(value)?),
         _ => return None,
     };
-    Some(Section::new(entry, timestamp))
+    let mut section = Section::new(entry, timestamp);
+    if !saved && section.user() {
+        section.prompt_fingerprint = prompt_fingerprint(value);
+    }
+    Some(section)
+}
+
+/// Live RPC returns messages without session entry IDs. Match their full
+/// content and timestamp against the verified native branch, never a clipped
+/// rendered label or timestamp alone.
+pub(in crate::workspace) fn prompt_fingerprint(message: &Value) -> Option<[u8; 32]> {
+    let identity = (message["timestamp"].as_u64()?, message.get("content")?);
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &identity).ok()?;
+    Some(digest.finalize().into())
 }
 
 fn error_text(error: &str) -> String {

@@ -13,7 +13,7 @@ use std::{
 
 use serde_json::Value;
 
-use super::{Candidate, Target};
+use super::{Candidate, Picker, Target};
 
 const MAX_ENTRIES: usize = 8192;
 const MAX_SESSIONS: usize = 256;
@@ -28,17 +28,28 @@ pub(super) enum Scope {
 }
 
 #[derive(Clone)]
+struct Attached {
+    path: PathBuf,
+    name: Option<String>,
+}
+
+#[derive(Clone)]
 pub(super) struct Listing {
     working: PathBuf,
-    attached: Option<PathBuf>,
+    attached: Option<Attached>,
     pub(super) scope: Scope,
 }
 
 impl Listing {
-    pub(super) fn new(working: PathBuf, attached: Option<&Path>) -> Self {
+    pub(super) fn new(working: PathBuf, attached: Option<(&Path, Option<&str>)>) -> Self {
         Self {
             working,
-            attached: attached.map(Path::to_owned),
+            attached: attached.map(|(path, name)| Attached {
+                path: path.to_owned(),
+                name: name
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_owned),
+            }),
             scope: Scope::Current,
         }
     }
@@ -64,7 +75,7 @@ impl Listing {
 struct CandidateScope {
     current: PathBuf,
     scope: Scope,
-    attached: Option<PathBuf>,
+    attached: Option<Attached>,
     matches: HashMap<PathBuf, bool>,
 }
 
@@ -73,7 +84,10 @@ impl CandidateScope {
         Self {
             current: checkout_or_directory(&listing.working),
             scope: listing.scope,
-            attached: listing.attached.as_deref().map(canonical_or_original),
+            attached: listing.attached.clone().map(|mut attached| {
+                attached.path = canonical_or_original(&attached.path);
+                attached
+            }),
             matches: HashMap::new(),
         }
     }
@@ -87,12 +101,34 @@ impl CandidateScope {
         matches
     }
 
-    fn is_attached(&self, path: &Path) -> bool {
-        self.attached.as_deref().is_some_and(|attached| {
-            attached == path
-                || attached.file_name() == path.file_name()
-                    && attached == canonical_or_original(path)
+    fn attached(&self, path: &Path) -> Option<&Attached> {
+        self.attached.as_ref().filter(|attached| {
+            attached.path == path
+                || attached.path.file_name() == path.file_name()
+                    && attached.path == canonical_or_original(path)
         })
+    }
+}
+
+impl Picker {
+    pub(super) fn pi_session_names_sampled(&self) -> bool {
+        let sampled = |target: &Target| {
+            matches!(
+                target,
+                Target::PiSession {
+                    name_sampled: true,
+                    ..
+                }
+            )
+        };
+        if self.is_empty() {
+            self.candidates
+                .iter()
+                .flat_map(|rows| rows.iter())
+                .any(|row| sampled(&row.target))
+        } else {
+            self.target(self.selection()).is_some_and(sampled)
+        }
     }
 }
 
@@ -292,7 +328,8 @@ fn session_candidate(
             });
         }
     }
-    if length > SAMPLE_BYTES as u64 {
+    let sampled = length > SAMPLE_BYTES as u64;
+    if sampled {
         let offset = length - SAMPLE_BYTES as u64;
         let mut file = file.into_inner();
         file.seek(SeekFrom::Start(offset - 1))?;
@@ -309,6 +346,10 @@ fn session_candidate(
             }
         }
     }
+    let attached = scope.attached(&path);
+    // Pi knows the current name even when every rename record is outside our
+    // samples. An authoritative unnamed session also supersedes a stale name.
+    let name = attached.map_or(name, |session| session.name.clone());
     let named = name.is_some();
     let mut opening_prompt = prompt;
     let title = name.or_else(|| opening_prompt.take()).unwrap_or_else(|| {
@@ -324,7 +365,8 @@ fn session_candidate(
     Ok(Some(Candidate {
         label: format!("{title}{SEPARATOR}{cwd}"),
         target: Target::PiSession {
-            attached: scope.is_attached(&path),
+            attached: attached.is_some(),
+            name_sampled: sampled && attached.is_none(),
             path,
             title_bytes: title.len(),
             named,
@@ -394,7 +436,7 @@ mod tests {
     use super::*;
     use crate::{
         editing::Input,
-        workspace::{Effect, PiRequest, Workspace},
+        workspace::{Effect, PiEvent, PiRequest, PiUpdate, Workspace},
     };
     use serde_json::json;
 
@@ -573,7 +615,7 @@ mod tests {
             );
         }
         let attached = local.canonicalize().unwrap();
-        let mut listing = Listing::new(working, Some(&attached));
+        let mut listing = Listing::new(working, Some((&attached, Some("Live local name"))));
         let cancel = AtomicBool::new(false);
         let rows = collect(&listing, &storage, None, &cancel).unwrap();
         assert!(matches!(
@@ -582,6 +624,7 @@ mod tests {
                 target: Target::PiSession { path, attached: true, outside_scope: false, .. }, ..
             }] if *path == local
         ));
+        assert!(rows[0].label.starts_with("Live local name"));
 
         listing.scope = Scope::All;
         let rows = collect(&listing, &storage, None, &cancel).unwrap();
@@ -613,6 +656,110 @@ mod tests {
         let rows = collect(&listing, tmp.path(), None, &AtomicBool::new(false)).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].label.starts_with("Here"));
+    }
+
+    #[test]
+    fn picker_filters_by_the_authoritative_attached_name_and_its_renames() {
+        use std::{fs::OpenOptions, io::Write};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let launch = tmp.path().join("launch");
+        let checkout = tmp.path().join("checkout");
+        let storage = tmp.path().join("history");
+        for dir in [&launch, &checkout, &storage] {
+            fs::create_dir(dir).unwrap();
+        }
+        let attached = storage.join("attached.jsonl");
+        let detached = storage.join("detached.jsonl");
+        let chosen_name = format!("{} Chosen ticket", "Long ".repeat(27));
+        for (path, cwd, sampled, actual) in [
+            (&attached, &checkout, "Outdated title", chosen_name.as_str()),
+            (&detached, &launch, "", "Unsampled other ticket"),
+        ] {
+            write_session(path, cwd, sampled, "Opening prompt");
+            let mut file = OpenOptions::new().append(true).open(path).unwrap();
+            let padding = "x".repeat(SAMPLE_BYTES + 32);
+            let name = json!({"type": "session_info", "name": actual});
+            writeln!(file, "{padding}\n{name}\n{padding}").unwrap();
+        }
+
+        let mut workspace = Workspace::new(crate::document::Document::from_text(""));
+        workspace.layout_panes(100, 25);
+        workspace.set_project_root(Some(launch));
+        for c in format!(":pi {}", attached.display()).chars() {
+            assert!(workspace.handle(Input::Char(c)).is_none());
+        }
+        let Some(Effect::Pi(PiRequest::Open { generation, .. })) = workspace.handle(Input::Enter)
+        else {
+            panic!("expected to attach the explicit native session");
+        };
+        let report_name = |workspace: &mut Workspace, name: Option<&str>| {
+            workspace.finish_pi(PiUpdate {
+                generation,
+                event: PiEvent::SessionInfo {
+                    id: Some("attached".into()),
+                    name: name.map(str::to_owned),
+                    thinking: None,
+                },
+            });
+        };
+        for event in [
+            PiEvent::SessionFile(attached.clone()),
+            PiEvent::SessionWorkingDirectory(checkout),
+            PiEvent::Ready,
+        ] {
+            workspace.finish_pi(PiUpdate { generation, event });
+        }
+
+        for (name, old) in [
+            (chosen_name.as_str(), "Outdated title"),
+            ("Renamed attachment", chosen_name.as_str()),
+        ] {
+            report_name(&mut workspace, Some(name));
+            let effect = open_picker(&mut workspace);
+            finish_listing(&mut workspace, effect, &storage);
+            let picker = workspace.picker().unwrap();
+            assert_eq!(picker.len(), 1);
+            assert!(
+                picker
+                    .status()
+                    .unwrap()
+                    .contains(":pi /absolute/session.jsonl")
+            );
+            let effect = workspace.handle(Input::Control('f'));
+            finish_listing(&mut workspace, effect, &storage);
+            for _ in 0..2 {
+                let request = picker_request(workspace.handle(Input::Control('t')));
+                assert!(workspace.finish_picker(request.run()).is_none());
+            }
+            assert_eq!(workspace.picker().unwrap().filter_mode(), "Exact");
+
+            let filter = picker_request(workspace.handle(Input::Paste(old.into())));
+            assert!(workspace.finish_picker(filter.run()).is_none());
+            assert!(workspace.picker().unwrap().is_empty());
+            assert!(
+                workspace
+                    .picker()
+                    .unwrap()
+                    .status()
+                    .unwrap()
+                    .contains("Names sampled")
+            );
+
+            let _ = workspace.handle(Input::Control('u'));
+            let filter = picker_request(workspace.handle(Input::Paste(name.into())));
+            assert!(workspace.finish_picker(filter.run()).is_none());
+            let picker = workspace.picker().unwrap();
+            assert_eq!(picker.len(), 1);
+            assert!(picker.label(0).unwrap().starts_with(name));
+            assert!(matches!(
+                picker.target(0),
+                Some(Target::PiSession { path, attached: true, named: true, outside_scope: true, .. })
+                    if path == &attached
+            ));
+            workspace.handle(Input::Control('c'));
+            assert!(workspace.picker().is_none());
+        }
     }
 
     #[test]

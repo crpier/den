@@ -129,6 +129,18 @@ pub(super) fn pi_status_label(
         muted: theme.overlay_muted,
         spans: Vec::new(),
     };
+    if workspace.pi_history_waiting_here() {
+        for hint in [
+            "Reading saved Pi history… · Esc cancels",
+            "History · Esc cancels",
+            "Esc cancels",
+            "Esc",
+        ] {
+            if fields.push(hint, theme.progress_task) {
+                break;
+            }
+        }
+    }
     if let Some(room) = workspace.draft_capacity().filter(|&room| room <= 1024) {
         fields.push(format!("{room} B left"), theme.syntax.literal);
     }
