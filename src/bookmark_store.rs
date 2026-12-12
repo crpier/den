@@ -1,16 +1,22 @@
 //! Versioned, private project bookmark lists persisted on orderly exit.
-use crate::state_file::{lock_state, open_regular};
-use den::workspace::{BookmarkChange, MAX_BOOKMARK_PROJECTS, MAX_BOOKMARKS, ProjectBookmarks};
+use den::{
+    state_file::PrivateFile,
+    workspace::{BookmarkChange, MAX_BOOKMARK_PROJECTS, MAX_BOOKMARKS, ProjectBookmarks},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::OpenOptions,
-    io::{self, Read, Write},
+    io,
     path::Path,
 };
 
-const DATA: &str = "projects.json";
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+const STATE_FILE: PrivateFile = PrivateFile::new(
+    "projects.json",
+    "projects.lock",
+    4 * 1024 * 1024,
+    io::ErrorKind::Other,
+    "bookmark state exceeded its size limit",
+);
 
 #[derive(Deserialize, Serialize)]
 struct State {
@@ -41,16 +47,9 @@ fn valid(projects: &[ProjectBookmarks]) -> bool {
 }
 
 pub fn load(dir: &Path) -> io::Result<Vec<ProjectBookmarks>> {
-    let file = match open_regular(OpenOptions::new().read(true), &dir.join(DATA)) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+    let Some(bytes) = STATE_FILE.read(dir)? else {
+        return Ok(Vec::new());
     };
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(io::Error::other("bookmark state exceeded its size limit"));
-    }
     let state: State = serde_json::from_slice(&bytes)?;
     if state.version != 1 || !valid(&state.projects) {
         return Err(io::Error::other("invalid or unsupported bookmark state"));
@@ -62,7 +61,7 @@ pub fn merge(dir: &Path, changes: Vec<BookmarkChange>) -> io::Result<()> {
     if changes.is_empty() {
         return Ok(());
     }
-    let _lock = lock_state(dir, "projects.lock")?;
+    let file = STATE_FILE.lock(dir)?;
     let mut by_root: BTreeMap<_, _> = load(dir)?
         .into_iter()
         .map(|entry| (entry.root.clone(), entry))
@@ -96,17 +95,16 @@ pub fn merge(dir: &Path, changes: Vec<BookmarkChange>) -> io::Result<()> {
         if !valid(&projects) {
             return Err(io::Error::other("invalid bookmark update"));
         }
-        let bytes = serde_json::to_vec(&State {
-            version: 1,
-            projects,
+        file.replace(|output| {
+            serde_json::to_writer(
+                output,
+                &State {
+                    version: 1,
+                    projects,
+                },
+            )?;
+            Ok(())
         })?;
-        if bytes.len() > MAX_BYTES {
-            return Err(io::Error::other("bookmark state exceeded its size limit"));
-        }
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
-        temp.persist(dir.join(DATA))?;
     }
     if conflicts > 0 {
         return Err(io::Error::other(format!(

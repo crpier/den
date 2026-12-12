@@ -36,7 +36,7 @@ fn exploration_menu_keeps_keys_off_the_source_and_manages_saved_sets() {
     select(&mut workspace, "current file");
     let first = workspace.active_coverage().unwrap().id;
     keys(&mut workspace, " xv");
-    assert_eq!(workspace.active_coverage().unwrap().totals().0, 3);
+    assert_eq!(workspace.active_coverage().unwrap().progress().seen, 3);
 
     keys(&mut workspace, " xxqq-no-such-exploration");
     assert!(!workspace.should_quit);
@@ -54,7 +54,7 @@ fn exploration_menu_keeps_keys_off_the_source_and_manages_saved_sets() {
     select(&mut workspace, "current file");
     let second = workspace.active_coverage().unwrap().id;
     assert_ne!(second, first);
-    assert_eq!(workspace.active_coverage().unwrap().totals().0, 0);
+    assert_eq!(workspace.active_coverage().unwrap().progress().seen, 0);
 
     keys(&mut workspace, " xx");
     workspace.handle(Input::Down); // The earlier, paused set.
@@ -69,8 +69,8 @@ fn exploration_menu_keeps_keys_off_the_source_and_manages_saved_sets() {
             .coverage_sets()
             .find(|set| set.id == first)
             .unwrap()
-            .totals()
-            .0,
+            .progress()
+            .seen,
         3
     );
     workspace.handle(Input::Down);
@@ -81,8 +81,8 @@ fn exploration_menu_keeps_keys_off_the_source_and_manages_saved_sets() {
             .coverage_sets()
             .find(|set| set.id == first)
             .unwrap()
-            .totals()
-            .0,
+            .progress()
+            .seen,
         0
     );
     assert_eq!(workspace.active_coverage().unwrap().id, second);
@@ -418,12 +418,12 @@ async fn staged_diff_shares_the_exploration_dispatch_without_stealing_existing_c
     let now = std::time::Instant::now();
     let (scan, _) = workspace.next_coverage_scan(now);
     workspace.finish_coverage_scan(scan.unwrap().run().await, now);
-    let (_, total, _, files) = workspace.active_coverage().unwrap().totals();
-    assert_eq!((total, files), (8, 2));
+    let progress = workspace.exploration_progress().unwrap();
+    assert_eq!((progress.total, progress.total_files), (8, 2));
     keys(&mut workspace, " xv");
-    assert_eq!(workspace.active_coverage().unwrap().totals().0, 4);
+    assert_eq!(workspace.exploration_progress().unwrap().seen, 4);
     keys(&mut workspace, " xu");
-    assert_eq!(workspace.active_coverage().unwrap().totals().0, 0);
+    assert_eq!(workspace.exploration_progress().unwrap().seen, 0);
     keys(&mut workspace, "j"); // Move off the comparison header onto its first changed row.
     assert_eq!(workspace.diff_coverage_position(), Some((b.clone(), 0)));
     assert_eq!(workspace.coverage_target(true), Some((a.clone(), 2)));
@@ -466,7 +466,7 @@ async fn staged_diff_shares_the_exploration_dispatch_without_stealing_existing_c
     assert_eq!(workspace.diff_coverage_position().unwrap().0, a);
     keys(&mut workspace, " xe");
     select(&mut workspace, "b.txt");
-    assert_eq!(workspace.active_coverage().unwrap().totals().3, 1);
+    assert_eq!(workspace.exploration_progress().unwrap().total_files, 1);
     keys(&mut workspace, " xr");
     assert!(workspace.next_coverage_scan(now).0.is_some());
     keys(&mut workspace, " xp");

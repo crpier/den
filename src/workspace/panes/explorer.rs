@@ -281,10 +281,8 @@ impl Workspace {
         } else {
             Placement::Window
         };
-        let root = self
-            .project_root
-            .as_deref()
-            .or_else(|| self.comparison_root());
+        let facts = self.project_facts();
+        let root = facts.explorer_override();
         if let Some(root) = root {
             if let Some(id) = self.explorer_for_root(root) {
                 self.place_explorer(id, placement);
@@ -296,8 +294,8 @@ impl Workspace {
         }
         let (start, find_root) = if let Some(root) = root {
             (root.to_owned(), false)
-        } else if let Some(parent) = self.document.local_source_path().and_then(Path::parent) {
-            (parent.to_path_buf(), true)
+        } else if let Some(start) = facts.explorer_start() {
+            (start.to_owned(), true)
         } else {
             match std::env::current_dir() {
                 Ok(dir) => (dir, true),
@@ -351,7 +349,7 @@ impl Workspace {
     }
 
     fn explorer_for_root(&self, root: &Path) -> Option<DocumentId> {
-        self.panes.recent.iter().copied().find(|id| {
+        self.panes.tabs.layout.recent.iter().copied().find(|id| {
             self.panes
                 .explorers
                 .items
@@ -363,14 +361,14 @@ impl Workspace {
     fn left_explorer_window(&self, id: DocumentId) -> Option<PaneId> {
         // Check the tree instead of the currently drawable areas: a temporarily
         // narrow terminal can hide other windows without changing their layout.
-        match &self.panes.tree {
+        match &self.panes.tabs.layout.tree {
             super::Tree::Split {
                 axis: crate::editing::panes::Axis::Columns,
                 first,
                 ..
             } => {
                 if let super::Tree::Leaf(pane) = **first
-                    && self.panes.explorer_left == Some(pane)
+                    && self.panes.tabs.layout.explorer_left == Some(pane)
                     && self.pane_document_id(pane) == Some(id)
                 {
                     Some(pane)
@@ -383,7 +381,7 @@ impl Workspace {
     }
 
     fn visible_explorer_sidebar(&self) -> Option<PaneId> {
-        let window = self.panes.explorer_left?;
+        let window = self.panes.tabs.layout.explorer_left?;
         let id = self
             .pane_document_id(window)
             .filter(|&id| self.is_explorer(id))?;
@@ -394,6 +392,8 @@ impl Workspace {
         (self.pane_count() < super::MAX_PANES)
             .then(|| {
                 self.panes
+                    .tabs
+                    .layout
                     .tree
                     .prepend_sidebar(self.panes.bounds, self.panes.next_pane)
             })
@@ -407,7 +407,7 @@ impl Workspace {
                 self.switch_window_buffer(id);
             } else if let Some(tree) = self.explorer_split() {
                 self.show_document(id, Some(tree));
-                self.panes.explorer_left = Some(self.active_pane());
+                self.panes.tabs.layout.explorer_left = Some(self.active_pane());
             } else {
                 self.message = "Not enough room for the explorer split".into();
             }
@@ -498,8 +498,8 @@ impl Workspace {
         self.view = DocumentView::default();
         for view in self
             .panes
-            .views
-            .values_mut()
+            .tabs
+            .views_mut()
             .filter(|view| view.document == id)
         {
             view.view = DocumentView::default();
@@ -567,6 +567,8 @@ impl Workspace {
                         );
                     }
                     self.panes
+                        .tabs
+                        .layout
                         .previous
                         .filter(|id| windows.contains(id) && *id != self.active_pane())
                         .or_else(|| windows.into_iter().find(|id| *id != self.active_pane()))
@@ -619,6 +621,7 @@ impl Workspace {
                     })
                     .collect();
                 self.cancel_open();
+                self.renew_confirmation();
                 self.panes.explorers.review = Some(Review {
                     origin: self.explorer_origin(),
                     changes,
@@ -634,11 +637,6 @@ impl Workspace {
         self.panes.explorers.review.is_some()
     }
 
-    pub(crate) fn explorer_review_fits(&self) -> bool {
-        let area = self.editing_area();
-        area.width >= 26 && area.height >= 6
-    }
-
     pub(crate) fn explorer_review(&self) -> Option<(&[String], usize)> {
         let review = self.panes.explorers.review.as_ref()?;
         Some((&review.labels, review.offset))
@@ -649,6 +647,7 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn explorer_review_input(&mut self, input: Input) -> Option<Effect> {
+        let choices_visible = self.confirmation_choices_visible();
         let mut review = self.panes.explorers.review.take()?;
         match input {
             Input::Escape | Input::Control('c') | Input::Char('q') => return None,
@@ -660,7 +659,7 @@ impl Workspace {
                 self.land_explorer_cursor(review.changes[review.offset].row);
                 return None;
             }
-            Input::Enter if self.explorer_review_fits() => {
+            Input::Enter if choices_visible => {
                 if self.explorer_origin() != review.origin {
                     self.message = "Explorer apply canceled: editing context changed".into();
                     return None;

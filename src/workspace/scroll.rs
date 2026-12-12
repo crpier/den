@@ -77,6 +77,24 @@ impl Editor<'_> {
         let picture_rows =
             viewport::picture_rows(self.document, area, self.window.picture_graphics);
         let width = viewport::text_width(self.document, area.width);
+        if let Some(viewer) = self
+            .panes
+            .as_deref()
+            .and_then(|panes| panes.comparison(self.active_pane(), self.active_document_id()))
+            .filter(|viewer| viewer.editable)
+            && let Some(viewport) = self.view.prepared_viewport(
+                self.document,
+                self.active_document_id(),
+                area,
+                wraps,
+                picture_rows,
+            )
+            && let Some(target) = viewer
+                .working_layout(self.document, self.view, viewport, self.window.area.width)
+                .screen_target(self.document, viewport, position, count, context)
+        {
+            return target;
+        }
         if width > 0 && (wraps || picture_rows > 0) {
             let fallback;
             let layout = if let Some(layout) = self.view.prepared_rows(

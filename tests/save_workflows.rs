@@ -121,9 +121,13 @@ fn session_review_lists_hidden_buffers_visits_and_saves_them_without_force_quit(
     keys(&mut w, "ifirst\x1b:tabnew\nisecond\x1b:qa\n");
     let display = screen(&mut w);
     assert!(display.contains("second") && display.contains("a.txt"));
-    keys(&mut w, "j\n");
+    keys(&mut w, "j");
+    screen(&mut w);
+    keys(&mut w, "\n");
     assert_eq!(w.document.path(), Some(a.as_path()));
-    let Some(Effect::SaveTabBuffer { document, request }) = keys(&mut w, ":qa\na") else {
+    keys(&mut w, ":qa\n");
+    screen(&mut w);
+    let Some(Effect::SaveTabBuffer { document, request }) = keys(&mut w, "a") else {
         panic!()
     };
     w.finish_pane_save(document, w.active_pane(), request.write(), false);

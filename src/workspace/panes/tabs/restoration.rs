@@ -1,5 +1,7 @@
 //! Opt-in project layouts. Only local file identities and positions cross the session boundary.
-use super::{Document, DocumentId, Layout, MAX_TABS, ParkedPane, Position, Tree, Workspace};
+use super::{
+    Document, DocumentId, Layout, MAX_TABS, Position, Tree, Window as LayoutWindow, Workspace,
+};
 use crate::{
     project_path::checkout,
     state_file::{lock_state, open_regular},
@@ -206,14 +208,9 @@ impl Snapshot {
         }
         let mut tabs = Vec::new();
         for id in panes.tabs.ordered_ids() {
-            let (tree, active, recent) = panes
-                .tabs
-                .parked
-                .get(&id)
-                .map_or((&panes.tree, panes.active, &panes.recent), |tab| {
-                    (&tab.tree, tab.active, &tab.recent)
-                });
-            let recent: Vec<_> = recent
+            let layout = panes.tabs.layout(id).expect("listed tab has a layout");
+            let recent: Vec<_> = layout
+                .recent
                 .iter()
                 .copied()
                 .filter(|id| files.contains_key(id))
@@ -221,17 +218,17 @@ impl Snapshot {
             if recent.is_empty() {
                 continue;
             }
-            let tree = tree.filter_map(&mut |&pane| {
+            let tree = layout.tree.filter_map(&mut |&pane| {
                 let file = workspace.pane_document_id(pane)?;
                 if !recent.contains(&file) {
                     return None;
                 }
-                let cursor = panes
-                    .views
-                    .get(&pane)
-                    .map_or(workspace.view.cursor, |view| view.view.cursor);
+                let cursor = layout.windows[&pane]
+                    .parked
+                    .as_ref()
+                    .map_or(workspace.view.cursor, |window| window.view.cursor);
                 Some(Window {
-                    focused: pane == active,
+                    focused: pane == layout.active,
                     file,
                     cursor: Cursor::at(workspace.document_by_id(file)?, cursor),
                 })
@@ -326,11 +323,11 @@ impl Snapshot {
             // Switching installs the chosen layout through the ordinary tab path.
             // The only old tab is the empty startup scratch, never a user's tab.
             let scratch = workspace.panes.document;
-            let pane = workspace.panes.active;
+            let pane = workspace.active_pane();
             let placeholder = workspace.panes.tabs.active;
             workspace.activate_tab(id);
             workspace.panes.tabs.parked.remove(&placeholder);
-            workspace.panes.views.remove(&pane);
+            workspace.retire_window(pane);
             workspace.panes.documents.remove(&scratch);
             workspace.panes.startup_scratch = None;
         }
@@ -358,16 +355,11 @@ impl Tab {
         let fallback = *recent.last()?;
         let panes = &mut workspace.panes;
         let mut active = None;
+        let mut windows = BTreeMap::new();
         let mut add = |document, position: Position, focused| {
             let pane = panes.next_pane;
             panes.next_pane += 1;
-            panes.views.insert(
-                pane,
-                ParkedPane {
-                    document,
-                    view: position.into(),
-                },
-            );
+            windows.insert(pane, LayoutWindow::parked(document, position.into()));
             if focused || active.is_none() {
                 active = Some(pane);
             }
@@ -388,15 +380,6 @@ impl Tab {
             .unwrap_or_else(|| {
                 Tree::Leaf(add(fallback, panes.documents[&fallback].position, true))
             });
-        Some(Layout {
-            tree,
-            active: active?,
-            previous: None,
-            recent,
-            bottom_terminal: None,
-            quickfix: Default::default(),
-            quickfix_view: Default::default(),
-            explorer_left: None,
-        })
+        Some(Layout::new(tree, active?, recent, windows))
     }
 }

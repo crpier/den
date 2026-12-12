@@ -4,7 +4,8 @@ pub mod document;
 pub mod editing;
 pub mod lsp;
 mod project_path;
-mod state_file;
+#[doc(hidden)] // Shared with the Den binary's private stores.
+pub mod state_file;
 pub mod syntax;
 pub mod terminal_ui;
 pub mod theme;

@@ -106,7 +106,7 @@ impl Workspace {
                     OpenIntent::Quickfix {
                         position,
                         index,
-                        generation: self.panes.quickfix.generation,
+                        generation: self.panes.tabs.layout.quickfix.generation,
                         destination: None,
                     }
                 } else if let Target::Grep(hit) = target {

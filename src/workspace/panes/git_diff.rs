@@ -3,6 +3,7 @@ use super::{DocumentId, Effect, OpenIntent, PaneArea, PaneId, Position, Workspac
 use crate::workspace::modal_target::{EditSession, ModalTarget};
 
 mod input;
+mod layout;
 mod text;
 use crate::{
     editing::{
@@ -11,15 +12,14 @@ use crate::{
     },
     workspace::{
         InputOwner, Routing,
-        coverage::{
-            Scope,
-            diff::{Visit, locate},
-        },
+        coverage::{Scope, diff::Visit},
         git::viewer::{Change, DiffData, DiffReply, DiffRequest, LineCounts, ReviewSpec},
         tree_listing,
     },
 };
 use input::is_global_diff_command;
+use layout::{ChangeIndex, ChangedSide};
+pub(crate) use layout::{Changes, WorkingLayout, WorkingRow};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -84,6 +84,7 @@ pub(crate) struct DiffViewer {
     pub(crate) tree: Box<ModalTarget>,
     pub(crate) tree_focus: bool,
     pub(crate) snapshot: Option<Box<PatchText>>,
+    change_index: ChangeIndex,
 }
 
 pub(crate) struct TreeRow {
@@ -153,6 +154,7 @@ impl DiffViewer {
             tree: Box::new(text::generated("", 0, document)),
             tree_focus: false,
             snapshot: None,
+            change_index: ChangeIndex::default(),
         };
         viewer.reveal_selected();
         viewer
@@ -194,16 +196,36 @@ impl DiffViewer {
         self.document
     }
 
-    pub(crate) fn working_columns(&self, width: u16) -> (u16, u16) {
-        let (tree, split) = self.layout(width);
-        let start = tree + u16::from(tree != 0);
-        let comparison = width.saturating_sub(start);
-        let start = if split {
-            start + comparison.saturating_sub(1) / 2 + 1
+    pub(crate) fn working_area(&self, area: PaneArea) -> PaneArea {
+        let (tree, split) = self.layout(area.width);
+        let mut start = tree + u16::from(tree != 0);
+        if split {
+            start += (area.width - start - 1) / 2 + 1;
+        }
+        let header = u16::from(area.height > 1);
+        PaneArea {
+            x: area.x + start,
+            y: area.y + header,
+            width: area.width - start,
+            height: area.height - header,
+        }
+    }
+
+    pub(crate) fn working_layout(
+        &self,
+        document: &crate::document::Document,
+        view: &super::DocumentView,
+        viewport: &super::Viewport,
+        pane_width: u16,
+    ) -> WorkingLayout {
+        if self.compared_revision == Some(document.revision()) {
+            self.changes()
+                .working_layout(document, view, viewport, self.layout(pane_width).1)
         } else {
-            start
-        };
-        (start, width.saturating_sub(start))
+            // While an edit is being compared, stale patch coordinates must
+            // not insert virtual rows into the new editor viewport.
+            Changes::EMPTY.working_layout(document, view, viewport, false)
+        }
     }
 
     pub(crate) fn tree_name<'a>(&self, row: &'a TreeRow) -> std::borrow::Cow<'a, str> {
@@ -378,6 +400,19 @@ impl DiffViewer {
             .unwrap_or_default()
     }
 
+    pub(crate) fn changes(&self) -> Changes<'_> {
+        self.change_index.with(self.hunks())
+    }
+
+    pub(crate) fn pinned_hunk_start(
+        &self,
+        number: usize,
+        hunk: &Arc<crate::workspace::DiffHunk>,
+    ) -> Option<usize> {
+        let at = number.checked_sub(1)?;
+        Arc::ptr_eq(self.hunks().get(at)?, hunk).then(|| self.changes().first(at))
+    }
+
     pub(crate) fn tree_row(&self) -> usize {
         self.tree.cursor_line()
     }
@@ -407,10 +442,7 @@ impl DiffViewer {
         // changed row on its own side, preserving the patch's line order.
         split
             && (self.options.columns == DiffColumns::SideBySide
-                || self
-                    .hunks()
-                    .iter()
-                    .all(|hunk| hunk.old.is_empty() || hunk.new.is_empty()))
+                || !self.change_index.has_replacements)
     }
 
     fn tree_visible(&self, area: PaneArea) -> bool {
@@ -463,7 +495,8 @@ impl DiffViewer {
             .map_or((0, 0), |patch| patch.position())
     }
 
-    fn rebuild_snapshot(&mut self, pane: PaneId) {
+    fn rebuild_patch_layout(&mut self, pane: PaneId) {
+        self.change_index = ChangeIndex::new(self.hunks());
         self.snapshot = if self.editable {
             None
         } else {
@@ -491,10 +524,20 @@ fn same_change(
     rows(&a.old, &b.old) && rows(&a.new, &b.new)
 }
 
+impl super::Panes {
+    pub(in crate::workspace) fn comparison(
+        &self,
+        pane: PaneId,
+        document: DocumentId,
+    ) -> Option<&DiffViewer> {
+        let viewer = self.diffs.items.get(&pane)?;
+        (document == viewer.document).then_some(viewer)
+    }
+}
+
 impl Workspace {
     pub(crate) fn diff_viewer(&self, pane: PaneId) -> Option<&DiffViewer> {
-        let viewer = self.panes.diffs.items.get(&pane)?;
-        (self.pane_document_id(pane) == Some(viewer.document)).then_some(viewer)
+        self.panes.comparison(pane, self.pane_document_id(pane)?)
     }
 
     pub(crate) fn diff_tool_focus(&self) -> bool {
@@ -598,20 +641,10 @@ impl Workspace {
             self.message = "Git diff needs a local file".into();
             return None;
         }
-        let start = existing
-            .map(|viewer| viewer.data.root.clone())
-            .or_else(|| self.project_root.clone().filter(|_| options.all))
-            .or_else(|| {
-                self.explorer_root()
-                    .filter(|_| options.all)
-                    .map(Path::to_path_buf)
-            })
-            .or_else(|| {
-                path.as_deref()
-                    .and_then(Path::parent)
-                    .map(Path::to_path_buf)
-            })
-            .or_else(|| std::env::current_dir().ok())?;
+        let start = self
+            .project_facts()
+            .git_comparison_start(options.all)?
+            .to_owned();
         let kind = if options.here && existing.is_some() {
             Load::Refresh(options)
         } else {
@@ -941,6 +974,7 @@ impl Workspace {
                         if let Some(file) = &mut viewer.data.selected {
                             file.hunks = Err(error);
                         }
+                        viewer.rebuild_patch_layout(pending.pane);
                     }
                 } else if matches!(pending.kind, Load::RefreshList { .. }) {
                     if !automatic {
@@ -1003,6 +1037,7 @@ impl Workspace {
                 .get(viewer.tree_row())
                 .map(TreeRow::location);
             viewer.data.selected = data.selected;
+            viewer.rebuild_patch_layout(pending.pane);
             viewer.compared_revision = Some(pending.revision);
             viewer.rebuild_tree(cursor.as_ref(), None);
             return;
@@ -1054,10 +1089,10 @@ impl Workspace {
         } = &pending.kind
             && !selected.is_some_and(|file| {
                 file.path == *path
-                    && file
-                        .hunks
-                        .as_ref()
-                        .is_ok_and(|hunks| locate(hunks, visit.ordinal(), false).is_some())
+                    && file.hunks.as_ref().is_ok_and(|hunks| {
+                        let counts = LineCounts::from_hunks(hunks);
+                        visit.ordinal() < counts.added + counts.removed
+                    })
                     && pending.revisions.get(path).is_none_or(|&(id, revision)| {
                         self.document_by_id(id).is_some_and(|doc| {
                             doc.revision() == revision && doc.path() == Some(path)
@@ -1191,7 +1226,7 @@ impl Workspace {
         };
         viewer.inspection = pending.inspection;
         viewer.compared_revision = compared;
-        viewer.rebuild_snapshot(pending.pane);
+        viewer.rebuild_patch_layout(pending.pane);
         let first_hunk = compared
             .and_then(|_| viewer.hunks().first())
             .map(|h| h.new_start);
@@ -1231,9 +1266,11 @@ impl Workspace {
         let Some(viewer) = self.panes.diffs.items.get_mut(&pane) else {
             return;
         };
-        let Some((index, offset)) = locate(viewer.hunks(), visit.ordinal(), false) else {
+        let Some(location) = viewer.changes().locate(visit.ordinal()) else {
             return;
         };
+        let index = location.hunk;
+        let offset = location.patch_row(&viewer.hunks()[index]);
         if let Some(patch) = &mut viewer.snapshot {
             patch.land_at(index, offset);
             patch.buffer.view.top_line = patch.buffer.cursor_line();
@@ -1245,9 +1282,9 @@ impl Workspace {
         }
         let hunks = viewer.hunks();
         let hunk = &hunks[index];
-        let change = offset - hunk.before.len() - 1;
-        let line = hunk.new_start + change.saturating_sub(hunk.old.len());
-        let reader = (matches!(visit, Visit::Row(_)) && change < hunk.old.len()).then(|| {
+        let removed = matches!(location.side, ChangedSide::Removed);
+        let line = hunk.new_start + if removed { 0 } else { location.offset };
+        let reader = (matches!(visit, Visit::Row(_)) && removed).then(|| {
             crate::workspace::PreviewContent::ComparisonHunk {
                 index: index + 1,
                 total: hunks.len(),
@@ -1322,7 +1359,7 @@ impl Workspace {
             let hunk =
                 preserved.unwrap_or_else(|| hunk.min(viewer.hunks().len().saturating_sub(1)));
             let previous = viewer.snapshot.take();
-            viewer.rebuild_snapshot(pending.pane);
+            viewer.rebuild_patch_layout(pending.pane);
             if let (Some(patch), Some(mut old)) = (&mut viewer.snapshot, previous) {
                 if patch.buffer.document.snapshot() == old.buffer.document.snapshot() {
                     patch.buffer = old.buffer;
@@ -1546,7 +1583,7 @@ impl Workspace {
                 let Some(restore) = viewer
                     .restore
                     .clone()
-                    .filter(|restore| self.panes.recent.contains(&restore.document))
+                    .filter(|restore| self.panes.tabs.layout.recent.contains(&restore.document))
                 else {
                     return Routing::PassThrough;
                 };

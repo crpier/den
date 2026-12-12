@@ -2,7 +2,7 @@
 //! signs, coverage identities and side labels are presentation metadata.
 use super::{DocumentId, PaneArea, PaneId};
 use crate::workspace::{DiffHunk, modal_target::ModalTarget, viewport::gutter};
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 pub(crate) struct PatchText {
     pub(crate) buffer: ModalTarget,
@@ -84,6 +84,16 @@ impl PatchText {
         self.rows.get(row).map_or((0, 0), |entry| {
             (entry.hunk, row - self.line_for_hunk(entry.hunk))
         })
+    }
+
+    pub(crate) fn visible_rows(&self) -> Range<usize> {
+        let top = self.buffer.view.top_line.min(self.rows.len());
+        let height = self
+            .buffer
+            .view
+            .viewport()
+            .map_or(0, |viewport| viewport.height());
+        top..(top + height).min(self.rows.len())
     }
 
     pub(crate) fn ordinal_at_or_before_cursor(&self) -> Option<usize> {

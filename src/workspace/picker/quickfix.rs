@@ -283,7 +283,7 @@ impl Workspace {
             format!("Pinned {} quickfix entries", entries.len())
         };
         self.picker = None;
-        self.panes.quickfix.newer.clear();
+        self.panes.tabs.layout.quickfix.newer.clear();
         self.replace_quickfix(
             SavedList {
                 entries,
@@ -295,7 +295,7 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn swap_quickfix(&mut self) {
-        let Some(previous) = self.panes.quickfix.older.pop() else {
+        let Some(previous) = self.panes.tabs.layout.quickfix.older.pop() else {
             self.message = "No previous Quickfix list in this tab".into();
             return;
         };
@@ -303,7 +303,7 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn cycle_quickfix(&mut self, newer: bool) {
-        let list = &mut self.panes.quickfix;
+        let list = &mut self.panes.tabs.layout.quickfix;
         let next = if newer {
             list.newer.pop()
         } else {
@@ -325,7 +325,7 @@ impl Workspace {
         let caret_row = self
             .quickfix_buffer_mut()
             .map(|buffer| buffer.cursor_line());
-        let list = &mut self.panes.quickfix;
+        let list = &mut self.panes.tabs.layout.quickfix;
         let saved = SavedList {
             caret_row: caret_row.unwrap_or_else(|| list.selection()),
             entries: std::mem::replace(&mut list.entries, next.entries),
@@ -353,6 +353,8 @@ impl Workspace {
 
     fn quickfix_candidates(&self) -> Arc<[Candidate]> {
         self.panes
+            .tabs
+            .layout
             .quickfix
             .entries
             .iter()
@@ -367,12 +369,12 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn start_quickfix_picker(&mut self) -> Option<Effect> {
-        if self.panes.quickfix.entries.is_empty() {
+        if self.panes.tabs.layout.quickfix.entries.is_empty() {
             self.message = EMPTY_MESSAGE.into();
             return None;
         }
         let mut picker = Picker::with_candidates(Source::Quickfix, self.quickfix_candidates());
-        picker.selected = self.panes.quickfix.selection();
+        picker.selected = self.panes.tabs.layout.quickfix.selection();
         self.picker = Some(picker);
         None
     }
@@ -381,7 +383,7 @@ impl Workspace {
         let picker = self.picker.as_mut()?;
         let index = *picker.matches.get(picker.selected)?;
         self.remove_quickfix_entry(index);
-        if self.panes.quickfix.entries.is_empty() {
+        if self.panes.tabs.layout.quickfix.entries.is_empty() {
             self.picker = None;
             self.message = "Quickfix is empty".into();
             return None;
@@ -407,7 +409,7 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn remove_quickfix_entry(&mut self, index: usize) {
-        let list = &mut self.panes.quickfix;
+        let list = &mut self.panes.tabs.layout.quickfix;
         if index >= list.entries.len() {
             return;
         }
@@ -428,7 +430,7 @@ impl Workspace {
         backward: bool,
         count: usize,
     ) -> Option<Effect> {
-        let list = &self.panes.quickfix;
+        let list = &self.panes.tabs.layout.quickfix;
         let len = list.entries.len();
         if len == 0 {
             self.message = EMPTY_MESSAGE.into();
@@ -451,7 +453,7 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn jump_quickfix_edge(&mut self, last: bool) -> Option<Effect> {
-        let Some(end) = self.panes.quickfix.entries.len().checked_sub(1) else {
+        let Some(end) = self.panes.tabs.layout.quickfix.entries.len().checked_sub(1) else {
             self.message = EMPTY_MESSAGE.into();
             return None;
         };
@@ -468,7 +470,7 @@ impl Workspace {
         split: Option<Axis>,
         destination: Option<PaneId>,
     ) -> Option<Effect> {
-        let list = &self.panes.quickfix;
+        let list = &self.panes.tabs.layout.quickfix;
         let (_, hit) = list.entries.get(index)?;
         self.request_open(
             hit.path(),
@@ -487,7 +489,9 @@ impl Workspace {
         index: usize,
         doc: &Document,
     ) -> Result<usize, &'static str> {
-        self.panes.quickfix.entries[index].1.resolve_line(doc)
+        self.panes.tabs.layout.quickfix.entries[index]
+            .1
+            .resolve_line(doc)
     }
 
     pub(in crate::workspace) fn confirm_quickfix_line(
@@ -496,7 +500,7 @@ impl Workspace {
         line: &mut usize,
         result: Result<usize, &'static str>,
     ) -> bool {
-        let list = &mut self.panes.quickfix;
+        let list = &mut self.panes.tabs.layout.quickfix;
         let previous = list.relocation.take();
         match result {
             Err(error) => self.message = error.into(),
@@ -521,7 +525,7 @@ impl Workspace {
         index: usize,
         line: usize,
     ) {
-        let list = &mut self.panes.quickfix;
+        let list = &mut self.panes.tabs.layout.quickfix;
         if list.generation != generation {
             return;
         }

@@ -612,7 +612,7 @@ impl Workspace {
                     let id = self.panes.next_document;
                     self.panes.next_document += 1;
                     // The buffer is open but has not been visited in a window.
-                    self.panes.recent.insert(0, id);
+                    self.panes.tabs.layout.recent.insert(0, id);
                     let cursor = self.file_positions.cursor_for(&document);
                     self.panes.documents.insert(
                         id,
@@ -668,15 +668,13 @@ impl Workspace {
             .map(|position| DocumentView::from(**position));
         let view = parked_view.as_mut().unwrap_or(&mut self.view);
         let jumps = &mut self.panes.jumps;
-        let views = &mut self.panes.views;
+        let tabs = &mut self.panes.tabs;
         let before = normal_offset(document, view.cursor);
         document.end_group(before);
         let mut map = |start, removed, inserted, following| {
             view.map_positions(start, removed, inserted, following);
             jumps.translate(id, |at| translate(at, start, removed, inserted));
-            for pane in views.values_mut().filter(|pane| pane.document == id) {
-                pane.view.map_positions(start, removed, inserted, following);
-            }
+            tabs.map_window_positions(id, start, removed, inserted, following);
         };
         match change {
             Change::Apply(transaction) => {
@@ -694,9 +692,7 @@ impl Workspace {
             }
         }
         view.normalize_positions(document, false);
-        for pane in views.values_mut().filter(|pane| pane.document == id) {
-            pane.view.normalize_positions(document, false);
-        }
+        tabs.normalize_window_positions(id, document, false);
         if let (Some(position), Some(view)) = (parked_position, parked_view) {
             *position = Position::from(&view);
         } else {

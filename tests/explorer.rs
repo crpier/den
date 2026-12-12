@@ -367,7 +367,11 @@ async fn new_rows_are_undoable_and_only_created_after_review() {
     assert_eq!(w.cursor_line(), 2);
     assert!(!root.join("src/hello.rs").exists());
     assert!(!root.join("src/assets").exists());
-    open(&mut w, ":w\n\n").await;
+    keys(&mut w, ":w\n");
+    assert!(keys(&mut w, "\n").is_none()); // The replacement plan has not been painted.
+    term.draw(|frame| terminal_ui::render(frame, &mut w))
+        .unwrap();
+    open(&mut w, "\n").await;
     assert!(!w.document.is_dirty(), "{}", w.message);
     assert_eq!(fs::read(root.join("src/hello.rs")).unwrap(), b"");
     assert!(root.join("src/assets").is_dir());

@@ -1,7 +1,7 @@
 //! One attached Nest conversation and its local drafts per Den instance.
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -20,7 +20,10 @@ use crate::{
     },
 };
 
-use super::{Position, agent_draft::Destination};
+use super::{
+    Position,
+    agent_draft::{Destination, DraftBudget},
+};
 
 const TRACKED_PROMPT_LIMIT: usize = 8;
 
@@ -203,8 +206,8 @@ impl Workspace {
         }
         for pane in self
             .panes
-            .views
-            .values_mut()
+            .tabs
+            .views_mut()
             .filter(|pane| pane.document == id)
         {
             pane.view = DocumentView::default();
@@ -314,7 +317,7 @@ impl Workspace {
             NestCommand::Create(path) => {
                 let checkout = path
                     .or_else(|| self.nest.checkout.clone())
-                    .or_else(|| std::env::current_dir().ok());
+                    .or_else(|| self.project_facts().launch_directory().map(Path::to_owned));
                 let Some(checkout) = checkout.and_then(|path| std::path::absolute(path).ok())
                 else {
                     self.message = "Use :nestnew with a Git checkout path".into();
@@ -468,15 +471,12 @@ impl Workspace {
 
     fn append_nest_annotation(&mut self, id: u64, quote: &str) -> bool {
         self.park_nest_draft();
-        let mut draft = self.nest.drafts.get(&id).cloned().unwrap_or_default();
-        if !draft.is_empty() {
-            draft.push_str("\n\n");
-        }
-        draft.push_str(quote);
-        if draft.len() > crate::workspace::nest::MAX_DRAFT_BYTES {
+        let existing = self.nest.drafts.get(&id).map_or("", String::as_str);
+        let Some(suffix) = DraftBudget::for_nest(existing.len()).append_text(quote) else {
             self.message = "Annotation does not fit the current Nest draft".into();
             return false;
-        }
+        };
+        let draft = [existing, &suffix].concat();
         self.replace_nest_draft(&draft);
         self.keep_nest_draft(draft);
         self.message = format!("Annotation added to Nest #{id} draft; nothing sent");
@@ -1024,8 +1024,8 @@ impl Workspace {
         };
         for pane in self
             .panes
-            .views
-            .values_mut()
+            .tabs
+            .views_mut()
             .filter(|pane| pane.document == id)
         {
             pane.view = position(Position::from(&pane.view), old).into();
@@ -1056,6 +1056,10 @@ mod tests {
     };
 
     fn attached() -> Workspace {
+        attached_with_transcript("# Conversation\n\nRead this **transcript**.")
+    }
+
+    fn attached_with_transcript(text: &str) -> Workspace {
         let mut w = Workspace::new(Document::from_text("file"));
         w.layout_panes(80, 14);
         let Some(Effect::Nest(request)) = w.nest_command(NestCommand::Attach(7)) else {
@@ -1066,9 +1070,7 @@ mod tests {
             connection: None,
             result: Ok(Outcome::Transcript {
                 id: 7,
-                document: Box::new(
-                    render_nest(["# Conversation\n\nRead this **transcript**."]).unwrap(),
-                ),
+                document: Box::new(render_nest([text]).unwrap()),
                 busy: false,
                 prompts: Vec::new(),
                 identity: "#7 Root".into(),
@@ -1078,18 +1080,67 @@ mod tests {
     }
 
     #[test]
-    fn oversized_nest_quote_uses_remaining_room_without_queueing() {
+    fn oversized_nest_quote_offers_a_multibyte_excerpt_that_fills_the_draft() {
+        let limit = crate::workspace::nest::MAX_DRAFT_BYTES;
+        let mut w = attached_with_transcript("🦀é界 and the rest of the response");
+        let excerpt = "Annotation from Nest branch #7 · rendered transcript line 1 (excerpt):\n\n~~~\n🦀é\n~~~\n\n";
+        let original = "x".repeat(limit - "\n\n".len() - excerpt.len());
+        w.replace_nest_draft(&original);
+        assert_unsent_nest_keys(&mut w, "ggVG na");
+        assert_eq!(
+            w.agent_choice_rows().unwrap(),
+            ["Nest quote won't fit", "e Excerpt from start", "Esc Cancel"]
+        );
+        assert_eq!(w.nest.drafts[&7], original);
+        assert_unsent_nest_keys(&mut w, "e");
+        let expected = format!("{original}\n\n{excerpt}");
+        assert_eq!(w.nest.drafts[&7], expected);
+        assert_eq!(w.nest.drafts[&7].len(), limit);
+        assert!(w.document.is_nest());
+        let draft = w.document_by_id(w.nest_draft_id().unwrap()).unwrap();
+        assert_eq!(draft.snapshot().to_string(), expected);
+        assert!(draft.rich_spans().is_empty());
+    }
+
+    #[test]
+    fn oversized_nest_quote_offers_an_exact_fit_reference_and_warns_about_unsaved_edits() {
+        let limit = crate::workspace::nest::MAX_DRAFT_BYTES;
         let mut w = attached();
-        w.replace_nest_draft(&"x".repeat(8100));
-        for key in "ggVG na".chars() {
-            assert!(w.handle(Input::Char(key)).is_none());
+        let path = PathBuf::from("/den-fixture/é.rs");
+        let reference = format!("File: {}:1-1\n", path.display());
+        let original = "x".repeat(limit - "\n\n".len() - reference.len());
+        w.replace_nest_draft(&original);
+        w.pane_command(PaneCommand::NewTab(None));
+        let source = Document::from_file_snapshot(path, "é".repeat(100), None);
+        let id = w.register_open_document(source, true).0;
+        w.show_document(id, None);
+        assert_unsent_nest_keys(&mut w, "i!\x1bggV na");
+        assert_eq!(
+            w.agent_choice_rows().unwrap(),
+            [
+                "Nest quote won't fit",
+                "r File and lines only",
+                "r omits unsaved edits!",
+                "Esc Cancel"
+            ]
+        );
+        assert_eq!(w.nest.drafts[&7], original);
+        assert_unsent_nest_keys(&mut w, "r");
+        assert_eq!(w.nest.drafts[&7], format!("{original}\n\n{reference}"));
+        assert_eq!(w.nest.drafts[&7].len(), limit);
+        assert_eq!(w.active_document_id(), id);
+        assert!(w.document.is_dirty());
+    }
+
+    fn assert_unsent_nest_keys(w: &mut Workspace, keys: &str) {
+        for key in keys.chars() {
+            let input = match key {
+                '\x1b' => Input::Escape,
+                key => Input::Char(key),
+            };
+            assert!(w.handle(input).is_none(), "unexpected effect from {key:?}");
         }
-        assert!(w.agent_choice.is_some());
-        assert!(w.handle(Input::Char('e')).is_none());
         assert!(w.nest.pending.is_none());
-        let draft = &w.nest.drafts[&7];
-        assert!(draft.contains("(excerpt)"));
-        assert!(draft.len() <= crate::workspace::nest::MAX_DRAFT_BYTES);
     }
 
     #[test]

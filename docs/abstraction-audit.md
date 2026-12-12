@@ -1,6 +1,6 @@
 # Where Den’s abstractions diverge from the editor
 
-Architecture review of `9f68e93`, a Rust 2024 application (MSRV 1.90). **Historical findings.** Locations refer to that revision. The refactors since this review address items 1–4, buffer operations in item 5 and item 6. The tab layout change is a separate proposal. This is a review of selected workflows across the shared core and terminal frontend, not a line-by-line correctness audit.
+Architecture review of `9f68e93`, a Rust 2024 application (MSRV 1.90). **Historical findings.** Locations refer to that revision. The follow-ups now cover all eight numbered items and the five smaller changes. The findings and proposed proofs below refer to the original code, not outstanding work. This is a review of selected workflows across the shared core and terminal frontend, not a line-by-line correctness audit.
 
 **Start with pickers.** Den has two kinds of list interaction that look like the same thing but disagree on when Enter is safe. Elsewhere, the opposite happens: a prompt needs modal text editing and gets an entire workspace. The aim is to give each shared rule one owner, not to give every window the same implementation.
 
@@ -60,7 +60,7 @@ The running editor exposed another reason to share acceptance: Enter followed by
 
 ### 5. Hide where a buffer is stored from operations on it
 
-**Implemented after the audit:** `src/workspace/panes/buffers.rs` resolves a buffer’s text, cursor and pending I/O together. Ordinary writes, close review and group rename prepare snapshots by ID. Group rename can prepare every request before reserving any members. Explorer and refactor checks consult the affected buffers. Changing windows still moves the active storage; the callers no longer need to reconstruct it. The separate tab layout migration remains open.
+**Implemented after the audit:** `src/workspace/panes/buffers.rs` resolves a buffer’s text, cursor and pending I/O together. Ordinary writes, close review and group rename prepare snapshots by ID. Group rename can prepare every request before reserving any members. Explorer and refactor checks consult the affected buffers. Changing windows still moves the active storage; the callers no longer need to reconstruct it. The layout follow-up in `src/workspace/panes/tabs.rs` gives the active and parked tabs the same `Layout`. A tab switch parks the outgoing editor view and exchanges whole layouts, rather than copying a list of fields. Each window owns its remembered half-page distance, wrap and spell overrides, alternate position and Markdown anchors. Closing a window drops that memory without dropping a shared file.
 
 **Rule:** A [file buffer](../GLOSSARY.md#language) remains the same resource across windows and tabs. Focus currently swaps `document`, `view` and `saving` into the workspace (`src/workspace/panes.rs:889–976`). `document_by_id` hides this for reads, but saving a hidden file, checking an Explorer plan and validating a rename each reconstruct the active/parked distinction (`src/workspace/panes/tabs.rs:489–494`, `src/workspace/panes/explorer.rs:762–778`, `src/workspace/rename.rs:43–55,211–217`). A new operation can accidentally check the focused buffer's save state instead of the target's.
 
@@ -84,7 +84,7 @@ The running editor exposed another reason to share acceptance: Enter followed by
 
 ### 7. Make comparison layout own row identity and visibility
 
-**Partial follow-up:** `PatchText` maps generated lines to hunk rows and changed-row ordinals. Snapshot and reader painting, motion and exploration now use the same text viewport instead of guessing the reader’s scroll offset. Moving the working-side layout out of exploration remains a separate proposal.
+**Implemented after the audit:** `PatchText` maps generated lines to hunk rows and changed-row ordinals. Snapshot and reader painting, motion and exploration use the same text viewport. For the editable side, [Git layout](../src/workspace/panes/git_diff/layout.rs) indexes changes in patch order and maps the editor’s prepared rows to the displayed comparison. Painting, screen-relative motions and exploration consult this projection. Deleted rows can count as seen without becoming editable lines. Exploration still owns the dwell rule, fingerprints and transfer of visits.
 
 **Rule:** Exploration counts only changed rows the user could see. The Git renderer imports `WorkingRow`, `working_rows` and `display_changes` from exploration (`src/terminal_ui/git_diff.rs:1–7,241,845`), while ordinary viewer movement uses its own `visible_lines` (`src/workspace/panes/git_diff.rs:489–535`). The reader knows its scroll offset (`src/workspace/preview.rs:48–75`), but sampling reconstructs a conservative range across *all possible* scroll offsets (`src/workspace/coverage/diff.rs:277–302`). This can leave visible neighboring rows uncredited.
 
@@ -94,6 +94,8 @@ The running editor exposed another reason to share acceptance: Enter followed by
 
 ### 8. Separate confirmation policy from terminal event delivery
 
+**Implemented after the audit:** The [confirmation module](../src/workspace/confirmation.rs) identifies the decision, classifies keys and checks that an approval still matches the visible target. The terminal reports what fit and when queued input has drained. A resize invalidates the previous draw. Replacing a decision, even with one of the same kind, invalidates the earlier approval. Operation-specific safeguards such as Git plan revalidation remain in place.
+
 **Rule:** The frontend delivers input; Den decides whether an action may apply. `src/main.rs:811–852,875–902` knows the keys that approve staging, Explorer and close choices, which repeats to ignore and when to drain buffered input. Git and Explorer independently estimate whether choices fit (`src/workspace/git/project_stage.rs:100–120`, `src/workspace/panes/explorer.rs:731–758`). Close and exploration track drawing differently (`src/workspace/panes.rs:1046–1059`, `src/workspace/coverage/menu.rs:220–222,365–375`).
 
 **Proposal:** Let the core identify the current decision and the input handoff it requires. Let the frontend report which decision and actions were drawn and when older input has drained. Reject stale acknowledgements after a resize or target change. Keep disk revalidation, staging plans and deferred discard in their existing owners. Don't impose a confirmation pause on ordinary picker acceptance or every `y` during substitution.
@@ -102,13 +104,23 @@ The running editor exposed another reason to share acceptance: Enter followed by
 
 ## Smaller changes and single-use code
 
+**Implemented after the audit:**
+
+- `ExplorationProgress` carries counts and a unit. The picker, command and status row format those values without parsing each other’s output.
+- Exploration calls `show_review_diff` directly. `show_document_for_diff` still deliberately preserves the comparison during a document switch.
+- [Draft composition](../src/workspace/panes/agent_draft.rs) uses one byte budget for preview and append, including the separator. Pi inserts rich content as an undoable edit; Nest keeps plain text for the branch. Neither borrows the other’s delivery protocol.
+- [Project facts](../src/workspace/project.rs) distinguish a pin, Explorer, a comparison, the source file and its checkout, a project terminal, the launch directory and Pi’s working directory. Callers ask for the scope of a specific operation. A resumed picker uses its captured scope.
+- [Private state](../src/state_file.rs) provides bounded reads and a lock held through temporary-file replacement. The six stores below own their limits, validation and merge rules. This is not a document-saving interface.
+
+**Original findings:**
+
 - **Stop parsing presentation as data.** `src/workspace/coverage/menu.rs:224–233` calculates totals, asks for a formatted status (calculating totals again), then splits it on ` · ` to recover one part. Return named progress values and a unit (lines or changed rows) once. Format the command response and status widths separately. Changing punctuation should not change behavior.
 - **Delete a pass-through, keep an intentional distinction.** `open_coverage_diff` (`src/workspace/coverage/diff.rs:202–209`) forwards the same three arguments to `show_review_diff`. Call the latter directly or make the former resolve the active scope. Conversely `show_document_for_diff` (`src/workspace/panes.rs:2724–2739`) has one caller but deliberately avoids retiring the comparison. Preserve that intent in the name or an explicit switch operation.
 - **Share draft composition, not agent protocols.** `src/workspace/panes/pi.rs:504–524` and `src/workspace/panes/nest.rs:472–486` each rebuild the draft, insert the same separator and check capacity. Put that rule beside `agent_draft.rs:24–40,106` so preview and append agree on bytes. Keep Pi submission acknowledgement and Nest steering separate.
 - **Collect project facts once, not one universal root.** Compare `src/workspace/picker.rs:1474–1514`, `src/workspace/coverage/menu.rs:257–279`, `src/workspace/git/project_stage.rs:49–69` and `src/workspace/resume.rs:82–92`. A pin, checkout, comparison root and launch directory aren't interchangeable. Share the facts and name the choice per operation. Preserve foreign-checkout refusal and a resumed picker's original scope.
 - **Share private file replacement, not merge semantics.** Six stores repeat locking, bounded reads, temporary writes, sync and persist around `src/state_file.rs:12–25` (see `src/coverage_store.rs:15–58`, `src/usage_store.rs:19–64`, `src/command_history_store.rs:13–52`, plus bookmark, jump and file-position stores). Deepen `state_file` around safe replacement. Keep usage addition, history ordering, deletion and format validation local. Don't reuse this for user file saves, which have different conflict rules.
 
-## What to preserve and how to start
+## Original recommendations on sequencing
 
 - The transaction interface earns its keep. `:s` submits a batch (`src/workspace/search/substitute.rs:642–654`); undo and view mapping don't need a substitution-specific path (`src/workspace/mod.rs:570–628`, `src/document/mod.rs:814`).
 - Quickfix's structured list and its generated text really are different things. So are a running terminal session and the buffer used to inspect it. Share interaction, not ownership.
@@ -116,4 +128,4 @@ The running editor exposed another reason to share acceptance: Enter followed by
 
 ## Validation and limits of the original audit
 
-`cargo fmt --all -- --check` and `cargo test --locked` passed locally on Linux (845 tests). `cargo clippy --locked --all-targets --message-format=short -- -W clippy::pedantic` completed with warnings. I used the long-function and boolean-state warnings to choose code to inspect, not as findings by themselves. The PTY checks above used the existing debug binary, not a modified build. No editor code changed, no macOS or MSRV run, and no claim that the proposed interfaces have been implemented or benchmarked.
+`cargo fmt --all -- --check` and `cargo test --locked` passed locally on Linux (845 tests). `cargo clippy --locked --all-targets --message-format=short -- -W clippy::pedantic` completed with warnings. I used the long-function and boolean-state warnings to choose code to inspect, not as findings by themselves. The PTY checks above used the existing debug binary, not a modified build. That inspection did not change editor code, run macOS or MSRV checks, or benchmark the proposals. For the later implementation checks, see [architecture follow-up checks](testing.md#architecture-follow-up-checks).

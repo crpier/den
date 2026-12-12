@@ -22,6 +22,8 @@ pub use coverage::{
     CoverageChanges, CoverageCommand, CoverageScan, CoverageScanReply, CoverageState, CoverageTick,
 };
 pub(crate) mod completion;
+mod confirmation;
+pub use confirmation::ConfirmationInput;
 mod diagnostics;
 mod document_commands;
 mod extras;
@@ -56,6 +58,7 @@ pub use pi::{
 };
 mod picker;
 mod preview;
+mod project;
 mod prompt;
 mod resume;
 mod ruff;
@@ -82,7 +85,7 @@ pub use file_positions::SavedFilePosition;
 pub use format::{FormatRequest, FormatResponse};
 pub(crate) use git::BlameTable;
 pub(crate) use git::viewer::{
-    Change as DiffChange, ContextLine as DiffContextLine, DiffHunk, DiffLine,
+    Change as DiffChange, ContextLine as DiffContextLine, DiffHunk, DiffLine, ReviewSpec,
 };
 pub use git::viewer::{DiffReply, DiffRequest};
 pub use git::{
@@ -92,7 +95,9 @@ pub use git::{
 pub use jumps::{MAX_SHARED_JUMPS, SavedJump};
 pub use panes::explorer::{ExplorerReply, ExplorerRequest};
 pub(crate) use panes::explorer::{GitMark, RowKind};
-pub(crate) use panes::git_diff::{DiffViewer, PatchKind, PatchText, review_gutter};
+pub(crate) use panes::git_diff::{
+    DiffViewer, PatchKind, PatchText, WorkingLayout, WorkingRow, review_gutter,
+};
 pub use panes::live_markdown::{MarkdownUpdate, MarkdownUpdateResult};
 pub use panes::refactor::RefactorCheck;
 pub use panes::{
@@ -248,6 +253,7 @@ pub struct Workspace {
     pub(crate) preview: Option<preview::Preview>,
     picker: Option<Picker>,
     coverage_menu: coverage::menu::Menu,
+    confirmations: confirmation::Confirmations,
     last_picker: Option<picker::LastPicker>,
     lookups: lookups::LookupState,
     symbol_outline: Option<crate::lsp::SymbolOutline>,
@@ -302,6 +308,7 @@ impl Workspace {
             preview: None,
             picker: None,
             coverage_menu: coverage::menu::Menu::default(),
+            confirmations: Default::default(),
             last_picker: None,
             lookups: lookups::LookupState::default(),
             symbol_outline: None,

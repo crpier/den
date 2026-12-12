@@ -3,10 +3,7 @@ use crate::{
     editing::Input,
     workspace::{
         Effect, Workspace,
-        coverage::{
-            CoverageTick, Scope,
-            diff::{Visit, locate},
-        },
+        coverage::{CoverageTick, Scope, diff::Visit},
     },
 };
 use crop::Rope;
@@ -397,7 +394,9 @@ async fn review_activation_skips_binary_and_empty_files_and_resumes_without_move
     assert_eq!(path(&w), owners);
     assert_eq!(added(viewer(&w).hunks()), ["owner = 1"]);
     assert_eq!(w.tick_coverage(now), CoverageTick::Idle);
-    assert_eq!(w.active_coverage().unwrap().totals(), (0, 3, 0, 2));
+    let progress = w.exploration_progress().unwrap();
+    assert_eq!((progress.seen, progress.total), (0, 3));
+    assert_eq!((progress.visited_files, progress.total_files), (0, 2));
 
     w.handle(Input::Char(']'));
     let request = w.handle(Input::Char('f'));
@@ -469,10 +468,8 @@ async fn viewer_jumps_and_refreshes_in_its_original_comparison() {
     assert_ne!(review, source);
     assert_eq!(path(&w), a);
     assert_eq!(viewer(&w).review_spec(), spec);
-    assert_eq!(
-        viewer(&w).snapshot_position(),
-        locate(viewer(&w).hunks(), 1, false).unwrap()
-    );
+    let patch = viewer(&w).snapshot.as_ref().unwrap();
+    assert_eq!(patch.rows[patch.buffer.cursor_line()].ordinal, Some(1));
     assert!(!viewer(&w).editable);
     w.handle(Input::Char('i'));
     assert!(w.message.contains("read-only"));

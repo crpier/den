@@ -1,7 +1,8 @@
 //! Switch whole window layouts without moving or duplicating their buffers.
 use super::{
     BottomTerminal, Document, DocumentId, DocumentView, Effect, OpenIntent, PaneId, ParkedDocument,
-    ParkedPane, Position, Tree, Workspace, buffers::SaveTarget, open_item::WriteDestination,
+    Position, Tree, Window, WindowMemory, Workspace, buffers::SaveTarget,
+    open_item::WriteDestination,
 };
 use crate::editing::Input;
 use std::{collections::BTreeMap, mem, path::PathBuf};
@@ -12,21 +13,98 @@ pub use restoration::ProjectWorkspace;
 const MAX_TABS: usize = 64;
 pub(super) type TabId = usize;
 
-struct Layout {
-    tree: Tree,
-    active: PaneId,
-    previous: Option<PaneId>,
-    recent: Vec<DocumentId>,
-    bottom_terminal: Option<BottomTerminal>,
-    quickfix: super::super::picker::Quickfix,
-    quickfix_view: super::quickfix::QuickfixView,
-    explorer_left: Option<PaneId>,
+pub(in crate::workspace) struct Layout {
+    pub(super) tree: Tree,
+    pub(super) active: PaneId,
+    pub(super) previous: Option<PaneId>,
+    pub(in crate::workspace) recent: Vec<DocumentId>,
+    pub(super) bottom_terminal: Option<BottomTerminal>,
+    pub(in crate::workspace) quickfix: super::super::picker::Quickfix,
+    pub(super) quickfix_view: super::quickfix::QuickfixView,
+    pub(super) explorer_left: Option<PaneId>,
+    pub(super) windows: BTreeMap<PaneId, Window>,
 }
 
-#[derive(Default)]
-pub(super) struct Tabs {
-    // The active layout lives in Panes. These entries own only the other layouts;
-    // window views and buffer contents are indexed separately by their stable IDs.
+impl Layout {
+    fn new(
+        tree: Tree,
+        active: PaneId,
+        recent: Vec<DocumentId>,
+        windows: BTreeMap<PaneId, Window>,
+    ) -> Self {
+        Self {
+            tree,
+            active,
+            previous: None,
+            recent,
+            bottom_terminal: None,
+            quickfix: Default::default(),
+            quickfix_view: Default::default(),
+            explorer_left: None,
+            windows,
+        }
+    }
+
+    fn single(id: PaneId, document: DocumentId, window: Window) -> Self {
+        Self::new(
+            Tree::Leaf(id),
+            id,
+            vec![document],
+            BTreeMap::from([(id, window)]),
+        )
+    }
+
+    pub(super) fn active_memory_mut(&mut self) -> &mut WindowMemory {
+        &mut self
+            .windows
+            .get_mut(&self.active)
+            .expect("focused window belongs to layout")
+            .memory
+    }
+
+    pub(super) fn forget_window(&mut self, id: PaneId) {
+        if self.previous == Some(id) {
+            self.previous = None;
+        }
+        if self.explorer_left == Some(id) {
+            self.explorer_left = None;
+        }
+        self.quickfix_view.forget_editor(id);
+        if let Some(terminal) = &mut self.bottom_terminal
+            && let Some(split) = &mut terminal.split
+        {
+            if split.window == id {
+                terminal.split = None;
+            } else if split.return_to == Some(id) {
+                split.return_to = None;
+            }
+        }
+    }
+
+    pub(super) fn forget_buffer(&mut self, closed: DocumentId) {
+        self.recent.retain(|&id| id != closed);
+        for window in self.windows.values_mut() {
+            window.memory.forget_buffer(closed);
+        }
+        if self
+            .bottom_terminal
+            .is_some_and(|terminal| terminal.buffer == closed)
+        {
+            self.bottom_terminal = None;
+        }
+    }
+
+    pub(super) fn ids(&self) -> Vec<PaneId> {
+        let mut ids = Vec::new();
+        self.tree.ids(&mut ids);
+        ids
+    }
+}
+
+pub(in crate::workspace) struct Tabs {
+    // Only the focused window of this layout lends its view to Workspace.
+    // Every other window keeps its view in its own layout.
+    pub(in crate::workspace) layout: Layout,
     active: TabId,
     next: TabId,
     parked: BTreeMap<TabId, Layout>,
@@ -34,6 +112,115 @@ pub(super) struct Tabs {
 }
 
 impl Tabs {
+    pub(super) fn new() -> Self {
+        Self {
+            layout: Layout::single(0, 0, Window::default()),
+            active: 0,
+            next: 0,
+            parked: BTreeMap::new(),
+            closing: None,
+        }
+    }
+
+    pub(super) fn layout(&self, id: TabId) -> Option<&Layout> {
+        if id == self.active {
+            Some(&self.layout)
+        } else {
+            self.parked.get(&id)
+        }
+    }
+
+    pub(super) fn layout_mut(&mut self, id: TabId) -> Option<&mut Layout> {
+        if id == self.active {
+            Some(&mut self.layout)
+        } else {
+            self.parked.get_mut(&id)
+        }
+    }
+
+    pub(super) fn window(&self, id: PaneId) -> Option<&Window> {
+        self.layout.windows.get(&id).or_else(|| {
+            self.parked
+                .values()
+                .find_map(|layout| layout.windows.get(&id))
+        })
+    }
+
+    pub(super) fn window_mut(&mut self, id: PaneId) -> Option<&mut Window> {
+        self.layout.windows.get_mut(&id).or_else(|| {
+            self.parked
+                .values_mut()
+                .find_map(|layout| layout.windows.get_mut(&id))
+        })
+    }
+
+    pub(super) fn windows_mut(&mut self) -> impl Iterator<Item = (PaneId, &mut Window)> {
+        std::iter::once(&mut self.layout)
+            .chain(self.parked.values_mut())
+            .flat_map(|layout| layout.windows.iter_mut().map(|(&id, window)| (id, window)))
+    }
+
+    // Pane IDs increase globally. Preserve the earliest-window preference of
+    // callers selecting a position for a buffer shown in more than one layout.
+    pub(super) fn parked_view_for(&self, document: DocumentId) -> Option<&DocumentView> {
+        std::iter::once(&self.layout)
+            .chain(self.parked.values())
+            .flat_map(|layout| layout.windows.iter())
+            .filter_map(|(&id, window)| {
+                let pane = window.parked.as_ref()?;
+                (pane.document == document).then_some((id, &pane.view))
+            })
+            .min_by_key(|&(id, _)| id)
+            .map(|(_, view)| view)
+    }
+
+    pub(super) fn view(&self, pane: PaneId) -> Option<&super::ParkedPane> {
+        self.window(pane)?.parked.as_ref()
+    }
+
+    pub(super) fn views_mut(&mut self) -> impl Iterator<Item = &mut super::ParkedPane> {
+        self.windows_mut()
+            .filter_map(|(_, window)| window.parked.as_mut())
+    }
+
+    pub(in crate::workspace) fn map_window_positions(
+        &mut self,
+        id: DocumentId,
+        start: usize,
+        removed: usize,
+        inserted: usize,
+        following: Option<usize>,
+    ) {
+        for (_, window) in self.windows_mut() {
+            if let Some(position) = window.memory.markdown.get_mut(&id) {
+                position.translate(start, removed, inserted);
+            }
+            if let Some(alternate) = window
+                .memory
+                .alternate
+                .as_mut()
+                .filter(|alternate| alternate.document == id)
+            {
+                alternate.position.cursor =
+                    super::translate(alternate.position.cursor, start, removed, inserted);
+            }
+            if let Some(pane) = window.parked.as_mut().filter(|pane| pane.document == id) {
+                pane.view.map_positions(start, removed, inserted, following);
+            }
+        }
+    }
+
+    pub(in crate::workspace) fn normalize_window_positions(
+        &mut self,
+        id: DocumentId,
+        document: &Document,
+        clear_selection: bool,
+    ) {
+        for pane in self.views_mut().filter(|pane| pane.document == id) {
+            pane.view.normalize_positions(document, clear_selection);
+        }
+    }
+
     pub(super) fn open_elsewhere(&self, id: DocumentId) -> bool {
         self.parked.values().any(|tab| tab.recent.contains(&id))
     }
@@ -72,18 +259,14 @@ impl Workspace {
     pub(crate) fn tab_labels(&self) -> impl Iterator<Item = (usize, DocumentId, bool, bool)> + '_ {
         let tabs = &self.panes.tabs;
         tabs.ordered_ids().enumerate().filter_map(|(index, id)| {
-            let (pane, buffers) = tabs
-                .parked
-                .get(&id)
-                .map_or((self.panes.active, &self.panes.recent), |tab| {
-                    (tab.active, &tab.recent)
-                });
-            let dirty = buffers
+            let layout = tabs.layout(id)?;
+            let dirty = layout
+                .recent
                 .iter()
                 .any(|&id| self.document_by_id(id).is_some_and(Document::is_dirty));
             Some((
                 index + 1,
-                self.pane_document_id(pane)?,
+                self.pane_document_id(layout.active)?,
                 id == tabs.active,
                 dirty,
             ))
@@ -121,27 +304,13 @@ impl Workspace {
             .tabs
             .parked
             .iter()
-            .filter(|(_, tab)| tab.recent.contains(&closed))
-            .map(|(&id, tab)| {
-                let mut windows = Vec::new();
-                tab.tree.ids(&mut windows);
-                (id, windows, tab.recent.clone())
-            })
+            .filter_map(|(&id, tab)| tab.recent.contains(&closed).then_some(id))
             .collect();
-        for (id, windows, recent) in affected {
+        for id in affected {
             let preferred = replacement
                 .filter(|&(tab, _)| tab == id)
                 .map(|(_, document)| document);
-            let added = self.replace_buffer_in_windows(closed, &windows, &recent, preferred);
-            self.forget_markdown_positions(closed, &windows);
-            let tab = self
-                .panes
-                .tabs
-                .parked
-                .get_mut(&id)
-                .expect("parked tab remains open");
-            tab.recent.retain(|&id| id != closed);
-            tab.recent.extend(added);
+            self.unload_buffer_in_tab(id, closed, preferred);
         }
     }
 
@@ -166,24 +335,12 @@ impl Workspace {
             || DocumentView::from(Position::from(&self.view)),
             |slot| slot.position.into(),
         );
-        self.panes
-            .views
-            .insert(active, ParkedPane { document, view });
         let tabs = &mut self.panes.tabs;
         tabs.next += 1;
         let id = tabs.next;
         tabs.parked.insert(
             id,
-            Layout {
-                tree: Tree::Leaf(active),
-                active,
-                previous: None,
-                recent: vec![document],
-                bottom_terminal: None,
-                quickfix: Default::default(),
-                quickfix_view: Default::default(),
-                explorer_left: None,
-            },
+            Layout::single(active, document, Window::parked(document, view)),
         );
         self.activate_tab(id);
     }
@@ -192,19 +349,16 @@ impl Workspace {
         let tabs = &self.panes.tabs;
         let mut membership = BTreeMap::<_, Vec<_>>::new();
         for (index, id) in tabs.ordered_ids().enumerate() {
-            let (tree, buffers) = tabs
-                .parked
-                .get(&id)
-                .map_or((&self.panes.tree, &self.panes.recent), |tab| {
-                    (&tab.tree, &tab.recent)
-                });
-            let mut windows = Vec::new();
-            tree.ids(&mut windows);
-            let visible: Vec<_> = windows
-                .into_iter()
-                .filter_map(|pane| self.pane_document_id(pane))
+            let layout = tabs.layout(id).expect("listed tab has a layout");
+            let mut visible: Vec<_> = layout
+                .windows
+                .values()
+                .filter_map(|window| Some(window.parked.as_ref()?.document))
                 .collect();
-            for &buffer in buffers {
+            if id == tabs.active {
+                visible.push(self.active_document_id());
+            }
+            for &buffer in &layout.recent {
                 membership
                     .entry(buffer)
                     .or_default()
@@ -237,9 +391,8 @@ impl Workspace {
             return Some((tabs.active, pane));
         }
         tabs.parked.iter().find_map(|(&id, layout)| {
-            let mut windows = Vec::new();
-            layout.tree.ids(&mut windows);
-            windows
+            layout
+                .ids()
                 .into_iter()
                 .find(|&pane| shows_document(pane))
                 .map(|pane| (id, pane))
@@ -280,11 +433,12 @@ impl Workspace {
     }
 
     pub(super) fn focus_pane_in_parked_tab(&mut self, pane: PaneId) -> bool {
-        let destination = self.panes.tabs.parked.iter().find_map(|(&id, layout)| {
-            let mut windows = Vec::new();
-            layout.tree.ids(&mut windows);
-            windows.contains(&pane).then_some(id)
-        });
+        let destination = self
+            .panes
+            .tabs
+            .parked
+            .iter()
+            .find_map(|(&id, layout)| layout.windows.contains_key(&pane).then_some(id));
         let Some(id) = destination else {
             return false;
         };
@@ -327,29 +481,20 @@ impl Workspace {
     }
 
     fn activate_tab(&mut self, id: TabId) {
-        let Some(next) = self.panes.tabs.parked.remove(&id) else {
+        let Some(mut next) = self.panes.tabs.parked.remove(&id) else {
             return;
         };
         self.remember_quickfix_editor();
-        if !self.focus_view(next.active) {
-            // The active window of every inactive tab has a parked view.
-            self.panes.tabs.parked.insert(id, next);
-            self.message = "Tab window is unavailable".into();
-            return;
-        }
-        let panes = &mut self.panes;
-        let old = Layout {
-            tree: mem::replace(&mut panes.tree, next.tree),
-            active: mem::replace(&mut panes.active, next.active),
-            previous: mem::replace(&mut panes.previous, next.previous),
-            recent: mem::replace(&mut panes.recent, next.recent),
-            bottom_terminal: mem::replace(&mut panes.bottom_terminal, next.bottom_terminal),
-            quickfix: mem::replace(&mut panes.quickfix, next.quickfix),
-            quickfix_view: mem::replace(&mut panes.quickfix_view, next.quickfix_view),
-            explorer_left: mem::replace(&mut panes.explorer_left, next.explorer_left),
-        };
-        let previous = mem::replace(&mut panes.tabs.active, id);
-        panes.tabs.parked.insert(previous, old);
+        let window = next
+            .windows
+            .get_mut(&next.active)
+            .and_then(|window| window.parked.take())
+            .expect("parked tab keeps a view for its focused window");
+        self.load_window(window);
+        let tabs = &mut self.panes.tabs;
+        let previous = mem::replace(&mut tabs.active, id);
+        let old = mem::replace(&mut tabs.layout, next);
+        tabs.parked.insert(previous, old);
         if !self.quickfix_focused() && self.is_terminal_buffer(self.active_document_id()) {
             self.enter_terminal_input();
         }
@@ -357,17 +502,9 @@ impl Workspace {
         self.prepare_active_viewport();
     }
 
-    pub(super) fn clear_window_state(&mut self, window: PaneId) {
-        self.forget_spell_window(window);
+    pub(super) fn retire_window(&mut self, window: PaneId) {
         self.panes.diffs.items.remove(&window);
         self.panes.jumps.remove(window);
-        self.panes.half_page.remove(&window);
-        self.panes.wrap_overrides.remove(&window);
-        self.panes.alternate.remove(&window);
-        self.panes.alternate_positions.remove(&window);
-        self.panes
-            .markdown_positions
-            .retain(|&(pane, _), _| pane != window);
     }
 
     pub(super) fn request_tab_close(&mut self, force: bool) {
@@ -380,7 +517,7 @@ impl Workspace {
             self.message = "Wait for Git staging to finish".into();
             return;
         }
-        let exclusive_busy = self.panes.recent.iter().any(|&id| {
+        let exclusive_busy = self.panes.tabs.layout.recent.iter().any(|&id| {
             !self.panes.tabs.open_elsewhere(id)
                 && self.buffer_by_id(id).is_some_and(|buffer| buffer.is_busy())
         });
@@ -406,12 +543,20 @@ impl Workspace {
     }
 
     fn unresolved(&self, close: &CloseTab) -> Vec<DocumentId> {
-        let mut ids = self.panes.recent.iter().rev().copied().collect::<Vec<_>>();
+        let mut ids = self
+            .panes
+            .tabs
+            .layout
+            .recent
+            .iter()
+            .rev()
+            .copied()
+            .collect::<Vec<_>>();
         if close.session {
             ids.extend(
                 self.open_documents()
                     .map(|(id, _)| id)
-                    .filter(|id| !self.panes.recent.contains(id)),
+                    .filter(|id| !self.panes.tabs.layout.recent.contains(id)),
             );
         }
         ids.retain(|&id| {
@@ -428,6 +573,7 @@ impl Workspace {
             close.target = target;
             close.saving_revision = None;
             self.panes.tabs.closing = Some(close);
+            self.renew_confirmation();
         } else if close.session {
             if !self.begin_pi_quit() {
                 self.should_quit = true;
@@ -502,7 +648,7 @@ impl Workspace {
         if self.focus_buffer_window(id) {
             return;
         }
-        if !self.panes.recent.contains(&id)
+        if !self.panes.tabs.layout.recent.contains(&id)
             && let Some((&tab, _)) = self
                 .panes
                 .tabs
@@ -570,7 +716,7 @@ impl Workspace {
             self.panes.tabs.closing = None;
             return None;
         }
-        if !self.close_choices_visible() {
+        if !self.confirmation_choices_visible() {
             return None;
         }
         let mut close = self.panes.tabs.closing.take()?;
@@ -588,7 +734,11 @@ impl Workspace {
                 } else {
                     ids.len() - 1
                 };
-                close.target = ids[(current + step) % ids.len()];
+                let target = ids[(current + step) % ids.len()];
+                if target != close.target {
+                    close.target = target;
+                    self.renew_confirmation();
+                }
                 self.panes.tabs.closing = Some(close);
             }
             Input::Char('d') => {
@@ -605,16 +755,6 @@ impl Workspace {
             _ => self.panes.tabs.closing = Some(close),
         }
         None
-    }
-
-    pub fn may_choose_close(&self) -> bool {
-        self.close_choices_visible()
-            && self
-                .panes
-                .tabs
-                .closing
-                .as_ref()
-                .is_none_or(|close| close.saving_revision.is_none())
     }
 
     pub fn save_may_close_buffer(&self, id: DocumentId) -> bool {
@@ -662,14 +802,11 @@ impl Workspace {
         let Some(closed) = self.panes.tabs.parked.remove(&old) else {
             return;
         };
-        let mut windows = Vec::new();
-        closed.tree.ids(&mut windows);
-        for window in windows {
-            self.panes.views.remove(&window);
-            self.clear_window_state(window);
+        for (window, _) in closed.windows {
+            self.retire_window(window);
         }
         for id in closed.recent {
-            if !self.panes.recent.contains(&id) && !self.panes.tabs.open_elsewhere(id) {
+            if !self.panes.tabs.layout.recent.contains(&id) && !self.panes.tabs.open_elsewhere(id) {
                 self.drop_parked_buffer(id);
             }
         }

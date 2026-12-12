@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{Coverage, CoverageCommand, Scope, diff::Visit};
+use super::{Coverage, CoverageCommand, Scope, diff::Visit, percent};
 use crate::{
     editing::Input,
     workspace::{
@@ -19,9 +19,6 @@ use crate::{
 #[derive(Default)]
 pub(in crate::workspace) struct Menu {
     dialog: Option<Dialog>,
-    // None leaves confirmation to a non-rendering caller. The terminal must
-    // paint the current target and choices before Enter can act on them.
-    confirmation_visible: Option<bool>,
 }
 
 fn row(label: String, choice: Choice) -> Candidate {
@@ -179,22 +176,6 @@ impl Workspace {
         self.coverage_menu.dialog.is_some() || self.picker().is_some_and(Picker::has_exploration)
     }
 
-    pub(crate) fn set_exploration_confirmation_visible(&mut self, visible: bool) {
-        self.coverage_menu.confirmation_visible = Some(visible);
-    }
-
-    pub(crate) fn exploration_status(&self) -> Option<[String; 3]> {
-        let (seen, total, visited, files) = self.active_coverage()?.totals();
-        let percent = format!("{}%", percent(seen, total));
-        let summary = format!("{percent} · {visited}/{files} files");
-        // Keep the existing line/changed-row wording, without duplicating files visited.
-        let status = self.coverage_status()?;
-        let detail = status
-            .split_once(" · ")
-            .map_or(status.as_str(), |(detail, _)| detail);
-        Some([format!("{summary} · {detail}"), summary, percent])
-    }
-
     fn show_coverage_list(&mut self, list: List, rows: Vec<Candidate>) {
         self.fence_coverage();
         self.modal.cancel_pending();
@@ -203,9 +184,6 @@ impl Workspace {
 
     fn show_coverage_dialog(&mut self, dialog: Dialog) {
         self.fence_coverage();
-        if let Some(visible) = &mut self.coverage_menu.confirmation_visible {
-            *visible = false;
-        }
         self.coverage_menu.dialog = Some(dialog);
     }
 
@@ -222,16 +200,8 @@ impl Workspace {
             Choice::Command(CoverageCommand::Quickfix),
         ));
         let comparison = self.tab_diff_pane().and_then(|pane| self.diff_viewer(pane));
-        let comparison_root = self
-            .diff_viewer(self.active_pane())
-            .map(|viewer| viewer.data.root.as_path());
-        let project_root = self
-            .pinned_project()
-            .or_else(|| self.explorer_root())
-            .or(comparison_root)
-            .or_else(|| self.document.checkout_root())
-            .or_else(|| self.git_project_directory());
-        if let Some(root) = project_root {
+        let roots = self.project_facts().exploration_roots();
+        if let Some(root) = roots.project {
             rows.push(row(
                 format!("New · Project · {}", root.display()),
                 Choice::Start(root.to_owned(), Scope::Project),
@@ -243,7 +213,7 @@ impl Workspace {
                 Choice::Start(viewer.data.root.clone(), Scope::Diff(viewer.review_spec())),
             ));
         }
-        if let Some(root) = comparison_root.or(project_root) {
+        if let Some(root) = roots.review {
             rows.extend([
                 row(
                     "New · Unstaged changes".to_owned(),
@@ -285,7 +255,7 @@ impl Workspace {
             .unwrap_or(16);
         sets.into_iter()
             .map(|set| {
-                let (seen, total, files_seen, files) = set.totals();
+                let progress = set.progress();
                 let state = if active == Some(set.id) {
                     "Active"
                 } else {
@@ -296,8 +266,10 @@ impl Workspace {
                 let root = set.root.display();
                 row(
                     format!(
-                        "{identity} · {state} · {}% · {files_seen}/{files} files · {root}",
-                        percent(seen, total),
+                        "{identity} · {state} · {}% · {}/{} files · {root}",
+                        progress.percent(),
+                        progress.visited_files,
+                        progress.total_files,
                     ),
                     Choice::Resume {
                         id: set.id,
@@ -324,13 +296,14 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn coverage_dialog_input(&mut self, input: Input) -> Option<Effect> {
+        let choices_visible = self.confirmation_choices_visible();
         let mut dialog = self.coverage_menu.dialog.take()?;
         if input == Input::Control('c') {
             return None;
         }
         let effect = match &mut dialog {
             Dialog::Confirm { id, delete, .. } => match input {
-                Input::Enter if self.coverage_menu.confirmation_visible != Some(false) => {
+                Input::Enter if choices_visible => {
                     if *delete {
                         self.delete_coverage(*id);
                     } else {
@@ -389,6 +362,7 @@ impl Workspace {
         target: String,
         delete: bool,
     ) {
+        self.renew_confirmation();
         self.show_coverage_dialog(Dialog::Confirm { id, target, delete });
     }
 
@@ -433,12 +407,6 @@ impl Workspace {
 
 fn includes(set: &Coverage, path: &Path) -> bool {
     !path.ancestors().any(|parent| set.excluded.contains(parent))
-}
-
-fn percent(seen: usize, total: usize) -> usize {
-    seen.saturating_mul(100)
-        .checked_div(total)
-        .unwrap_or_default()
 }
 
 fn file_rows(set: &Coverage, exclude: bool) -> Vec<Candidate> {

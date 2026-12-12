@@ -1136,6 +1136,112 @@ fn tabs_restore_layouts_and_share_text_without_sharing_open_buffer_lists() {
 }
 
 #[test]
+fn cycling_three_layouts_keeps_stable_windows_viewports_and_window_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared.txt");
+    fs::write(
+        &shared,
+        format!("{}\n", "abcdefghij".repeat(16)).repeat(100),
+    )
+    .unwrap();
+    let mut w = Workspace::open(&shared).unwrap();
+    let left = w.active_pane();
+    let buffer = w.active_document_id();
+    w.layout_panes(80, 16);
+    keys(&mut w, "12Gzz:vs\n");
+    let right = w.active_pane();
+    keys(&mut w, "]ow]os28Gzz");
+    let right_top = w.view.top_line;
+    let split = w.layout_panes(80, 16);
+
+    open(&mut w, "tabnew", &shared);
+    let second = w.active_pane();
+    keys(&mut w, "40Gzz2");
+    w.handle(Input::Control('d'));
+    assert_eq!(w.cursor_line(), 41);
+    open(&mut w, "tabnew", &shared);
+    let third = w.active_pane();
+    keys(&mut w, "60Gzz");
+    let third_top = w.view.top_line;
+
+    for _ in 0..3 {
+        keys(&mut w, "1gt");
+        assert_eq!(w.layout_panes(80, 16), split);
+        assert!(w.next_spell_check().is_some());
+        assert_eq!(
+            (w.active_pane(), w.cursor_line(), w.view.top_line),
+            (right, 27, right_top)
+        );
+        keys(&mut w, "j");
+        assert_eq!(w.cursor_line(), 27); // The wrapped window moves within the logical line.
+        assert!(w.view.cursor > w.document.line_start(27));
+        keys(&mut w, "\x17pj");
+        assert_eq!((w.active_pane(), w.cursor_line()), (left, 12));
+        keys(&mut w, "12Gzz\x17p28Gzz2gt");
+        assert!(w.next_spell_check().is_none());
+        assert_eq!((w.active_pane(), w.cursor_line()), (second, 41));
+        w.handle(Input::Control('u'));
+        assert_eq!(w.cursor_line(), 39);
+        w.handle(Input::Control('d'));
+        assert_eq!(w.cursor_line(), 41);
+        keys(&mut w, "3gt");
+        assert_eq!(
+            (w.active_pane(), w.cursor_line(), w.view.top_line),
+            (third, 59, third_top)
+        );
+        assert_eq!(w.active_document_id(), buffer);
+    }
+}
+
+#[test]
+fn parked_windows_and_alternates_follow_edits_and_close_without_stale_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared.txt");
+    let other = dir.path().join("other.txt");
+    let original = "text\n".repeat(50);
+    fs::write(&shared, &original).unwrap();
+    fs::write(&other, "other\n").unwrap();
+    let mut w = Workspace::open(&shared).unwrap();
+    let buffer = w.active_document_id();
+    let first = w.active_pane();
+    keys(&mut w, "12Gzz");
+    open(&mut w, "tabnew", &shared);
+    let second = w.active_pane();
+    keys(&mut w, "24Gzz:vs\n36Gzz");
+    let second_right = w.active_pane();
+    open(&mut w, "e", &other);
+    let exclusive = w.active_document_id();
+    open(&mut w, "tabnew", &shared);
+    let third = w.active_pane();
+    keys(&mut w, "ggOinserted\x1b");
+    assert_eq!(w.active_document_id(), buffer);
+    assert_eq!(text(&w), format!("inserted\n{original}"));
+    for (pane, expected) in [(first, 12), (second, 24)] {
+        let (document, view) = w.pane_content(pane).unwrap();
+        assert_eq!(document.line_of(view.cursor), expected);
+    }
+    keys(&mut w, "2gt");
+    assert_eq!(
+        (w.active_pane(), w.active_document_id()),
+        (second_right, exclusive)
+    );
+    w.handle(Input::Control('6'));
+    assert_eq!((w.active_document_id(), w.cursor_line()), (buffer, 36));
+    keys(&mut w, ":tabclose\n");
+    assert_eq!((w.tab_count(), w.active_pane()), (2, third));
+    assert!(w.pane_content(second).is_none());
+    assert!(w.pane_content(second_right).is_none());
+    keys(&mut w, "u1gt");
+    assert_eq!(
+        (w.active_pane(), w.active_document_id(), w.cursor_line()),
+        (first, buffer, 11)
+    );
+    assert_eq!(text(&w), original);
+    open(&mut w, "e", &other);
+    assert_ne!(w.active_document_id(), exclusive);
+}
+
+#[test]
 fn tab_close_does_not_discard_until_all_exclusive_edits_are_resolved() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("first.txt");

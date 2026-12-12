@@ -4,6 +4,7 @@ use super::{
     DocumentId, Effect, Mode, PromptView, Workspace,
     coverage::menu::{self, List},
     keybindings::{self, Context, Keymap, Scope},
+    project::ProjectScope,
     prompt::PromptEditor,
     resume::{self, BookmarkEdit},
     search::{SearchMode, exact_literal, exact_pattern, pcre},
@@ -979,9 +980,9 @@ impl Picker {
             token.store(true, Ordering::Relaxed);
         }
     }
-    fn request(&mut self, mut work: Work) -> Effect {
+    fn request(&mut self, work: Work) -> Effect {
         self.cancel();
-        if let Some(scope) = work.scope_mut() {
+        if let Some(scope) = work.scope() {
             self.scope = Some(scope.clone());
         }
         if let Work::PiSessions(listing) = &work {
@@ -1104,13 +1105,14 @@ pub struct PickerResponse {
     restored: Option<trail::Restored>,
 }
 
-#[derive(Clone)]
-enum ProjectScope {
-    Automatic(Option<PathBuf>),
-    Explicit(PathBuf),
-}
-
 impl ProjectScope {
+    fn checkout_directory(&self, canceled: &AtomicBool) -> io::Result<Arc<Path>> {
+        match self {
+            Self::Explicit(dir) => git_root(Some(dir), canceled),
+            Self::Automatic(dir) => git_root(dir.as_deref(), canceled),
+        }
+    }
+
     fn directory(&self, canceled: &AtomicBool) -> io::Result<Arc<Path>> {
         match self {
             Self::Explicit(path) => Ok(Arc::from(path.as_path())),
@@ -1193,8 +1195,8 @@ impl PickerRequest {
                     .map(Output::Candidates)
                     .map_err(|err| err.to_string()),
                 Work::Branches(scope) => scope
-                    .directory(&self.token)
-                    .and_then(|dir| branches::list(&dir, &self.token))
+                    .checkout_directory(&self.token)
+                    .and_then(|root| branches::list(root, &self.token))
                     .map(Output::Candidates)
                     .map_err(|err| err.to_string()),
                 Work::PiSessions(listing) => listing
@@ -1611,65 +1613,28 @@ impl Workspace {
         );
     }
 
-    fn scoped_project_root(&self) -> Option<&Path> {
-        self.project_root
-            .as_deref()
-            .or_else(|| self.explorer_root())
-    }
-
-    pub(super) fn git_project_directory(&self) -> Option<&Path> {
-        self.scoped_project_root()
-            .or_else(|| self.document.local_source_path().and_then(Path::parent))
-            .or(self.launch_directory.as_deref())
-    }
-
-    pub(crate) fn pinned_project(&self) -> Option<&Path> {
-        self.project_root.as_deref()
-    }
-
-    pub(crate) fn status_file_path(&self) -> Option<String> {
-        let path = self.document.local_source_path()?;
-        let root = self
-            .scoped_project_root()
-            .or_else(|| self.document.checkout_root())
-            .or(self.launch_directory.as_deref());
-        let home = std::env::var_os("HOME");
-        Some(crate::project_path::display(
-            path,
-            root,
-            home.as_deref().map(Path::new),
-        ))
-    }
-
-    fn project_scope(&self) -> ProjectScope {
-        match self.scoped_project_root() {
-            Some(root) => ProjectScope::Explicit(root.to_path_buf()),
-            None => ProjectScope::Automatic(
-                self.document
-                    .local_source_path()
-                    .and_then(Path::parent)
-                    .map(Path::to_path_buf),
-            ),
-        }
-    }
-
     pub(super) fn start_picker(&mut self, git_query: Option<&str>) -> Option<Effect> {
+        let git = git_query.map(|query| (query, self.project_facts().picker_scope()));
+        self.start_picker_with_scope(git)
+    }
+
+    fn start_picker_with_scope(&mut self, git: Option<(&str, ProjectScope)>) -> Option<Effect> {
         if self.modal.mode() != Mode::Normal || self.history_selection.is_some() {
             return None;
         }
         self.cancel_open();
         self.cancel_clipboard_paste();
-        let mut picker = Picker::new(if git_query.is_some() {
+        let mut picker = Picker::new(if git.is_some() {
             Source::Git
         } else {
             Source::Documents
         });
         picker.path_origin = self.path_insertion_origin(picker.source);
-        let effect = if let Some(query) = git_query {
+        let effect = if let Some((query, scope)) = git {
             if !query.is_empty() {
                 *picker.query_editor_mut() = PromptEditor::new(query, MAX_PATTERN_BYTES);
             }
-            Some(picker.request(Work::Discover(self.project_scope())))
+            Some(picker.request(Work::Discover(scope)))
         } else {
             picker.candidates = Some(self.document_candidates());
             picker.refresh()
@@ -1689,14 +1654,13 @@ impl Workspace {
     }
 
     pub(super) fn start_filesystem_picker(&mut self) -> Option<Effect> {
-        self.start_picker_work(Source::Filesystem, Work::Filesystem(self.project_scope()))
+        let scope = self.project_facts().picker_scope();
+        self.start_picker_work(Source::Filesystem, Work::Filesystem(scope))
     }
 
     pub(super) fn start_changed_files_picker(&mut self) -> Option<Effect> {
-        self.start_picker_work(
-            Source::ChangedFiles,
-            Work::ChangedFiles(self.project_scope()),
-        )
+        let scope = self.project_facts().picker_scope();
+        self.start_picker_work(Source::ChangedFiles, Work::ChangedFiles(scope))
     }
 
     pub(super) fn start_diagnostics_picker(&mut self) -> Option<Effect> {
@@ -1727,15 +1691,16 @@ impl Workspace {
     }
 
     pub(super) fn start_todo_picker(&mut self) -> Option<Effect> {
-        self.start_todo_search(grep::Options::default())
+        let scope = self.project_facts().picker_scope();
+        self.start_todo_search(grep::Options::default(), scope)
     }
 
-    fn start_todo_search(&mut self, options: grep::Options) -> Option<Effect> {
+    fn start_todo_search(&mut self, options: grep::Options, scope: ProjectScope) -> Option<Effect> {
         self.cancel_open();
         self.cancel_clipboard_paste();
         let mut picker = Picker::new(Source::Todos);
         picker.grep_options = options;
-        let effect = picker.refresh_grep(self.project_scope(), grep::Inputs::new(self, options));
+        let effect = picker.refresh_grep(scope, grep::Inputs::new(self, options));
         self.picker = Some(picker);
         effect
     }
@@ -1835,10 +1800,10 @@ impl Workspace {
                     })
                     .unwrap_or_default()
             });
-        if let Some(root) = &self.project_root {
-            bases.insert(0, root.clone());
+        if let Some(root) = self.pinned_project() {
+            bases.insert(0, root.to_owned());
         }
-        let cwd = std::env::current_dir().ok();
+        let cwd = self.project_facts().launch_directory().map(Path::to_owned);
         bases.extend(cwd.iter().cloned());
         self.start_picker_work(Source::Projects, Work::Projects { recent, bases, cwd })
     }
@@ -1966,10 +1931,20 @@ impl Workspace {
         let scope = previous
             .as_ref()
             .and_then(LastPicker::scope)
-            .unwrap_or_else(|| self.project_scope());
+            .unwrap_or_else(|| self.project_facts().picker_scope());
         if let Some(previous) = previous {
             self.last_picker = Some(previous);
         }
+        self.start_grep_search(query, whole_word, options, scope)
+    }
+
+    fn start_grep_search(
+        &mut self,
+        query: String,
+        whole_word: bool,
+        options: grep::Options,
+        scope: ProjectScope,
+    ) -> Option<Effect> {
         self.stop_recording("project search not supported");
         self.cancel_open();
         self.cancel_clipboard_paste();
@@ -1991,7 +1966,8 @@ impl Workspace {
     }
 
     pub(super) fn start_branches_picker(&mut self) -> Option<Effect> {
-        self.start_picker_work(Source::Branches, Work::Branches(self.project_scope()))
+        let scope = self.project_facts().picker_scope();
+        self.start_picker_work(Source::Branches, Work::Branches(scope))
     }
 
     /// The terminal must drain the accepting burst before a synchronous action
@@ -2481,7 +2457,10 @@ impl Workspace {
 
     fn rerun_grep(&mut self) -> Option<Effect> {
         let picker = self.picker.as_ref()?;
-        let scope = picker.scope.clone().unwrap_or_else(|| self.project_scope());
+        let scope = picker
+            .scope
+            .clone()
+            .unwrap_or_else(|| self.project_facts().picker_scope());
         let inputs = grep::Inputs::new(self, picker.grep_options);
         self.picker.as_mut()?.refresh_grep(scope, inputs)
     }

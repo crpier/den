@@ -54,11 +54,7 @@ impl Workspace {
         if let Some(coverage) = self.active_coverage()
             && let Scope::Diff(spec) = &coverage.scope
         {
-            return self.open_coverage_diff(
-                coverage.root.clone(),
-                spec.clone(),
-                Some((path, visit)),
-            );
+            return self.show_review_diff(coverage.root.clone(), spec.clone(), Some((path, visit)));
         }
         let line = visit.ordinal();
         if self.diff_viewer(self.active_pane()).is_none()

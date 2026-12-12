@@ -1,16 +1,21 @@
 //! Private, shared, versioned jump state. Only the disk merge is shared across processes.
-use crate::state_file::{lock_state, open_regular};
-use den::workspace::{MAX_SHARED_JUMPS, SavedJump};
-use serde::{Deserialize, Serialize};
-use std::{
-    fs::OpenOptions,
-    io::{self, Read, Write},
-    path::Path,
+use den::{
+    state_file::PrivateFile,
+    workspace::{MAX_SHARED_JUMPS, SavedJump},
 };
+use serde::{Deserialize, Serialize};
+use std::{io, path::Path};
 
 const VERSION: u32 = 1;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
+const STATE_FILE: PrivateFile = PrivateFile::new(
+    "history.json",
+    "history.lock",
+    MAX_BYTES,
+    io::ErrorKind::InvalidData,
+    "jump state exceeds its size limit",
+);
 
 #[derive(Deserialize, Serialize)]
 struct State {
@@ -24,19 +29,9 @@ fn valid(entry: &SavedJump) -> bool {
 }
 
 pub fn load(dir: &Path) -> io::Result<Vec<SavedJump>> {
-    let file = match open_regular(OpenOptions::new().read(true), &dir.join("history.json")) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+    let Some(bytes) = STATE_FILE.read(dir)? else {
+        return Ok(Vec::new());
     };
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "jump state exceeds its size limit",
-        ));
-    }
     let mut state: State = serde_json::from_slice(&bytes)?;
     if state.version != VERSION
         || state.entries.len() > MAX_SHARED_JUMPS
@@ -56,7 +51,7 @@ pub fn merge(dir: &Path, new: Vec<SavedJump>) -> io::Result<()> {
     if new.is_empty() {
         return Ok(());
     }
-    let _lock = lock_state(dir, "history.lock")?;
+    let file = STATE_FILE.lock(dir)?;
     let mut entries = load(dir)?;
     entries.extend(new.into_iter().filter(valid));
     entries.sort_unstable();
@@ -78,21 +73,16 @@ pub fn merge(dir: &Path, new: Vec<SavedJump>) -> io::Result<()> {
         })
         .count();
     entries.drain(..entries.len() - keep);
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    {
-        let mut output = io::BufWriter::new(&mut temp);
+    file.replace(|output| {
         serde_json::to_writer(
-            &mut output,
+            output,
             &State {
                 version: VERSION,
                 entries,
             },
         )?;
-        output.flush()?;
-    }
-    temp.as_file().sync_all()?;
-    temp.persist(dir.join("history.json"))?;
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]

@@ -44,7 +44,7 @@ impl Target {
 }
 
 impl Work {
-    pub(super) fn scope_mut(&mut self) -> Option<&mut ProjectScope> {
+    pub(super) fn scope(&self) -> Option<&ProjectScope> {
         match self {
             Self::Discover(scope)
             | Self::Filesystem(scope)
@@ -265,8 +265,11 @@ impl Workspace {
         };
         self.cancel_open();
         self.cancel_clipboard_paste();
+        let scope = last
+            .scope()
+            .unwrap_or_else(|| self.project_facts().picker_scope());
         let effect = match last.source {
-            Source::Git => self.start_picker(Some("")),
+            Source::Git => self.start_picker_with_scope(Some(("", scope))),
             Source::Projects => self.start_projects(),
             Source::MarkdownHeadings => {
                 if !last.outline?.same_view(self.lookup_origin()) {
@@ -285,9 +288,13 @@ impl Workspace {
                 }
                 None
             }
-            Source::Filesystem => self.start_filesystem_picker(),
-            Source::ChangedFiles => self.start_changed_files_picker(),
-            Source::Branches => self.start_branches_picker(),
+            Source::Filesystem => {
+                self.start_picker_work(Source::Filesystem, Work::Filesystem(scope))
+            }
+            Source::ChangedFiles => {
+                self.start_picker_work(Source::ChangedFiles, Work::ChangedFiles(scope))
+            }
+            Source::Branches => self.start_picker_work(Source::Branches, Work::Branches(scope)),
             Source::Recent => self.start_recent_files(),
             Source::Documents => self.start_picker(None),
             Source::Diagnostics => self.start_diagnostics_picker(),
@@ -300,18 +307,20 @@ impl Workspace {
                 self.picker = Some(picker);
                 None
             }
-            Source::Todos => self.start_todo_search(last.grep_options),
+            Source::Todos => self.start_todo_search(last.grep_options, scope),
             Source::Grep => {
                 let (query, word) = last.fixed_search?;
-                self.start_grep(query, word, last.grep_options)
+                self.start_grep_search(query, word, last.grep_options, scope)
             }
             Source::LiveGrep => {
                 self.start_live_grep(last.live_whole_word);
+                let picker = self.picker.as_mut()?;
+                picker.grep_options = last.grep_options;
+                picker.scope = Some(scope);
                 None
             }
             _ => return None,
         };
-        let scope = last.scope.unwrap_or_else(|| self.project_scope());
         let picker = self.picker.as_mut()?;
         picker.mode = last.mode;
         *picker.query_editor_mut() = PromptEditor::new(&last.query, MAX_PATTERN_BYTES);
@@ -320,8 +329,6 @@ impl Workspace {
             return picker.refresh();
         }
         let effect = if picker.is_live_grep() {
-            picker.grep_options = last.grep_options;
-            picker.scope = Some(scope.clone());
             self.rerun_grep()
         } else {
             effect
@@ -329,10 +336,6 @@ impl Workspace {
         let Effect::Picker(mut request) = effect? else {
             return None;
         };
-        if let Some(root) = request.work.scope_mut() {
-            *root = scope.clone();
-            self.picker.as_mut()?.scope = Some(scope);
-        }
         request.anchors = Some(Box::new(last.anchors));
         Some(Effect::Picker(request))
     }

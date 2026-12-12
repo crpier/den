@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) mod annotations;
+mod annotations;
 mod commands;
 mod controls;
 mod delivery;
@@ -206,6 +206,7 @@ impl Workspace {
             }
             PiCommand::Close if self.pi_can_close() => {
                 if self.has_pi_draft() {
+                    self.renew_confirmation();
                     self.agent_choice = Some(AgentChoice::ClosePi);
                     return None;
                 }
@@ -363,9 +364,7 @@ impl Workspace {
     }
 
     fn pi_directory(&mut self) -> Option<std::path::PathBuf> {
-        let directory = self
-            .git_project_directory()
-            .map(|path| crate::project_path::checkout(path).unwrap_or_else(|| path.to_owned()));
+        let directory = self.project_facts().pi_project_directory();
         if directory.is_none() {
             self.message = "Cannot resolve a working directory for Pi".into();
         }
@@ -580,6 +579,10 @@ impl Workspace {
     }
 
     fn has_pi_draft(&self) -> bool {
+        self.pi_draft_len() != 0
+    }
+
+    fn pi_draft_len(&self) -> usize {
         self.pi
             .draft
             .and_then(|id| self.document_by_id(id))
@@ -588,9 +591,9 @@ impl Workspace {
                     self.pi
                         .parked_draft
                         .as_ref()
-                        .is_some_and(|value| !value.text().is_empty())
+                        .map_or(0, |value| value.text().len())
                 },
-                |doc| !doc.is_empty(),
+                Document::len,
             )
     }
 
@@ -655,7 +658,7 @@ impl Workspace {
             Destination::Pi {
                 generation: self.pi.generation,
             },
-            self.pi_draft_text().len(),
+            self.pi_draft_len(),
         );
     }
 
@@ -881,7 +884,7 @@ impl Workspace {
         // when there is a snapshot window to refill.
         if self.pi.tab.is_some()
             && self.pi.transcript.is_none()
-            && (focused || self.panes.views.values().any(|pane| pane.document == id))
+            && (focused || self.panes.tabs.parked_view_for(id).is_some())
         {
             self.flush_pi_view();
         }
@@ -991,7 +994,7 @@ impl Workspace {
                     let view = if pane == self.active_pane() {
                         &self.view
                     } else {
-                        &self.panes.views.get(&pane)?.view
+                        &self.panes.tabs.view(pane)?.view
                     };
                     let width = crate::workspace::viewport::text_width(old, area.width);
                     let last = old.line_count() - 1;
@@ -1071,23 +1074,26 @@ impl Workspace {
                 .find(|(pane, _)| *pane == id)
                 .map(|&(_, viewport)| viewport)
         };
-        for (&pane, stored) in self
-            .panes
-            .views
-            .iter_mut()
-            .filter(|(_, stored)| stored.document == id)
-        {
-            stored.view = DocumentView::from(position((&stored.view).into(), viewport_for(pane)));
-        }
-        for (&(_, document), bookmark) in &mut self.panes.markdown_positions {
-            if document == id {
+        for (pane, window) in self.panes.tabs.windows_mut() {
+            if let Some(stored) = window
+                .parked
+                .as_mut()
+                .filter(|stored| stored.document == id)
+            {
+                stored.view =
+                    DocumentView::from(position((&stored.view).into(), viewport_for(pane)));
+            }
+            if let Some(bookmark) = window.memory.markdown.get_mut(&id) {
                 *bookmark =
                     MarkdownPosition::remember(position(bookmark.restore(old), None), &next);
             }
-        }
-        for (document, alternate) in self.panes.alternate_positions.values_mut() {
-            if *document == id {
-                *alternate = position(*alternate, None);
+            if let Some(alternate) = window
+                .memory
+                .alternate
+                .as_mut()
+                .filter(|alternate| alternate.document == id)
+            {
+                alternate.position = position(alternate.position, None);
             }
         }
         if reset {

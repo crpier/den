@@ -136,16 +136,71 @@ struct ParkedDocument {
     position: Position,
 }
 
+/// The focused document and view are lent to Workspace's text editor. The
+/// window keeps its identity and memory in the layout while they are in use.
+#[derive(Default)]
+struct Window {
+    parked: Option<ParkedPane>,
+    memory: WindowMemory,
+}
+
 struct ParkedPane {
     document: DocumentId,
     view: DocumentView,
 }
 
+impl Window {
+    fn parked(document: DocumentId, view: DocumentView) -> Self {
+        Self {
+            parked: Some(ParkedPane { document, view }),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Alternate {
+    document: DocumentId,
+    position: Position,
+}
+
+#[derive(Default)]
+struct WindowMemory {
+    half_page: Option<(usize, usize)>, // (pane height, remembered count)
+    wrap: Option<bool>,
+    spell: Option<bool>,
+    alternate: Option<Alternate>,
+    markdown: BTreeMap<DocumentId, MarkdownPosition>,
+}
+
+impl WindowMemory {
+    fn alternate_position(&self, document: DocumentId) -> Option<Position> {
+        self.alternate
+            .filter(|alternate| alternate.document == document)
+            .map(|alternate| alternate.position)
+    }
+
+    fn forget_buffer(&mut self, document: DocumentId) {
+        if self
+            .alternate
+            .is_some_and(|alternate| alternate.document == document)
+        {
+            self.alternate = None;
+        }
+        self.markdown.remove(&document);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BottomTerminal {
     buffer: DocumentId,
+    split: Option<BottomSplit>,
+}
+
+#[derive(Clone, Copy)]
+struct BottomSplit {
     window: PaneId,
-    return_to: PaneId,
+    return_to: Option<PaneId>,
 }
 
 pub struct OpenDocument {
@@ -371,13 +426,10 @@ struct PendingOpen {
 }
 
 pub(super) struct Panes {
-    tree: Tree,
-    active: PaneId,
-    previous: Option<PaneId>,
+    pub(super) tabs: tabs::Tabs,
     next_pane: PaneId,
     document: DocumentId,
     next_document: DocumentId,
-    views: BTreeMap<PaneId, ParkedPane>,
     documents: BTreeMap<DocumentId, ParkedDocument>,
     bounds: PaneArea,
     pub(super) layout_known: bool,
@@ -386,26 +438,13 @@ pub(super) struct Panes {
     next_open: u64,
     retired_open: Option<u64>,
     jumps: Jumps,
-    half_page: BTreeMap<PaneId, (usize, usize)>, // (pane height, remembered count)
-    wrap_overrides: BTreeMap<PaneId, bool>,
-    alternate: BTreeMap<PaneId, DocumentId>,
-    alternate_positions: BTreeMap<PaneId, (DocumentId, Position)>,
-    markdown_positions: BTreeMap<(PaneId, DocumentId), MarkdownPosition>,
     markdown_updates: BTreeMap<DocumentId, live_markdown::UpdateState>,
-    recent: Vec<DocumentId>,
     startup_scratch: Option<DocumentId>,
     closed_revisions: BTreeMap<PathBuf, u64>,
     confirm_close: Option<DocumentId>,
     writes: writes::Writes,
     close_after_save: BTreeMap<DocumentId, (PaneId, u64)>,
-    close_choices_visible: bool,
-    close_warming_up: bool,
     rejected_navigation: bool,
-    bottom_terminal: Option<BottomTerminal>,
-    pub(super) quickfix: super::picker::Quickfix,
-    quickfix_view: quickfix::QuickfixView,
-    explorer_left: Option<PaneId>,
-    tabs: tabs::Tabs,
     explorers: explorer::Explorers,
     diffs: git_diff::Diffs,
 }
@@ -413,13 +452,10 @@ pub(super) struct Panes {
 impl Panes {
     pub(super) fn new(startup_scratch: bool) -> Self {
         Self {
-            tree: Tree::Leaf(0),
-            active: 0,
-            previous: None,
+            tabs: tabs::Tabs::new(),
             next_pane: 1,
             document: 0,
             next_document: 1,
-            views: BTreeMap::new(),
             documents: BTreeMap::new(),
             bounds: PaneArea {
                 x: 0,
@@ -433,67 +469,62 @@ impl Panes {
             next_open: 0,
             retired_open: None,
             jumps: Jumps::default(),
-            half_page: BTreeMap::new(),
-            wrap_overrides: BTreeMap::new(),
-            alternate: BTreeMap::new(),
-            alternate_positions: BTreeMap::new(),
-            markdown_positions: BTreeMap::new(),
             markdown_updates: BTreeMap::new(),
-            recent: vec![0],
             startup_scratch: startup_scratch.then_some(0),
             closed_revisions: BTreeMap::new(),
             confirm_close: None,
             writes: writes::Writes::default(),
             close_after_save: BTreeMap::new(),
-            close_choices_visible: true,
-            close_warming_up: false,
             rejected_navigation: false,
-            bottom_terminal: None,
-            quickfix: Default::default(),
-            quickfix_view: Default::default(),
-            explorer_left: None,
-            tabs: tabs::Tabs::default(),
             explorers: explorer::Explorers::default(),
             diffs: git_diff::Diffs::default(),
         }
     }
 
     fn ids(&self) -> Vec<PaneId> {
-        let mut ids = Vec::new();
-        self.tree.ids(&mut ids);
-        ids
+        self.tabs.layout.ids()
+    }
+
+    pub(super) fn spell_override(&self, id: PaneId) -> Option<bool> {
+        self.tabs.window(id)?.memory.spell
+    }
+
+    pub(super) fn set_spell_override(&mut self, enabled: bool) {
+        self.tabs.layout.active_memory_mut().spell = Some(enabled);
     }
 
     pub(super) fn areas(&self) -> Vec<(PaneId, PaneArea)> {
         let mut areas = Vec::new();
-        if let Some(tree) = self.quickfix_layout(&self.tree) {
+        let layout = &self.tabs.layout;
+        if let Some(tree) = self.quickfix_layout(&layout.tree) {
             tree.areas(self.bounds, &mut areas);
         } else if let Some(id) = self.focused_quickfix_window() {
             // A resize must not redirect widget keys (especially dd) into text.
             areas.push((id, self.bounds));
-        } else if self.tree.fits(self.bounds) {
-            self.tree.areas(self.bounds, &mut areas);
+        } else if layout.tree.fits(self.bounds) {
+            layout.tree.areas(self.bounds, &mut areas);
         } else {
             // Resize can make the existing layout too small. Keep it intact and
             // render just the focused pane until there is room again.
-            areas.push((self.active, self.bounds));
+            areas.push((layout.active, self.bounds));
         }
         areas
     }
 
     fn equalize(&mut self) {
-        self.tree
-            .equalize(self.tree.fits(self.bounds).then_some(self.bounds));
+        let tree = &mut self.tabs.layout.tree;
+        tree.equalize(tree.fits(self.bounds).then_some(self.bounds));
     }
 
     fn split_tree(&self, axis: Axis) -> Option<Tree> {
-        if self.tree.count() >= MAX_PANES {
+        let layout = &self.tabs.layout;
+        if layout.tree.count() >= MAX_PANES {
             return None;
         }
-        let mut tree = self.tree.clone();
-        tree.split(self.active, self.next_pane, axis);
+        let mut tree = layout.tree.clone();
+        tree.split(layout.active, self.next_pane, axis);
         (tree.fits(self.bounds)
-            && (self.quickfix_layout(&self.tree).is_none()
+            && (self.quickfix_layout(&layout.tree).is_none()
                 || self.quickfix_layout(&tree).is_some()))
         .then_some(tree)
     }
@@ -507,29 +538,12 @@ impl Panes {
     ) {
         self.jumps
             .translate(self.document, |at| translate(at, start, removed, inserted));
-        for (&(_, id), position) in &mut self.markdown_positions {
-            if id == self.document {
-                position.translate(start, removed, inserted);
-            }
-        }
-        for (id, position) in self.alternate_positions.values_mut() {
-            if *id == self.document {
-                let mut view = DocumentView::from(*position);
-                view.map_positions(start, removed, inserted, following);
-                *position = Position::from(&view);
-            }
-        }
-        for pane in self
-            .views
-            .values_mut()
-            .filter(|pane| pane.document == self.document)
-        {
-            pane.view.map_positions(start, removed, inserted, following);
-        }
+        self.tabs
+            .map_window_positions(self.document, start, removed, inserted, following);
     }
 
     pub(super) fn cancel_search_refreshes(&mut self) {
-        for pane in self.views.values_mut() {
+        for pane in self.tabs.views_mut() {
             pane.view.search.cancel_refresh();
         }
     }
@@ -539,7 +553,7 @@ impl Panes {
         active: &Document,
         mut response: super::SearchResponse,
     ) -> Option<super::SearchResponse> {
-        for pane in self.views.values_mut() {
+        for pane in self.tabs.views_mut() {
             let document = if self.document == pane.document {
                 active
             } else if let Some(slot) = self.documents.get(&pane.document) {
@@ -556,19 +570,16 @@ impl Panes {
     }
 
     pub(super) fn normalize_views(&mut self, document: &Document, clear_selection: bool) {
-        for pane in self
-            .views
-            .values_mut()
-            .filter(|pane| pane.document == self.document)
-        {
-            pane.view.normalize_positions(document, clear_selection);
-        }
+        self.tabs
+            .normalize_window_positions(self.document, document, clear_selection);
     }
 }
 
 impl Workspace {
     pub fn restore_jumps(&mut self, entries: Vec<SavedJump>) {
-        self.panes.jumps.seed(self.panes.active, entries);
+        self.panes
+            .jumps
+            .seed(self.panes.tabs.layout.active, entries);
         self.bind_current_jumps();
     }
 
@@ -615,7 +626,9 @@ impl Workspace {
             return;
         }
         if self.current_location() != origin {
-            self.panes.jumps.record(self.panes.active, origin);
+            self.panes
+                .jumps
+                .record(self.panes.tabs.layout.active, origin);
         }
     }
 
@@ -628,7 +641,7 @@ impl Workspace {
 
     pub(super) fn record_movement(&mut self, movement: Movement, count: usize, origin: usize) {
         self.panes.jumps.movement(
-            self.panes.active,
+            self.panes.tabs.layout.active,
             self.panes.document,
             movement,
             count,
@@ -665,15 +678,15 @@ impl Workspace {
     }
 
     pub(super) fn end_nearby_run(&mut self) {
-        self.panes.jumps.end_run(self.panes.active);
+        self.panes.jumps.end_run(self.panes.tabs.layout.active);
     }
 
     pub(super) fn nearby_back(&mut self) {
-        if let Some(offset) =
-            self.panes
-                .jumps
-                .nearby_back(self.panes.active, self.panes.document, self.view.cursor)
-        {
+        if let Some(offset) = self.panes.jumps.nearby_back(
+            self.panes.tabs.layout.active,
+            self.panes.document,
+            self.view.cursor,
+        ) {
             self.land_at(offset);
         } else {
             self.message = "No earlier nearby movement".into();
@@ -687,11 +700,12 @@ impl Workspace {
         let current = self.current_location();
         let current = self.is_jump_landing(&current).then_some(current);
         let travel = loop {
-            let Some(travel) =
-                self.panes
-                    .jumps
-                    .plan(self.panes.active, current.as_ref(), backward, count)
-            else {
+            let Some(travel) = self.panes.jumps.plan(
+                self.panes.tabs.layout.active,
+                current.as_ref(),
+                backward,
+                count,
+            ) else {
                 self.message = if backward {
                     "No older jump"
                 } else {
@@ -703,7 +717,9 @@ impl Workspace {
             if self.is_jump_landing(&travel.target) {
                 break travel;
             }
-            self.panes.jumps.forget(self.panes.active, &travel);
+            self.panes
+                .jumps
+                .forget(self.panes.tabs.layout.active, &travel);
         };
         match travel.target {
             Location::Loaded { document, .. } => {
@@ -737,14 +753,14 @@ impl Workspace {
     }
 
     pub fn active_pane(&self) -> PaneId {
-        self.panes.active
+        self.panes.tabs.layout.active
     }
     pub fn active_document_id(&self) -> DocumentId {
         self.panes.document
     }
     pub(crate) fn open_buffers(&self) -> impl Iterator<Item = (DocumentId, &Document)> {
         self.open_documents()
-            .filter(|(id, _)| self.panes.recent.contains(id))
+            .filter(|(id, _)| self.panes.tabs.layout.recent.contains(id))
     }
 
     pub(super) fn workspace_body_height(&self) -> usize {
@@ -755,7 +771,7 @@ impl Workspace {
         self.panes
             .areas()
             .into_iter()
-            .find(|(id, _)| *id == self.panes.active)
+            .find(|(id, _)| *id == self.panes.tabs.layout.active)
             .map_or(self.panes.bounds, |(_, area)| area)
     }
 
@@ -768,15 +784,9 @@ impl Workspace {
         let thumbnails = self.pi_thumbnail_rows(pane, area);
         area.y += thumbnails;
         area.height -= thumbnails;
-        if let Some(diff) = self.diff_viewer(pane).filter(|diff| diff.editable) {
-            let (x, width) = diff.working_columns(area.width);
-            area.x += x;
-            area.width = width;
-            let header = u16::from(area.height > 1);
-            area.y += header;
-            area.height -= header;
-        }
-        area
+        self.diff_viewer(pane)
+            .filter(|diff| diff.editable)
+            .map_or(area, |diff| diff.working_area(area))
     }
 
     pub(crate) fn pi_thumbnail_rows(&self, pane: PaneId, area: PaneArea) -> u16 {
@@ -811,9 +821,9 @@ impl Workspace {
         !self.is_terminal_buffer(document)
             && self
                 .panes
-                .wrap_overrides
-                .get(&id)
-                .copied()
+                .tabs
+                .window(id)
+                .and_then(|window| window.memory.wrap)
                 .unwrap_or_else(|| {
                     self.document_by_id(document).is_some_and(|document| {
                         document.rendered_markdown().is_some()
@@ -828,7 +838,7 @@ impl Workspace {
     pub(super) fn set_soft_wrap(&mut self, enabled: Option<bool>) {
         let pane = self.active_pane();
         let enabled = enabled.unwrap_or_else(|| !self.pane_wraps(pane));
-        self.panes.wrap_overrides.insert(pane, enabled);
+        self.panes.tabs.layout.active_memory_mut().wrap = Some(enabled);
         self.view.wrap_top = None;
         self.message = if enabled {
             "Wrap on in this window"
@@ -839,7 +849,7 @@ impl Workspace {
     }
 
     pub fn pane_count(&self) -> usize {
-        self.panes.tree.count()
+        self.panes.tabs.layout.tree.count()
     }
 
     pub(super) fn editing_area(&self) -> PaneArea {
@@ -860,13 +870,13 @@ impl Workspace {
         self.sync_pi_queue_layout(&areas);
         for (id, area) in &areas {
             let height = usize::from(self.document_area(*id, *area).height);
-            if self
-                .panes
-                .half_page
-                .get(id)
-                .is_some_and(|(cached_height, _)| *cached_height != height)
+            if let Some(window) = self.panes.tabs.layout.windows.get_mut(id)
+                && window
+                    .memory
+                    .half_page
+                    .is_some_and(|(cached_height, _)| cached_height != height)
             {
-                self.panes.half_page.remove(id);
+                window.memory.half_page = None;
             }
             self.prepare_diff_text(*id, *area);
             self.prepare_document_viewport(*id, *area, false);
@@ -918,25 +928,25 @@ impl Workspace {
         let (id, view) = if pane == self.active_pane() {
             (self.active_document_id(), &self.view)
         } else {
-            let parked = self.panes.views.get(&pane)?;
+            let parked = self.panes.tabs.view(pane)?;
             (parked.document, &parked.view)
         };
         Some((self.document_by_id(id)?, view, view.viewport.as_ref()?))
     }
 
     pub(crate) fn pane_document_id(&self, id: PaneId) -> Option<DocumentId> {
-        if id == self.panes.active {
+        if id == self.panes.tabs.layout.active {
             Some(self.panes.document)
         } else {
-            self.panes.views.get(&id).map(|pane| pane.document)
+            self.panes.tabs.view(id).map(|pane| pane.document)
         }
     }
 
     pub fn pane_content(&mut self, id: PaneId) -> Option<(&Document, &mut DocumentView)> {
-        if id == self.panes.active {
+        if id == self.panes.tabs.layout.active {
             return Some((&self.document, &mut self.view));
         }
-        let pane = self.panes.views.get_mut(&id)?;
+        let pane = self.panes.tabs.window_mut(id)?.parked.as_mut()?;
         let document = if pane.document == self.panes.document {
             &self.document
         } else {
@@ -969,22 +979,35 @@ impl Workspace {
     }
 
     fn remember_open_buffer(&mut self, id: DocumentId) {
-        self.panes.recent.retain(|&other| other != id);
-        self.panes.recent.push(id);
+        self.panes.tabs.layout.recent.retain(|&other| other != id);
+        self.panes.tabs.layout.recent.push(id);
     }
 
     fn focus_pane(&mut self, id: PaneId) {
         self.remember_quickfix_editor();
         if self.focus_view(id) {
-            self.panes.previous = Some(std::mem::replace(&mut self.panes.active, id));
+            self.panes.tabs.layout.previous =
+                Some(std::mem::replace(&mut self.panes.tabs.layout.active, id));
             self.remember_open_buffer(self.panes.document);
         }
     }
 
     fn focus_view(&mut self, id: PaneId) -> bool {
-        let Some(next) = self.panes.views.remove(&id) else {
+        let Some(next) = self
+            .panes
+            .tabs
+            .layout
+            .windows
+            .get_mut(&id)
+            .and_then(|window| window.parked.take())
+        else {
             return false;
         };
+        self.load_window(next);
+        true
+    }
+
+    fn load_window(&mut self, next: ParkedPane) {
         self.dismiss_search_for_context_change();
         self.remember_file_position();
         self.picker = None;
@@ -994,76 +1017,61 @@ impl Workspace {
         self.modal.cancel_pending();
         let position = Position::from(&self.view);
         let old = std::mem::replace(&mut self.view, next.view);
-        self.panes.views.insert(
-            self.panes.active,
-            ParkedPane {
-                document: self.panes.document,
-                view: old,
-            },
-        );
+        let layout = &mut self.panes.tabs.layout;
+        layout
+            .windows
+            .get_mut(&layout.active)
+            .expect("focused window belongs to layout")
+            .parked = Some(ParkedPane {
+            document: self.panes.document,
+            view: old,
+        });
         self.switch_document(next.document, position);
-        true
     }
 
     fn focus_existing_pane(&mut self, id: PaneId) {
         if self.focus_quickfix_window(id) {
             return;
         }
-        let before = self.panes.active;
+        let before = self.panes.tabs.layout.active;
         self.focus_pane(id);
-        if self.panes.active != before && self.is_terminal_buffer(self.panes.document) {
+        if self.panes.tabs.layout.active != before && self.is_terminal_buffer(self.panes.document) {
             self.enter_terminal_input();
         }
     }
 
     fn split_pane(&mut self, tree: Tree, document: DocumentId, view: DocumentView) {
-        self.panes.tree = tree;
+        self.panes.tabs.layout.tree = tree;
         let id = self.panes.next_pane;
         self.panes.next_pane += 1;
-        self.inherit_spell_window(id);
-        if let Some(enabled) = self.panes.wrap_overrides.get(&self.panes.active).copied() {
-            self.panes.wrap_overrides.insert(id, enabled);
-        }
-        self.panes.jumps.split(self.panes.active, id);
-        if let Some(distance) = self.panes.half_page.get(&self.panes.active).copied() {
-            self.panes.half_page.insert(id, distance);
-        }
-        let alternate = if document != self.panes.document {
-            Some(self.panes.document)
+        let active = self.active_pane();
+        self.panes.jumps.split(active, id);
+        let memory = &self.panes.tabs.layout.windows[&active].memory;
+        let mut window = Window::parked(document, view);
+        window.memory.wrap = memory.wrap;
+        window.memory.spell = memory.spell;
+        window.memory.half_page = memory.half_page;
+        window.memory.alternate = if document != self.panes.document {
+            Some(Alternate {
+                document: self.panes.document,
+                position: Position::from(&self.view),
+            })
         } else {
-            self.panes.alternate.get(&self.panes.active).copied()
+            memory.alternate
         };
-        if let Some(alternate) = alternate {
-            self.panes.alternate.insert(id, alternate);
-            let position = if alternate == self.panes.document {
-                Some((alternate, Position::from(&self.view)))
-            } else {
-                self.panes
-                    .alternate_positions
-                    .get(&self.panes.active)
-                    .copied()
-            };
-            if let Some(position) = position {
-                self.panes.alternate_positions.insert(id, position);
-            }
-        }
         if document == self.panes.document
             && let Some(source) = self.paired_source_id()
-            && let Some(position) =
-                self.markdown_position(self.panes.active, source)
-                    .or_else(|| {
-                        self.panes
-                            .alternate_positions
-                            .get(&id)
-                            .filter(|(target, _)| *target == source)
-                            .map(|(_, position)| *position)
-                    })
+            && let Some(position) = self
+                .markdown_position(active, source)
+                .or_else(|| window.memory.alternate_position(source))
             && let Some(doc) = self.document_by_id(source)
         {
-            let bookmark = MarkdownPosition::remember(position, doc);
-            self.panes.markdown_positions.insert((id, source), bookmark);
+            window
+                .memory
+                .markdown
+                .insert(source, MarkdownPosition::remember(position, doc));
         }
-        self.panes.views.insert(id, ParkedPane { document, view });
+        self.panes.tabs.layout.windows.insert(id, window);
         self.focus_pane(id);
     }
 
@@ -1073,24 +1081,12 @@ impl Workspace {
             || self.panes.tabs.closing.is_some()
     }
 
-    pub fn set_close_warming_up(&mut self, warming_up: bool) {
-        self.panes.close_warming_up = warming_up;
-    }
-
-    pub(crate) fn close_warming_up(&self) -> bool {
-        self.panes.close_warming_up
-    }
-
-    pub(crate) fn close_choices_visible(&self) -> bool {
-        self.panes.close_choices_visible && !self.panes.close_warming_up
-    }
-
-    pub(crate) fn set_close_choices_visible(&mut self, visible: bool) {
-        self.panes.close_choices_visible = visible;
+    pub(super) fn buffer_close_id(&self) -> Option<DocumentId> {
+        self.panes.confirm_close
     }
 
     pub(crate) fn buffer_close_target(&self) -> Option<(DocumentId, String)> {
-        let id = self.panes.confirm_close?;
+        let id = self.buffer_close_id()?;
         Some((id, self.open_item(id)?.label()))
     }
 
@@ -1102,6 +1098,7 @@ impl Workspace {
         } else if self.document.is_dirty() && !force {
             self.cancel_open();
             self.panes.confirm_close = Some(self.panes.document);
+            self.renew_confirmation();
         } else {
             self.unload_buffer();
         }
@@ -1117,11 +1114,11 @@ impl Workspace {
             Input::Escape | Input::Control('c') => {
                 self.panes.confirm_close = None;
             }
-            Input::Char('d') if current && self.close_choices_visible() => {
+            Input::Char('d') if current && self.confirmation_choices_visible() => {
                 self.panes.confirm_close = None;
                 self.request_buffer_close(true);
             }
-            Input::Char('s') if current && self.close_choices_visible() => {
+            Input::Char('s') if current && self.confirmation_choices_visible() => {
                 let id = self.active_document_id();
                 match self.open_item(id).and_then(|item| item.write_destination()) {
                     None => {
@@ -1140,7 +1137,7 @@ impl Workspace {
                 self.panes.confirm_close = None;
                 self.panes.close_after_save.insert(
                     self.panes.document,
-                    (self.panes.active, self.document.revision()),
+                    (self.panes.tabs.layout.active, self.document.revision()),
                 );
                 return Some(effect);
             }
@@ -1169,79 +1166,79 @@ impl Workspace {
     }
 
     fn unload_buffer_in_active_tab(&mut self, closed: DocumentId, replacement: Option<DocumentId>) {
-        if !self.panes.recent.contains(&closed) {
-            return;
-        }
-        let windows = self.panes.ids();
-        let recent = self.panes.recent.clone();
-        if let Some(added) = self.replace_buffer_in_windows(closed, &windows, &recent, replacement)
-            && !self.panes.recent.contains(&added)
-        {
-            self.panes.recent.push(added);
-        }
-        self.panes.recent.retain(|&id| id != closed);
-        self.forget_markdown_positions(closed, &windows);
+        self.unload_buffer_in_tab(self.active_tab_id(), closed, replacement);
     }
 
-    fn forget_markdown_positions(&mut self, buffer: DocumentId, windows: &[PaneId]) {
-        self.panes
-            .markdown_positions
-            .retain(|&(pane, id), _| id != buffer || !windows.contains(&pane));
-    }
-
-    /// Replace a closed buffer wherever it is shown in this tab. Return its
-    /// replacement if that buffer must be added to the tab.
-    fn replace_buffer_in_windows(
+    fn unload_buffer_in_tab(
         &mut self,
+        tab: tabs::TabId,
         closed: DocumentId,
-        windows: &[PaneId],
-        recent: &[DocumentId],
         replacement: Option<DocumentId>,
-    ) -> Option<DocumentId> {
-        let mut windows_showing_closed = windows
-            .iter()
-            .copied()
-            .filter(|&window| self.pane_document_id(window) == Some(closed))
-            .collect::<Vec<_>>();
-        self.panes
-            .alternate
-            .retain(|window, id| *id != closed || !windows.contains(window));
-        let mut added = None;
+    ) {
+        let Some(layout) = self
+            .panes
+            .tabs
+            .layout(tab)
+            .filter(|layout| layout.recent.contains(&closed))
+        else {
+            return;
+        };
+        let recent = layout.recent.clone();
+        let mut windows = layout.ids();
+        let active = self.active_pane();
         // Rebind parked windows first, while the focused view still holds its own position.
-        windows_showing_closed.sort_by_key(|&window| window == self.panes.active);
-        for window in windows_showing_closed {
-            let id = replacement
-                .or_else(|| self.window_replacement(window, recent, closed))
-                .unwrap_or_else(|| *added.get_or_insert_with(|| self.insert_scratch_buffer()));
-            if !recent.contains(&id) {
-                added = Some(id);
-            }
-            if window == self.panes.active {
-                self.show_document(id, None);
-                self.panes.alternate.remove(&window);
-            } else {
-                let remembered = self
-                    .panes
-                    .alternate_positions
-                    .remove(&window)
-                    .filter(|(target, _)| *target == id);
-                let mut view: DocumentView =
-                    if let Some(position) = self.markdown_position(window, id) {
-                        position.into()
-                    } else if let Some((_, position)) = remembered {
-                        position.into()
-                    } else if id == self.active_document_id() {
-                        Position::from(&self.view).into()
-                    } else {
-                        self.panes.documents[&id].position.into()
-                    };
-                view.normalize_positions(self.document_by_id(id).expect("tab buffer exists"), true);
-                self.panes
-                    .views
-                    .insert(window, ParkedPane { document: id, view });
+        windows.sort_by_key(|&window| window == active);
+        let mut added = None;
+        for window in windows {
+            let showing_closed = self.pane_document_id(window) == Some(closed);
+            let id = showing_closed.then(|| {
+                replacement
+                    .or_else(|| self.window_replacement(window, &recent, closed))
+                    .unwrap_or_else(|| *added.get_or_insert_with(|| self.insert_scratch_buffer()))
+            });
+            if let Some(id) = id {
+                if !recent.contains(&id) {
+                    added = Some(id);
+                }
+                if window == active {
+                    self.show_document(id, None);
+                    self.panes.tabs.layout.active_memory_mut().alternate = None;
+                } else {
+                    let stored = self.panes.tabs.window(window).expect("tab window exists");
+                    let position = self
+                        .markdown_position(window, id)
+                        .or_else(|| stored.memory.alternate_position(id))
+                        .unwrap_or_else(|| {
+                            if id == self.active_document_id() {
+                                Position::from(&self.view)
+                            } else {
+                                self.panes.documents[&id].position
+                            }
+                        });
+                    let mut view = DocumentView::from(position);
+                    view.normalize_positions(
+                        self.document_by_id(id).expect("tab buffer exists"),
+                        true,
+                    );
+                    let window = self
+                        .panes
+                        .tabs
+                        .window_mut(window)
+                        .expect("tab window exists");
+                    window.parked = Some(ParkedPane { document: id, view });
+                    if window
+                        .memory
+                        .alternate
+                        .is_some_and(|alternate| alternate.document == id)
+                    {
+                        window.memory.alternate = None;
+                    }
+                }
             }
         }
-        added
+        let layout = self.panes.tabs.layout_mut(tab).expect("tab remains open");
+        layout.forget_buffer(closed);
+        layout.recent.extend(added);
     }
 
     fn retire_startup_scratch(&mut self) {
@@ -1249,16 +1246,16 @@ impl Workspace {
             return;
         };
         if self.panes.document != id && self.can_retire_startup_scratch(id) {
-            self.panes.recent.retain(|&other| other != id);
+            self.panes.tabs.layout.recent.retain(|&other| other != id);
             self.drop_parked_buffer(id);
         }
     }
 
     // The focused window may still show the scratch when projecting a replacement.
     fn can_retire_startup_scratch(&self, id: DocumentId) -> bool {
-        !self.panes.views.values().any(|pane| pane.document == id)
+        self.panes.tabs.parked_view_for(id).is_none()
             && !self.panes.tabs.open_elsewhere(id)
-            && self.panes.recent.contains(&id)
+            && self.panes.tabs.layout.recent.contains(&id)
             && !self.diff_keeps_buffer(id)
             && self.buffer_by_id(id).is_some_and(|buffer| {
                 let doc = buffer.document;
@@ -1267,13 +1264,9 @@ impl Workspace {
     }
 
     fn drop_parked_buffer(&mut self, closed: DocumentId) {
-        self.panes.alternate.retain(|_, id| *id != closed);
-        self.panes
-            .alternate_positions
-            .retain(|_, (id, _)| *id != closed);
-        self.panes
-            .markdown_positions
-            .retain(|&(_, id), _| id != closed);
+        for (_, window) in self.panes.tabs.windows_mut() {
+            window.memory.forget_buffer(closed);
+        }
         if self.panes.startup_scratch == Some(closed) {
             self.panes.startup_scratch = None;
         }
@@ -1311,8 +1304,8 @@ impl Workspace {
             self.close_quickfix_window();
             return;
         }
-        let old = self.panes.active;
-        let Some(next) = self.panes.tree.close_neighbor(old) else {
+        let old = self.panes.tabs.layout.active;
+        let Some(next) = self.panes.tabs.layout.tree.close_neighbor(old) else {
             if self.tab_count() > 1 {
                 self.request_tab_close(false);
                 return;
@@ -1321,7 +1314,7 @@ impl Workspace {
             self.panes.rejected_navigation = true;
             return;
         };
-        let preserve_layout = self.panes.explorer_left == Some(old);
+        let preserve_layout = self.panes.tabs.layout.explorer_left == Some(old);
         self.focus_existing_pane(next);
         self.remove_pane(old);
         if !preserve_layout {
@@ -1330,21 +1323,20 @@ impl Workspace {
     }
 
     fn remove_pane(&mut self, id: PaneId) {
-        let Some(removed) = self.panes.views.remove(&id) else {
+        let layout = &mut self.panes.tabs.layout;
+        let Some(window) = layout.windows.remove(&id) else {
             return;
         };
-        self.clear_window_state(id);
-        if self.panes.explorer_left == Some(id) {
-            self.panes.explorer_left = None;
-        }
+        let removed = window.parked.expect("only inactive windows can be removed");
+        layout.forget_window(id);
+        self.retire_window(id);
         if let Some(doc) = self.panes.documents.get_mut(&removed.document) {
             doc.position = Position::from(&removed.view);
         }
-        if self.panes.previous == Some(id) {
-            self.panes.previous = None;
-        }
-        self.panes.tree = self
+        self.panes.tabs.layout.tree = self
             .panes
+            .tabs
+            .layout
             .tree
             .clone()
             .without(id)
@@ -1485,7 +1477,7 @@ impl Workspace {
             }
             PaneCommand::Focus(dir, count) => {
                 let areas = self.panes.areas();
-                let mut target = self.panes.active;
+                let mut target = self.panes.tabs.layout.active;
                 // Resolve the complete motion before focusing so Ctrl-w p goes
                 // back to the pane that issued the command, not an intermediate.
                 self.prepare_active_viewport();
@@ -1493,7 +1485,19 @@ impl Workspace {
                     .view
                     .viewport
                     .as_ref()
-                    .and_then(|viewport| viewport.caret)
+                    .and_then(|viewport| {
+                        if let Some(viewer) = self.diff_viewer(target).filter(|diff| diff.editable)
+                        {
+                            let area = self.active_pane_area();
+                            let working = viewer.working_area(area);
+                            let (x, y) = viewer
+                                .working_layout(&self.document, &self.view, viewport, area.width)
+                                .caret?;
+                            Some((x + working.x - area.x, y + working.y - area.y))
+                        } else {
+                            viewport.caret
+                        }
+                    })
                     .unwrap_or((0, 0));
                 let (column, row) = (usize::from(column), usize::from(row));
                 for _ in 0..count.min(areas.len()) {
@@ -1506,7 +1510,10 @@ impl Workspace {
             }
             PaneCommand::Cycle { backward, number } => {
                 let ids = self.panes.ids();
-                let at = ids.iter().position(|id| *id == self.panes.active).unwrap();
+                let at = ids
+                    .iter()
+                    .position(|id| *id == self.panes.tabs.layout.active)
+                    .unwrap();
                 let next = number.map_or_else(
                     || (if backward { at + ids.len() - 1 } else { at + 1 }) % ids.len(),
                     |number| number.saturating_sub(1).min(ids.len() - 1),
@@ -1518,8 +1525,15 @@ impl Workspace {
                 self.focus_existing_pane(if last { ids[ids.len() - 1] } else { ids[0] });
             }
             PaneCommand::MoveToEdge(dir) => {
-                let leaf = Tree::Leaf(self.panes.active);
-                if let Some(others) = self.panes.tree.clone().without(self.panes.active) {
+                let leaf = Tree::Leaf(self.panes.tabs.layout.active);
+                if let Some(others) = self
+                    .panes
+                    .tabs
+                    .layout
+                    .tree
+                    .clone()
+                    .without(self.panes.tabs.layout.active)
+                {
                     let tree = match dir {
                         Direction::Left => Tree::join(Axis::Columns, leaf, others),
                         Direction::Right => Tree::join(Axis::Columns, others, leaf),
@@ -1527,7 +1541,7 @@ impl Workspace {
                         Direction::Down => Tree::join(Axis::Rows, others, leaf),
                     };
                     if tree.fits(self.panes.bounds) {
-                        self.panes.tree = tree;
+                        self.panes.tabs.layout.tree = tree;
                         self.panes.equalize();
                     } else {
                         self.message = "Not enough room to move pane".into();
@@ -1553,7 +1567,7 @@ impl Workspace {
             PaneCommand::AlternateDocument => {
                 if let Some(id) = self.window_alternate(
                     self.active_pane(),
-                    &self.panes.recent,
+                    &self.panes.tabs.layout.recent,
                     self.active_document_id(),
                 ) {
                     self.switch_window_buffer(id);
@@ -1584,7 +1598,7 @@ impl Workspace {
             PaneCommand::SwitchTab { backward, count } => self.switch_tab(backward, count),
             PaneCommand::CloseTab => self.request_tab_close(false),
             PaneCommand::Previous => {
-                if let Some(id) = self.panes.previous {
+                if let Some(id) = self.panes.tabs.layout.previous {
                     self.focus_existing_pane(id);
                 }
             }
@@ -1595,7 +1609,7 @@ impl Workspace {
                     .panes
                     .ids()
                     .into_iter()
-                    .filter(|id| *id != self.panes.active)
+                    .filter(|id| *id != self.panes.tabs.layout.active)
                     .collect::<Vec<_>>()
                 {
                     self.remove_pane(id);
@@ -1904,8 +1918,10 @@ impl Workspace {
     }
 
     pub(super) fn return_from_definition(&mut self) {
-        let Some(Location::Loaded { document, offset }) =
-            self.panes.jumps.pop_definition(self.panes.active)
+        let Some(Location::Loaded { document, offset }) = self
+            .panes
+            .jumps
+            .pop_definition(self.panes.tabs.layout.active)
         else {
             self.message = "No earlier definition jump".into();
             return;
@@ -1942,8 +1958,10 @@ impl Workspace {
                         status: if id == self.panes.document {
                             "%a"
                         } else {
-                            let alternate =
-                                self.panes.alternate.get(&self.panes.active) == Some(&id);
+                            let alternate = self.panes.tabs.layout.windows[&self.active_pane()]
+                                .memory
+                                .alternate
+                                .is_some_and(|alternate| alternate.document == id);
                             match (alternate, visible) {
                                 (true, true) => "#a",
                                 (true, false) => "#h",
@@ -2072,8 +2090,8 @@ impl Workspace {
     }
 
     fn resize_pane(&mut self, axis: Axis, target: impl FnOnce(i32) -> i32) {
-        let active = self.panes.active;
-        if self.pane_count() < 2 || !self.panes.tree.fits(self.panes.bounds) {
+        let active = self.panes.tabs.layout.active;
+        if self.pane_count() < 2 || !self.panes.tabs.layout.tree.fits(self.panes.bounds) {
             return;
         }
         let area = |panes: &Panes| {
@@ -2098,6 +2116,8 @@ impl Workspace {
             if delta == 0
                 || !self
                     .panes
+                    .tabs
+                    .layout
                     .tree
                     .resize(self.panes.bounds, point, axis, delta)
             {
@@ -2272,7 +2292,7 @@ impl Workspace {
                     ..
                 } = &mut intent
                 {
-                    if *generation != self.panes.quickfix.generation {
+                    if *generation != self.panes.tabs.layout.quickfix.generation {
                         self.message = "Quickfix changed; pick the entries again".into();
                         return;
                     }
@@ -2328,7 +2348,9 @@ impl Workspace {
                     if error.kind() == io::ErrorKind::NotFound
                         || error.kind() == io::ErrorKind::InvalidData
                     {
-                        self.panes.jumps.forget(self.panes.active, &travel);
+                        self.panes
+                            .jumps
+                            .forget(self.panes.tabs.layout.active, &travel);
                     }
                     self.message = format!("Cannot visit jump: {error}");
                 } else {
@@ -2392,8 +2414,11 @@ impl Workspace {
     }
 
     pub(super) fn focused_bottom_terminal(&self) -> bool {
-        self.panes.bottom_terminal.is_some_and(|slot| {
-            slot.window == self.active_pane() && slot.buffer == self.active_document_id()
+        self.panes.tabs.layout.bottom_terminal.is_some_and(|slot| {
+            slot.buffer == self.active_document_id()
+                && slot
+                    .split
+                    .is_some_and(|split| split.window == self.active_pane())
         })
     }
 
@@ -2409,7 +2434,7 @@ impl Workspace {
         let alternate = self
             .window_replacement(
                 self.active_pane(),
-                &self.panes.recent,
+                &self.panes.tabs.layout.recent,
                 self.active_document_id(),
             )
             .unwrap_or_else(|| self.insert_scratch_buffer());
@@ -2419,18 +2444,18 @@ impl Workspace {
     pub(super) fn toggle_bottom_terminal(&mut self) {
         let existing = self
             .panes
+            .tabs
+            .layout
             .bottom_terminal
             .filter(|slot| self.is_terminal_buffer(slot.buffer));
         if let Some(slot) = existing
-            && self.pane_document_id(slot.window) == Some(slot.buffer)
+            && let Some(split) = slot.split
+            && self.pane_document_id(split.window) == Some(slot.buffer)
         {
-            if slot.window == self.panes.active {
-                let next = self
-                    .panes
-                    .views
-                    .contains_key(&slot.return_to)
-                    .then_some(slot.return_to)
-                    .or_else(|| self.panes.tree.close_neighbor(slot.window));
+            if split.window == self.active_pane() {
+                let next = split
+                    .return_to
+                    .or_else(|| self.panes.tabs.layout.tree.close_neighbor(split.window));
                 if let Some(next) = next {
                     self.focus_existing_pane(next);
                 } else {
@@ -2440,14 +2465,16 @@ impl Workspace {
                     return;
                 }
             }
-            self.remove_pane(slot.window);
+            self.remove_pane(split.window);
             return;
         }
         let window = self.panes.next_pane;
-        let Some(tree) = self
-            .panes
-            .tree
-            .append_bottom(self.panes.bounds, window, u16::MAX)
+        let Some(tree) =
+            self.panes
+                .tabs
+                .layout
+                .tree
+                .append_bottom(self.panes.bounds, window, u16::MAX)
         else {
             self.message = "Not enough room for the bottom terminal".into();
             return;
@@ -2462,12 +2489,14 @@ impl Workspace {
         else {
             return;
         };
-        let return_to = self.panes.active;
+        let return_to = self.panes.tabs.layout.active;
         self.show_document(buffer, Some(tree));
-        self.panes.bottom_terminal = Some(BottomTerminal {
+        self.panes.tabs.layout.bottom_terminal = Some(BottomTerminal {
             buffer,
-            window,
-            return_to,
+            split: Some(BottomSplit {
+                window,
+                return_to: Some(return_to),
+            }),
         });
         self.enter_terminal_input();
     }
@@ -2546,8 +2575,8 @@ impl Workspace {
         };
         for pane in self
             .panes
-            .views
-            .values_mut()
+            .tabs
+            .views_mut()
             .filter(|pane| pane.document == id)
         {
             remap(old, &new, &mut pane.view);
@@ -2575,15 +2604,15 @@ impl Workspace {
                 .split_tree(axis)
                 .is_some_and(|tree| self.fits_open_layout(&tree, body))
         } else {
-            body == self.panes.bounds || self.fits_open_layout(&self.panes.tree, body)
+            body == self.panes.bounds || self.fits_open_layout(&self.panes.tabs.layout.tree, body)
         }
     }
 
     fn projected_open_body<'a>(&self, documents: impl Iterator<Item = &'a OpenResult>) -> PaneArea {
         let adds_row = self.tab_count() == 1
-            && self.panes.recent.len() == 1
+            && self.panes.tabs.layout.recent.len() == 1
             && documents.into_iter().any(|document| {
-                !matches!(document, OpenResult::Existing(id) if self.panes.recent.contains(id))
+                !matches!(document, OpenResult::Existing(id) if self.panes.tabs.layout.recent.contains(id))
             });
         let mut body = self.panes.bounds;
         body.height = body.height.saturating_sub(u16::from(adds_row));
@@ -2592,7 +2621,10 @@ impl Workspace {
 
     fn fits_open_layout(&self, editors: &Tree, body: PaneArea) -> bool {
         editors.fits(body)
-            && (self.panes.quickfix_layout(&self.panes.tree).is_none()
+            && (self
+                .panes
+                .quickfix_layout(&self.panes.tabs.layout.tree)
+                .is_none()
                 || self.panes.quickfix_layout_in(editors, body).is_some())
     }
 
@@ -2613,7 +2645,7 @@ impl Workspace {
             ..
         } = intent
         {
-            if generation != self.panes.quickfix.generation {
+            if generation != self.panes.tabs.layout.quickfix.generation {
                 return;
             }
             if let Some(pane) = destination {
@@ -2726,7 +2758,9 @@ impl Workspace {
         }
         // A resolved target is not a visit until its window and caret are in place.
         if let OpenIntent::Travel(travel) = intent {
-            self.panes.jumps.finish(self.panes.active, travel);
+            self.panes
+                .jumps
+                .finish(self.panes.tabs.layout.active, travel);
         } else {
             if matches!(
                 intent,
@@ -2738,7 +2772,7 @@ impl Workspace {
             {
                 self.panes
                     .jumps
-                    .push_definition(self.panes.active, origin.clone());
+                    .push_definition(self.panes.tabs.layout.active, origin.clone());
             }
             self.record_jump(origin);
             if let OpenIntent::Quickfix {
@@ -2840,7 +2874,7 @@ impl Workspace {
 
     fn markdown_position(&self, pane: PaneId, id: DocumentId) -> Option<Position> {
         let document = self.document_by_id(id)?;
-        if let Some(bookmark) = self.panes.markdown_positions.get(&(pane, id)) {
+        if let Some(bookmark) = self.panes.tabs.window(pane)?.memory.markdown.get(&id) {
             return Some(bookmark.restore(document));
         }
         // Only the first visit follows the source. Never scroll a reader
@@ -2865,19 +2899,20 @@ impl Workspace {
     }
 
     fn remember_markdown_position(&mut self, destination: DocumentId, previous: Position) {
-        let current = (self.panes.active, self.panes.document);
+        let current = self.panes.document;
         // Keep both halves of a source/reader pair independently. Visiting a
         // third buffer can replace the normal alternate slot, but not this pair.
         let opening_reader = self
             .document_by_id(destination)
             .and_then(Document::rendered_markdown)
             .is_some_and(|rendered| rendered.source.matches(&self.document));
+        let memory = self.panes.tabs.layout.active_memory_mut();
         if opening_reader
             || self.document.rendered_markdown().is_some()
-            || self.panes.markdown_positions.contains_key(&current)
+            || memory.markdown.contains_key(&current)
         {
             let bookmark = MarkdownPosition::remember(previous, &self.document);
-            self.panes.markdown_positions.insert(current, bookmark);
+            memory.markdown.insert(current, bookmark);
         }
     }
 
@@ -2886,22 +2921,19 @@ impl Workspace {
         let position = if id == self.panes.document {
             Position::from(&self.view)
         } else if tree.is_none()
-            && let Some(position) = self.markdown_position(self.panes.active, id)
+            && let Some(position) = self.markdown_position(self.panes.tabs.layout.active, id)
         {
             position
-        } else if let Some((_, position)) = self
-            .panes
-            .alternate_positions
-            .get(&self.panes.active)
-            .filter(|(target, _)| *target == id)
+        } else if let Some(position) = self.panes.tabs.layout.windows[&self.active_pane()]
+            .memory
+            .alternate_position(id)
         {
-            *position
+            position
         } else {
             self.panes
-                .views
-                .values()
-                .find(|pane| pane.document == id)
-                .map(|pane| Position::from(&pane.view))
+                .tabs
+                .parked_view_for(id)
+                .map(Position::from)
                 .unwrap_or(self.panes.documents[&id].position)
         };
         if let Some(tree) = tree {
@@ -2913,14 +2945,12 @@ impl Workspace {
             self.cancel_clipboard_paste();
             self.cancel_open();
             self.modal.cancel_pending();
-            self.panes
-                .alternate
-                .insert(self.panes.active, self.panes.document);
             let previous = Position::from(&self.view);
             self.remember_markdown_position(id, previous);
-            self.panes
-                .alternate_positions
-                .insert(self.panes.active, (self.panes.document, previous));
+            self.panes.tabs.layout.active_memory_mut().alternate = Some(Alternate {
+                document: self.panes.document,
+                position: previous,
+            });
             self.switch_document(id, previous);
             self.view = position.into();
             self.view.normalize_positions(&self.document, true);
@@ -3025,14 +3055,9 @@ impl Workspace {
 
     fn normalize_parked_views(&mut self, id: DocumentId) {
         let slot = self.panes.documents.get_mut(&id).unwrap();
-        for pane in self
-            .panes
-            .views
-            .values_mut()
-            .filter(|pane| pane.document == id)
-        {
-            pane.view.normalize_positions(&slot.document, true);
-        }
+        self.panes
+            .tabs
+            .normalize_window_positions(id, &slot.document, true);
         let mut view = DocumentView::from(slot.position);
         view.normalize_positions(&slot.document, true);
         slot.position = Position::from(&view);
@@ -3079,7 +3104,7 @@ impl Workspace {
         if let Some((origin, revision)) = self.panes.close_after_save.remove(&document) {
             self.finish_pane_save(document, pane, result, false);
             if succeeded {
-                if self.panes.active == origin
+                if self.panes.tabs.layout.active == origin
                     && self.panes.document == document
                     && self.document.revision() == revision
                     && !self.document.is_dirty()
@@ -3129,8 +3154,8 @@ impl Workspace {
                 self.message.push_str("; newer edits remain unsaved");
             } else if self
                 .panes
-                .views
-                .get(&pane)
+                .tabs
+                .view(pane)
                 .is_some_and(|view| view.document == document)
             {
                 if self.panes.ids().contains(&pane) {
@@ -3294,16 +3319,16 @@ fn grapheme_offset(document: &Document, offset: usize) -> usize {
 
 impl Panes {
     pub(super) fn half_page_distance(&mut self, height: usize, count: Option<usize>) -> usize {
-        let id = self.active;
+        let memory = self.tabs.layout.active_memory_mut();
         if let Some(count) = count {
             let distance = count.clamp(1, height);
-            self.half_page.insert(id, (height, distance));
+            memory.half_page = Some((height, distance));
             distance
         } else {
-            self.half_page
-                .get(&id)
+            memory
+                .half_page
                 .filter(|(old_height, _)| *old_height == height)
-                .map_or((height / 2).max(1), |(_, distance)| *distance)
+                .map_or((height / 2).max(1), |(_, distance)| distance)
         }
     }
 }

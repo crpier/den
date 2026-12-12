@@ -80,15 +80,7 @@ impl Workspace {
     }
 
     pub(super) fn bookmark_scope(&self) -> Option<PathBuf> {
-        self.project_root.clone().or_else(|| {
-            if let Some(project) = self.terminal_project() {
-                Some(project.to_owned())
-            } else if let Some(path) = self.document.path() {
-                checkout(path.parent()?)
-            } else {
-                checkout(&std::env::current_dir().ok()?)
-            }
-        })
+        self.project_facts().bookmark_scope()
     }
 
     pub(super) fn mark_file(&mut self) {

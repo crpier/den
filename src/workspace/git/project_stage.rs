@@ -4,7 +4,7 @@ use super::{
     Effect, StageScope, StageWork, Workspace, checked_git,
     viewer::{Change, status_paths},
 };
-use crate::editing::Input;
+use crate::{editing::Input, workspace::project::StageScopeError};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -46,27 +46,18 @@ impl Workspace {
             self.message = "Wait for the save or Git operation before staging".into();
             return None;
         }
-        let scope = self
-            .project_root
-            .as_deref()
-            .or_else(|| self.explorer_root());
-        let comparison = self
-            .diff_viewer(self.active_pane())
-            .map(|viewer| viewer.data.root.as_path());
-        if let (Some(root), Some(scope)) = (comparison, scope)
-            && !scope.starts_with(root)
-        {
-            self.message =
-                "Project scope differs from this comparison; check :project before staging".into();
-            return None;
-        }
-        let Some(directory) = scope
-            .or(comparison)
-            .or_else(|| self.git_project_directory())
-            .map(Path::to_owned)
-        else {
-            self.message = "No project directory for Git staging".into();
-            return None;
+        let directories = match self.project_facts().project_stage() {
+            Ok(directories) => directories,
+            Err(error) => {
+                self.message = match error {
+                    StageScopeError::ForeignComparison => {
+                        "Project scope differs from this comparison; check :project before staging"
+                    }
+                    StageScopeError::NoDirectory => "No project directory for Git staging",
+                }
+                .into();
+                return None;
+            }
         };
         let dirty = self
             .open_documents()
@@ -74,13 +65,9 @@ impl Workspace {
             .filter_map(|(_, doc)| doc.path().map(Path::to_owned))
             .collect();
         let request = ProjectStage {
-            directory,
-            scoped: scope.is_some(),
-            focused_directory: self
-                .document
-                .local_source_path()
-                .and_then(Path::parent)
-                .map(Path::to_owned),
+            directory: directories.directory.to_owned(),
+            scoped: directories.scoped,
+            focused_directory: directories.focused.map(Path::to_owned),
             dirty,
             approved: None,
         };
@@ -97,13 +84,8 @@ impl Workspace {
         Some((&review.rows, review.offset))
     }
 
-    pub(crate) fn git_stage_review_fits(&self) -> bool {
-        let area = self.editing_area();
-        area.width >= 30 && area.height >= 7
-    }
-
     pub(in crate::workspace) fn git_stage_review_input(&mut self, input: Input) -> Option<Effect> {
-        let choices_visible = self.git_stage_review_fits();
+        let choices_visible = self.confirmation_choices_visible();
         let review = self.git.review.as_mut()?;
         let last = review.rows.len().saturating_sub(1);
         match input {

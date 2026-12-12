@@ -1,5 +1,5 @@
 //! Local refs and an explicitly requested, non-forced worktree switch.
-use super::{Candidate, Target, capture, git, git_root};
+use super::{Candidate, Target, capture, git};
 use crate::workspace::{Effect, Workspace};
 use std::{
     io,
@@ -8,8 +8,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-pub(super) fn list(dir: &Path, canceled: &AtomicBool) -> io::Result<Arc<[Candidate]>> {
-    let root = git_root(Some(dir), canceled)?;
+pub(super) fn list(root: Arc<Path>, canceled: &AtomicBool) -> io::Result<Arc<[Candidate]>> {
     let refs = git(
         &root,
         &[

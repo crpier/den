@@ -43,6 +43,10 @@ impl Viewport {
         self.key.wraps
     }
 
+    pub(crate) fn height(&self) -> usize {
+        self.key.height
+    }
+
     pub(crate) fn picture_rows(&self) -> u8 {
         self.key.picture_rows
     }
@@ -218,9 +222,22 @@ impl DocumentView {
         wraps: bool,
         picture_rows: u8,
     ) -> Option<&wrap::Layout> {
+        self.prepared_viewport(document, id, area, wraps, picture_rows)?
+            .wrapped
+            .as_ref()
+    }
+
+    pub(super) fn prepared_viewport(
+        &self,
+        document: &Document,
+        id: DocumentId,
+        area: PaneArea,
+        wraps: bool,
+        picture_rows: u8,
+    ) -> Option<&Viewport> {
         let viewport = self.viewport.as_ref()?;
         (viewport.key == Key::new(self, document, id, area, wraps, picture_rows))
-            .then_some(viewport.wrapped.as_ref()?)
+            .then_some(viewport)
     }
 
     pub fn ensure_visible(&mut self, document: &Document, width: usize, height: usize) {

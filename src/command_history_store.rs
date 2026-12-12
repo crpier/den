@@ -1,26 +1,22 @@
 //! Private Ex command recall, persisted on orderly exit.
-use crate::state_file::{lock_state, open_regular};
-use den::workspace::{MAX_COMMAND_BYTES, PROMPT_HISTORY_LIMIT};
-use std::{
-    collections::HashSet,
-    fs::OpenOptions,
-    io::{self, Read, Write},
-    path::Path,
+use den::{
+    state_file::PrivateFile,
+    workspace::{MAX_COMMAND_BYTES, PROMPT_HISTORY_LIMIT},
 };
+use std::{collections::HashSet, io, path::Path};
 
-const MAX_BYTES: usize = PROMPT_HISTORY_LIMIT * (MAX_COMMAND_BYTES + 1);
+const STATE_FILE: PrivateFile = PrivateFile::new(
+    "commands",
+    "commands.lock",
+    PROMPT_HISTORY_LIMIT * (MAX_COMMAND_BYTES + 1),
+    io::ErrorKind::Other,
+    "command history exceeds size limit",
+);
 
 pub fn load(dir: &Path) -> io::Result<Vec<String>> {
-    let file = match open_regular(OpenOptions::new().read(true), &dir.join("commands")) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+    let Some(text) = STATE_FILE.read_text(dir)? else {
+        return Ok(Vec::new());
     };
-    let mut text = String::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_string(&mut text)?;
-    if text.len() > MAX_BYTES {
-        return Err(io::Error::other("command history exceeds size limit"));
-    }
     let entries: Vec<_> = text.lines().take(PROMPT_HISTORY_LIMIT + 1).collect();
     if entries.len() > PROMPT_HISTORY_LIMIT
         || entries.iter().any(|entry| {
@@ -36,21 +32,20 @@ pub fn merge(dir: &Path, submitted: Vec<String>) -> io::Result<()> {
     if submitted.is_empty() {
         return Ok(());
     }
-    let _lock = lock_state(dir, "commands.lock")?;
+    let file = STATE_FILE.lock(dir)?;
     let saved = load(dir)?;
     let mut seen = HashSet::new();
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    for entry in submitted
-        .iter()
-        .chain(&saved)
-        .filter(|entry| seen.insert(entry.as_str()))
-        .take(PROMPT_HISTORY_LIMIT)
-    {
-        writeln!(temp, "{entry}")?;
-    }
-    temp.as_file().sync_all()?;
-    temp.persist(dir.join("commands"))?;
-    Ok(())
+    file.replace(|output| {
+        for entry in submitted
+            .iter()
+            .chain(&saved)
+            .filter(|entry| seen.insert(entry.as_str()))
+            .take(PROMPT_HISTORY_LIMIT)
+        {
+            writeln!(output, "{entry}")?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

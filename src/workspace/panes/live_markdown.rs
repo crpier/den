@@ -173,18 +173,13 @@ impl Workspace {
             } else {
                 self.view = map(Position::from(&self.view)).into();
             }
-            for (&(_, buffer), position) in &mut self.panes.markdown_positions {
-                if buffer == id {
+            for (_, window) in self.panes.tabs.windows_mut() {
+                if let Some(position) = window.memory.markdown.get_mut(&id) {
                     *position = MarkdownPosition::remember(map(position.restore(old)), &document);
                 }
-            }
-            for pane in self
-                .panes
-                .views
-                .values_mut()
-                .filter(|pane| pane.document == id)
-            {
-                pane.view = map(Position::from(&pane.view)).into();
+                if let Some(pane) = window.parked.as_mut().filter(|pane| pane.document == id) {
+                    pane.view = map(Position::from(&pane.view)).into();
+                }
             }
         } else if old.rendered_markdown() == document.rendered_markdown()
             && old.web_fetched_at() == document.web_fetched_at()

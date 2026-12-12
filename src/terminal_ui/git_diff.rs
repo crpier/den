@@ -2,15 +2,10 @@ use super::{
     Document, DocumentStyle, DocumentView, Theme, Viewport, coverage::shade_line_number, picker,
     safe_text,
 };
-pub(super) use crate::workspace::coverage::diff::WorkingRow;
+pub(super) use crate::workspace::WorkingRow;
 use crate::workspace::{
-    DiffChange, DiffHunk, DiffLine, DiffViewer, PatchKind, PatchText, PreviewContent, Workspace,
-    coverage::{
-        FileCoverage,
-        diff::{ReviewSpec, working_rows},
-    },
-    modal_target::ModalTarget,
-    review_gutter,
+    DiffChange, DiffHunk, DiffLine, DiffViewer, PaneArea, PatchKind, PatchText, PreviewContent,
+    ReviewSpec, Workspace, coverage::FileCoverage, modal_target::ModalTarget, review_gutter,
 };
 use ratatui::{Frame, layout::Position};
 use ratatui::{
@@ -26,8 +21,8 @@ pub(super) fn stage_review(
     theme: &Theme,
     rows: &[String],
     offset: usize,
-    fits: bool,
-) -> Rect {
+    warming_up: bool,
+) -> (Rect, bool) {
     use ratatui::{
         text::Line,
         widgets::{Block, Paragraph, Wrap},
@@ -41,7 +36,7 @@ pub(super) fn stage_review(
         height,
     );
     super::clear_overlay(frame, rect, theme);
-    if !fits {
+    if width < 30 || height < 7 || rows.get(offset).is_none() {
         let hint = if width >= 28 {
             "Resize or Esc to cancel"
         } else {
@@ -54,9 +49,11 @@ pub(super) fn stage_review(
             );
         }
         frame.render_widget(notice, rect);
-        return rect;
+        return (rect, false);
     }
-    let header = if width >= 43 {
+    let header = if warming_up {
+        "Esc Cancel"
+    } else if width >= 43 {
         "s Stage saved · Esc Cancel · j/k Scroll"
     } else {
         "s Stage saved · Esc Cancel"
@@ -81,7 +78,7 @@ pub(super) fn stage_review(
             ),
         rect,
     );
-    rect
+    (rect, !warming_up)
 }
 
 pub(super) fn paint(
@@ -287,14 +284,7 @@ pub(super) fn paint_reader(
         .then(|| workspace.diff_viewer(workspace.active_pane()))
         .flatten()
         .and_then(|viewer| {
-            let at = index.checked_sub(1)?;
-            if !std::sync::Arc::ptr_eq(viewer.hunks().get(at)?, hunk) {
-                return None;
-            }
-            let first = viewer.hunks()[..at]
-                .iter()
-                .map(|h| h.old.len() + h.new.len())
-                .sum();
+            let first = viewer.pinned_hunk_start(index, hunk)?;
             let file = workspace.diff_coverage_file(viewer)?;
             Some((file, first))
         });
@@ -627,16 +617,10 @@ fn paint_patch(
     let mut cursor = None;
     let text = TextPaint::new(&patch.buffer, focused, theme);
     let (left, right) = if split { columns(area) } else { (area, area) };
-    let top = patch.buffer.view.top_line;
     let cursor_line = patch.buffer.cursor_line();
-    for (row, entry) in patch
-        .rows
-        .iter()
-        .enumerate()
-        .skip(top)
-        .take(usize::from(area.height))
-    {
-        let y = area.y + (row - top) as u16;
+    for (y, row) in patch.visible_rows().enumerate() {
+        let y = area.y + y as u16;
+        let entry = &patch.rows[row];
         let hunk = &hunks[entry.hunk];
         let number = Style::default().fg(theme.picker_muted.into());
         let mut paint_context = |side: Rect, line_number| {
@@ -862,15 +846,22 @@ pub(super) fn paint_working(
     };
     let inset = tree + u16::from(tree != 0);
     let comparison = Rect::new(area.x + inset, area.y, area.width - inset, area.height);
-    let (offset, width) = viewer.working_columns(area.width);
-    let header = u16::from(area.height > 1);
-    let working = Rect::new(
-        area.x + offset,
-        area.y + header,
-        width,
-        area.height - header,
-    );
-    let left = split.then(|| columns(comparison).0);
+    let working = viewer.working_area(PaneArea {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: area.height,
+    });
+    let working = Rect::new(working.x, working.y, working.width, working.height);
+    let header = working.y - area.y;
+    let left = split.then(|| {
+        Rect::new(
+            comparison.x,
+            comparison.y,
+            working.x - comparison.x - 1,
+            comparison.height,
+        )
+    });
     let style = Style::default().fg(theme.overlay_border.into());
     let fresh = viewer.compared_revision == Some(document.revision());
     let Some(file) = viewer.data.selected.as_ref() else {
@@ -929,16 +920,7 @@ pub(super) fn paint_working(
     if working.is_empty() {
         return tree_cursor;
     }
-    let hunks = if fresh { viewer.hunks() } else { &[] };
-    let rows = working_rows(
-        document,
-        view,
-        viewport,
-        hunks,
-        split,
-        usize::from(working.height),
-        colors.coverage.is_some(),
-    );
+    let layout = viewer.working_layout(document, view, viewport, area.width);
     if fresh {
         let old_area = left.unwrap_or(comparison);
         let old_area = Rect::new(
@@ -947,13 +929,11 @@ pub(super) fn paint_working(
             old_area.width,
             old_area.height - header,
         );
-        for (y, row) in rows.iter().enumerate() {
-            if (split || row.working.is_none())
-                && let Some(number) = row.old
-            {
-                if let Some(line) = file.index_lines.get(number) {
+        for (y, row) in layout.rows.iter().enumerate() {
+            if let Some(index) = row.index {
+                if let Some(line) = file.index_lines.get(index.line) {
                     let body = display_text(preview_line(line));
-                    let old_changed = row.old_changed;
+                    let old_changed = index.removed.is_some();
                     let color = if old_changed {
                         theme.git.deleted
                     } else {
@@ -966,7 +946,7 @@ pub(super) fn paint_working(
                             Style::default().bg(theme.git.deleted_background.into()),
                         );
                     }
-                    let number = number + 1;
+                    let number = index.line + 1;
                     let sign = if old_changed { '-' } else { ' ' };
                     let prefix = format!("{number:>PATCH_NUMBER_WIDTH$} {sign} ");
                     let (x, _) = frame.buffer_mut().set_stringn(
@@ -984,7 +964,7 @@ pub(super) fn paint_working(
                             patch_number_width(number).min(x - rect.x),
                             1,
                         ),
-                        colors.coverage.zip(row.removed),
+                        colors.coverage.zip(index.removed),
                         false,
                         theme,
                     );
@@ -996,21 +976,16 @@ pub(super) fn paint_working(
                         Style::default(),
                     );
                 }
-            } else if split && (row.changed || row.working.is_none()) {
-                let gap = if row.working.is_none() {
-                    working
-                } else {
-                    old_area
-                };
+            } else if split && row.working.is_some_and(|part| part.added.is_some()) {
                 put(
                     frame.buffer_mut(),
-                    gap,
+                    old_area,
                     y as u16,
-                    &"╱".repeat(usize::from(gap.width)),
+                    &"╱".repeat(usize::from(old_area.width)),
                     Style::default().fg(theme.pane_separator.into()),
                 );
             }
-            if split && row.working.is_none() && row.old.is_some() {
+            if split && row.working.is_none() && row.index.is_some() {
                 put(
                     frame.buffer_mut(),
                     working,
@@ -1029,14 +1004,11 @@ pub(super) fn paint_working(
         view,
         viewport,
         DocumentStyle { focused, ..colors },
-        Some(&rows),
+        Some(&layout.rows),
     );
     if !focused {
         return tree_cursor;
     }
-    let (column, base) = viewport.caret?;
-    let y = rows
-        .iter()
-        .position(|row| row.working == Some(usize::from(base)))?;
-    Some(Position::new(working.x + column, working.y + y as u16))
+    let (column, y) = layout.caret?;
+    Some(Position::new(working.x + column, working.y + y))
 }

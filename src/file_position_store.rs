@@ -1,19 +1,19 @@
 //! Private cursor positions shared by Den processes on orderly exit.
-use crate::state_file::{lock_state, open_regular};
-use den::workspace::SavedFilePosition;
+use den::{state_file::PrivateFile, workspace::SavedFilePosition};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    fs::OpenOptions,
-    io::{self, Read, Write},
-    path::Path,
-};
+use std::{collections::BTreeMap, io, path::Path};
 
 const VERSION: u32 = 1;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
-const DATA_FILE: &str = "positions.json";
+const STATE_FILE: PrivateFile = PrivateFile::new(
+    "positions.json",
+    "positions.lock",
+    MAX_BYTES,
+    io::ErrorKind::InvalidData,
+    "file positions exceed their size limit",
+);
 
 #[derive(Deserialize, Serialize)]
 struct State {
@@ -27,19 +27,9 @@ fn valid(entry: &SavedFilePosition) -> bool {
 }
 
 pub fn load(dir: &Path) -> io::Result<Vec<SavedFilePosition>> {
-    let file = match open_regular(OpenOptions::new().read(true), &dir.join(DATA_FILE)) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+    let Some(bytes) = STATE_FILE.read(dir)? else {
+        return Ok(Vec::new());
     };
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file positions exceed their size limit",
-        ));
-    }
     let state: State = serde_json::from_slice(&bytes)?;
     if state.version != VERSION
         || state.entries.len() > MAX_ENTRIES
@@ -57,7 +47,7 @@ pub fn merge(dir: &Path, new: Vec<SavedFilePosition>) -> io::Result<()> {
     if new.is_empty() {
         return Ok(());
     }
-    let _lock = lock_state(dir, "positions.lock")?;
+    let file = STATE_FILE.lock(dir)?;
     let mut positions = BTreeMap::new();
     for entry in load(dir)?.into_iter().chain(new.into_iter().filter(valid)) {
         let current = positions
@@ -84,21 +74,16 @@ pub fn merge(dir: &Path, new: Vec<SavedFilePosition>) -> io::Result<()> {
         })
         .count();
     entries.truncate(keep);
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    {
-        let mut output = io::BufWriter::new(&mut temp);
+    file.replace(|output| {
         serde_json::to_writer(
-            &mut output,
+            output,
             &State {
                 version: VERSION,
                 entries,
             },
         )?;
-        output.flush()?;
-    }
-    temp.as_file().sync_all()?;
-    temp.persist(dir.join(DATA_FILE))?;
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]

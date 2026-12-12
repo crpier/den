@@ -412,6 +412,7 @@ impl Workspace {
             Ok(GitStageOutcome::Review(review)) => {
                 if self.git.review_allowed {
                     self.git.review = Some(review);
+                    self.renew_confirmation();
                 } else {
                     self.message = "Project staging canceled; press Space ga to review".into();
                 }

@@ -421,7 +421,7 @@ fn render_frame_with_decorations(
     }: FrameDecorations<'_>,
 ) {
     let area = frame.area();
-    workspace.set_exploration_confirmation_visible(false);
+    workspace.begin_confirmation_frame(area.width, area.height);
     if area.width == 0 || area.height == 0 {
         if let Some(picker) = workspace.picker_mut() {
             picker.layout_results(0);
@@ -1190,17 +1190,25 @@ fn render_frame_with_decorations(
     let mut protected = None;
     let mut command_prompt = None;
     let mut editing_caret = cursor;
-    if let Some((rows, offset)) = workspace.git_stage_review() {
-        protected = Some(git_diff::stage_review(
+    if owner == InputOwner::GitStage
+        && let Some((rows, offset)) = workspace.git_stage_review()
+    {
+        let decision = workspace.confirmation();
+        let (rect, visible) = git_diff::stage_review(
             frame,
             overlay_area,
             theme,
             rows,
             offset,
-            workspace.git_stage_review_fits(),
-        ));
+            workspace.confirmation_warming_up(),
+        );
+        workspace.report_confirmation_drawn(decision.filter(|_| visible));
+        protected = Some(rect);
         editing_caret = None;
-    } else if let Some((changes, offset)) = workspace.explorer_review() {
+    } else if owner == InputOwner::ExplorerReview
+        && let Some((changes, offset)) = workspace.explorer_review()
+    {
+        let decision = workspace.confirmation();
         let width = overlay_area.width.min(96);
         let height = overlay_area.height.min(22).min(
             u16::try_from(
@@ -1222,19 +1230,24 @@ fn render_frame_with_decorations(
             height,
         );
         clear_overlay(frame, rect, theme);
-        let fits = workspace.explorer_review_fits();
+        let fits =
+            width >= 26 && overlay_area.height >= 6 && height >= 4 && changes.get(offset).is_some();
+        let warming_up = workspace.confirmation_warming_up();
         let (title, actions) = if !fits {
             (" Resize or Esc ".into(), "Resize or Esc")
         } else {
-            let actions = if width >= 55 {
+            let actions = if warming_up {
+                "Esc Cancel"
+            } else if width >= 55 {
                 "Enter Apply · Esc Cancel · j/k Scroll · g Go to row"
             } else {
                 "Enter Apply · Esc Cancel"
             };
-            (
-                format!(" Apply {} filesystem changes ", changes.len()),
-                actions,
-            )
+            let mut title = format!(" Apply {} filesystem changes ", changes.len());
+            if display_width(&title, 0) > usize::from(width.saturating_sub(2)) {
+                title = format!(" Apply {} changes ", changes.len());
+            }
+            (title, actions)
         };
         let rows = std::iter::once(Line::from(actions))
             .chain(
@@ -1256,6 +1269,7 @@ fn render_frame_with_decorations(
                 ),
             rect,
         );
+        workspace.report_confirmation_drawn(decision.filter(|_| fits && !warming_up));
         protected = Some(rect);
         editing_caret = None;
     } else if owner == InputOwner::PiQuestion {
@@ -1266,7 +1280,10 @@ fn render_frame_with_decorations(
         let (rect, caret) = pi::paint_annotation(frame, overlay_area, workspace, theme);
         protected = rect;
         editing_caret = caret;
-    } else if let Some(rows) = workspace.agent_choice_rows() {
+    } else if owner == InputOwner::AgentChoice
+        && let Some(rows) = workspace.agent_choice_rows()
+    {
+        let decision = workspace.confirmation();
         let width = overlay_area.width.min(42);
         let height = overlay_area.height.min(rows.len() as u16 + 2);
         let rect = Rect::new(
@@ -1275,12 +1292,14 @@ fn render_frame_with_decorations(
             width,
             height,
         );
-        let visible = !workspace.close_warming_up()
+        let warming_up = workspace.confirmation_warming_up();
+        let visible = !warming_up
             && height >= rows.len() as u16 + 2
             && rows.iter().all(|row| row.len() + 2 <= usize::from(width));
-        workspace.set_close_choices_visible(visible);
         let rows = if visible {
             rows
+        } else if warming_up {
+            vec!["Esc Cancel"]
         } else {
             vec!["Esc Cancel · Resize"]
         };
@@ -1291,6 +1310,7 @@ fn render_frame_with_decorations(
             ),
             rect,
         );
+        workspace.report_confirmation_drawn(decision.filter(|_| visible));
         protected = Some(rect);
         editing_caret = None;
     } else if let Some(review) = workspace.disk_comparison() {
@@ -1382,7 +1402,8 @@ fn render_frame_with_decorations(
             protected = Some(area);
         }
         editing_caret = None;
-    } else if workspace.confirming_buffer_close() {
+    } else if owner == InputOwner::Close {
+        let decision = workspace.confirmation();
         let pending = workspace.close_rows();
         let tab_close = workspace.tab_close_prompt();
         let title = if workspace.reviewing_quit() {
@@ -1422,20 +1443,19 @@ fn render_frame_with_decorations(
             frame.render_widget(block, rect);
         }
         let saving = tab_close.is_some_and(|(_, saving)| saving);
-        let choices_visible = !workspace.close_warming_up()
+        let warming_up = workspace.confirmation_warming_up();
+        let mut choices_visible = !warming_up
             && !saving
             && if tab_close.is_some() {
                 list
             } else {
                 bordered || content.height >= 3 && content.width >= 19
             };
-        workspace.set_close_choices_visible(choices_visible);
         let mut rows = Vec::new();
         if let Some((id, _)) = tab_close {
-            let selected = pending
-                .iter()
-                .position(|row| row.id == id)
-                .unwrap_or_default();
+            let selected = pending.iter().position(|row| row.id == id);
+            choices_visible &= selected.is_some();
+            let selected = selected.unwrap_or_default();
             let count = if list {
                 usize::from(content.height - 2)
             } else {
@@ -1457,6 +1477,7 @@ fn render_frame_with_decorations(
                 };
                 let mut row = Line::from(format!("{tag}{label}"));
                 if entry.id == id {
+                    choices_visible &= budget > 0 && !label.is_empty();
                     row = row.style(Style::default().bg(theme.picker_selection.into()).bold());
                 }
                 rows.push(row);
@@ -1476,13 +1497,17 @@ fn render_frame_with_decorations(
                 ));
             }
         } else if content.height >= 2 {
-            let (id, name) = workspace.buffer_close_target().unwrap_or_default();
-            let tag = format!("Buffer #{id} ");
-            let name = buffer_row::identity_suffix(
-                &safe_text(&name),
-                usize::from(content.width).saturating_sub(tag.len()),
-            );
-            rows.push(Line::from(format!("{tag}{name}")));
+            if let Some((id, name)) = workspace.buffer_close_target() {
+                let tag = format!("Buffer #{id} ");
+                let name = buffer_row::identity_suffix(
+                    &safe_text(&name),
+                    usize::from(content.width).saturating_sub(tag.len()),
+                );
+                choices_visible &= !name.is_empty();
+                rows.push(Line::from(format!("{tag}{name}")));
+            } else {
+                choices_visible = false;
+            }
         }
         if choices_visible {
             if content.width >= 31 {
@@ -1496,13 +1521,14 @@ fn render_frame_with_decorations(
         } else {
             rows.push(Line::from(if saving {
                 "Esc Cancel · Saving…"
-            } else if !workspace.close_warming_up() && content.width >= 20 {
+            } else if !warming_up && content.width >= 20 {
                 "Esc Cancel · Resize"
             } else {
                 "Esc Cancel"
             }));
         }
         frame.render_widget(Paragraph::new(rows), content);
+        workspace.report_confirmation_drawn(decision.filter(|_| choices_visible));
         protected = Some(rect);
         editing_caret = None;
     } else if workspace.choosing_quick_fix() {
@@ -3037,16 +3063,16 @@ fn paint_document(
     let mut table_cache = None;
     for row in 0..visible {
         let base = if let Some(rows) = projection {
-            let Some(base) = rows[row].working else {
+            let Some(part) = rows[row].working else {
                 continue;
             };
-            if rows[row].changed {
+            if part.added.is_some() {
                 buffer.set_style(
                     Rect::new(area.x, area.y + row as u16, area.width, 1),
                     Style::default().bg(theme.git.added_background.into()),
                 );
             }
-            base
+            part.viewport_row
         } else {
             row
         };
@@ -3079,7 +3105,9 @@ fn paint_document(
                 number_style,
             );
         }
-        let ordinal = projection.map_or(Some(line), |rows| rows[row].added);
+        let ordinal = projection.map_or(Some(line), |rows| {
+            rows[row].working.and_then(|part| part.added)
+        });
         coverage::shade_line_number(
             buffer,
             Rect::new(area.x, y, (number_width as u16).min(area.width), 1),

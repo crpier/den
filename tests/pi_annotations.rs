@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{fs, sync::Arc};
 
 use den::{
     document::{Document, ImageReference, RichPart, RichText},
@@ -18,17 +18,25 @@ fn keys(w: &mut Workspace, sequence: &str) {
 }
 
 fn draft() -> Workspace {
-    let mut w = Workspace::new(Document::from_text("original\nsecond"));
+    open_pi("original\nsecond")
+}
+
+fn open_pi(source: &str) -> Workspace {
+    let mut w = Workspace::new(Document::from_text(source));
+    attach_pi(&mut w);
+    w
+}
+
+fn attach_pi(w: &mut Workspace) {
     w.layout_panes(64, 24);
-    keys(&mut w, ":pi");
-    let Some(Effect::Pi(PiRequest::Open { generation, .. })) = w.handle(Input::Enter) else {
+    keys(w, " p");
+    let Some(Effect::Pi(PiRequest::Open { generation, .. })) = w.handle(Input::Char('p')) else {
         panic!("expected a Pi open request");
     };
     w.finish_pi(PiUpdate {
         generation,
         event: PiEvent::Ready,
     });
-    w
 }
 
 fn annotate(w: &mut Workspace) {
@@ -78,6 +86,55 @@ fn annotation_appends_to_mixed_draft_without_destroying_undo() {
 }
 
 #[test]
+fn full_multibyte_annotation_can_fill_the_pi_draft_exactly() {
+    const LIMIT: usize = 8 * 1024;
+    let source = "café 🦀";
+    let mut w = open_pi(source);
+    let quote = format!("Annotation from Selected text:1:\n\n~~~\n{source}\n~~~\n");
+    let prefix = format!(
+        "é{}",
+        "x".repeat(LIMIT - "é".len() - "\n\n".len() - quote.len())
+    );
+    keys(&mut w, "i");
+    assert!(w.handle(Input::Paste(prefix.clone())).is_none());
+    keys(&mut w, "\x1bgTggV pa");
+    assert_eq!(w.message, "Annotation added to the Pi draft; nothing sent");
+    assert_eq!(w.document.snapshot().to_string(), source);
+    keys(&mut w, ":pi\n");
+    let content = w.document.rich_content();
+    assert_eq!(content.text(), format!("{prefix}\n\n{quote}"));
+    assert_eq!(content.text().len(), LIMIT);
+    assert_eq!(content.spans()[0].range, prefix.len() + 2..LIMIT - 1);
+}
+
+#[test]
+fn oversized_utf8_file_quote_references_the_last_selected_line() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("doc.md");
+    let line = "多".repeat(4000);
+    for (source, selection, last) in [
+        (line.clone(), "ggV pa", 1),
+        (format!("first\n{line}\n"), "ggV2G pa", 2),
+        (format!("first\r\n{line}\r\n"), "ggV2G pa", 2),
+    ] {
+        fs::write(&path, &source).unwrap();
+        let mut w = Workspace::open(&path).unwrap();
+        attach_pi(&mut w);
+        keys(&mut w, "gt");
+        keys(&mut w, selection);
+        assert!(w.confirmation_owns_input());
+        keys(&mut w, "r");
+        assert_eq!(w.message, "Annotation added to the Pi draft; nothing sent");
+        assert_eq!(w.document.snapshot().to_string(), source);
+        keys(&mut w, ":pi\n");
+        assert_eq!(
+            w.document.snapshot().to_string(),
+            format!("File: {}:1-{last}\n", path.display())
+        );
+    }
+}
+
+#[test]
 fn collapsed_annotation_is_one_stop_and_round_trips_as_a_characterwise_unit() {
     let mut w = draft();
     keys(&mut w, "iab\x1b");
@@ -124,6 +181,10 @@ fn peek_and_edit_quote_stays_local_until_explicit_submission() {
     let mut w = draft();
     annotate(&mut w);
     let captured = w.document.rich_content();
+    assert_eq!(
+        captured.text(),
+        "Annotation from Selected text:1:\n\n~~~\nunsaved\nsecond\n~~~\n"
+    );
     keys(&mut w, "ggKdd"); // The first K peeks without editing the draft.
     for send in [
         Input::Control('y'),

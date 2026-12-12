@@ -8,7 +8,7 @@ use crate::{
     workspace::{
         DocumentId, Effect, PaneArea, PaneId, PromptView, SearchResponse, Workspace,
         modal_target::{EditSession, ModalTarget, is_read_only_text_command},
-        pi::MAX_DRAFT_BYTES,
+        panes::agent_draft::{DraftBudget, tilde_fence},
     },
 };
 
@@ -75,23 +75,19 @@ impl Workspace {
             self.message = "Pi session changed; annotation canceled".into();
             return;
         }
-        let len = self.pi_draft_value().text().len();
-        let separator = if len == 0 { "" } else { "\n\n" };
-        if len + separator.len() + quote.len() > MAX_DRAFT_BYTES {
+        let len = self.pi_draft_len();
+        let Some(text) = DraftBudget::for_pi(len).append_text(quote) else {
             self.message = "Annotation does not fit the Pi draft".into();
             return;
-        }
-        let text = format!("{separator}{quote}");
+        };
+        let prefix = text.len() - quote.len();
         // The size-limit choice can insert a plain file/lines reference instead
         // of a quote. That is intentionally not an expandable annotation.
         let quote_body = quote.strip_suffix('\n').unwrap_or(quote);
         let content = match fenced_parts(quote_body) {
-            Some((source, _, _)) => annotated(
-                text,
-                separator.len(),
-                quote.len() - quote_body.len(),
-                source.into(),
-            ),
+            Some((source, _, _)) => {
+                annotated(text, prefix, quote.len() - quote_body.len(), source.into())
+            }
             None => Ok(RichText::plain(text)),
         };
         let content = match content {
@@ -239,7 +235,8 @@ impl Workspace {
         let fence = tilde_fence(&body);
         let text = format!("{header}\n\n{fence}\n{body}\n{fence}");
         let range = overlay.range.clone();
-        if self.document.len() - range.len() + text.len() > MAX_DRAFT_BYTES {
+        let remaining = DraftBudget::for_pi(self.document.len() - range.len()).bytes_left();
+        if text.len() > remaining {
             overlay.editor.message =
                 "Quote exceeds draft limit · shorten or Ctrl-c discard edit".into();
             return false;
@@ -297,8 +294,4 @@ fn handle_peek_input(
         editor.message = "Read-only · K to edit".into();
     }
     None
-}
-
-pub(in crate::workspace::panes) fn tilde_fence(text: &str) -> String {
-    "~".repeat(3.max(1 + text.split(|c| c != '~').map(str::len).max().unwrap_or(0)))
 }

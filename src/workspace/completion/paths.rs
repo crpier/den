@@ -1,5 +1,5 @@
 //! Explicit editor paths and command arguments, independent of language servers.
-use super::{Candidate, Kind, Workspace};
+use super::{Candidate, Kind};
 use crate::{document::Document, lsp::CompletionResponse};
 use std::{
     fs,
@@ -28,18 +28,6 @@ pub(super) fn token_boundary(ch: char) -> bool {
 
 fn plain_char(ch: char) -> bool {
     !token_boundary(ch) && !ch.is_control() && ch != '\\'
-}
-
-impl Workspace {
-    pub(in crate::workspace) fn editor_path_base(&self) -> Option<&Path> {
-        if self.document.is_pi_draft() {
-            return self.attached_pi_directory();
-        }
-        self.document
-            .path()
-            .and_then(Path::parent)
-            .or(self.launch_directory.as_deref())
-    }
 }
 
 pub(super) fn prefix(document: &Document, cursor: usize, base: Option<&Path>) -> Option<Prefix> {

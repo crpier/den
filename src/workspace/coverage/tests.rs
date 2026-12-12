@@ -32,6 +32,16 @@ async fn scan(workspace: &mut Workspace, now: Instant) {
     workspace.finish_coverage_scan(request.run().await, now);
 }
 
+fn counts(set: &Coverage) -> (usize, usize, usize, usize) {
+    let progress = set.progress();
+    (
+        progress.seen,
+        progress.total,
+        progress.visited_files,
+        progress.total_files,
+    )
+}
+
 #[test]
 fn requires_movement_and_counts_only_the_deliberate_destination() {
     let (_directory, _, mut workspace) = fixture(&"line text\n".repeat(80));
@@ -131,6 +141,45 @@ fn suspended_set_preserves_untouched_lines_not_inserted_copies() {
     assert_eq!(workspace.coverage_status().unwrap(), "Seen 0/7 lines");
 }
 
+#[tokio::test]
+async fn explicit_set_status_tracks_pending_scans_dirty_edits_and_empty_sets() {
+    let (_directory, path, mut workspace) = fixture("one\ntwo");
+    let root = path.parent().unwrap();
+    let other = root.join("other.txt");
+    fs::write(&other, "three\nfour\nfive").unwrap();
+    workspace.start_coverage(root.into(), Scope::Files, vec![path.clone(), other]);
+
+    // While the scan is pending, only the loaded file counts, but this
+    // remains an explicit file set rather than a single-file exploration.
+    workspace.coverage_command(CoverageCommand::Status);
+    assert_eq!(
+        workspace.take_feedback(),
+        "Exploration: Seen 0/2 lines · 0/1 files visited"
+    );
+    scan(&mut workspace, Instant::now()).await;
+    workspace.coverage_command(CoverageCommand::Mark(true));
+    assert_eq!(workspace.take_feedback(), "Marked visited");
+    let progress = workspace.exploration_progress().unwrap();
+    assert!(matches!(progress.unit, ProgressUnit::Lines));
+    assert_eq!(progress.percent(), 40);
+
+    keys(&mut workspace, "x");
+    workspace.coverage_command(CoverageCommand::Status);
+    assert_eq!(
+        workspace.take_feedback(),
+        "Exploration: Seen 1/5 lines · 1/2 files visited"
+    );
+
+    workspace.exclude_coverage(root.to_owned());
+    workspace.coverage_command(CoverageCommand::Status);
+    assert_eq!(
+        workspace.take_feedback(),
+        "Exploration: Seen 0/0 lines · 0/0 files visited"
+    );
+    assert_eq!(workspace.exploration_progress().unwrap().percent(), 0);
+    assert!(workspace.coverage_feedback_stale(COMPLETE_FEEDBACK));
+}
+
 #[test]
 fn unloaded_and_persisted_files_keep_visits_only_on_a_digest_match() {
     let (_directory, path, mut workspace) = fixture("first\nsecond\nthird");
@@ -141,7 +190,7 @@ fn unloaded_and_persisted_files_keep_visits_only_on_a_digest_match() {
     let doc_id = workspace.active_document_id();
     let doc = Document::open(&path).unwrap();
     workspace.park_coverage(doc_id, &doc);
-    assert_eq!(workspace.active_coverage().unwrap().totals(), (3, 3, 1, 1));
+    assert_eq!(counts(workspace.active_coverage().unwrap()), (3, 3, 1, 1));
     let mut state = CoverageState::default();
     workspace.take_coverage_changes().apply(&mut state);
     let bytes = serde_json::to_vec(&state).unwrap();
@@ -151,13 +200,13 @@ fn unloaded_and_persisted_files_keep_visits_only_on_a_digest_match() {
     restored.restore_coverage_state(serde_json::from_slice(&bytes).unwrap());
     assert!(restored.active_coverage().is_none());
     restored.resume_coverage(id);
-    assert_eq!(restored.active_coverage().unwrap().totals(), (3, 3, 1, 1));
+    assert_eq!(counts(restored.active_coverage().unwrap()), (3, 3, 1, 1));
 
     fs::write(&path, "first\nchanged\nthird").unwrap();
     let mut changed = Workspace::open(&path).unwrap();
     changed.restore_coverage_state(serde_json::from_slice(&bytes).unwrap());
     changed.resume_coverage(id);
-    assert_eq!(changed.active_coverage().unwrap().totals(), (0, 3, 0, 1));
+    assert_eq!(counts(changed.active_coverage().unwrap()), (0, 3, 0, 1));
 }
 
 #[test]
@@ -287,14 +336,19 @@ async fn project_refresh_excludes_directories_and_rejects_a_stale_reply() {
     workspace.finish_coverage_scan(stale.run().await, now);
     assert!(workspace.active_coverage().unwrap().files.is_empty());
     scan(&mut workspace, now).await;
-    assert_eq!(workspace.active_coverage().unwrap().totals(), (0, 3, 0, 1));
+    assert_eq!(counts(workspace.active_coverage().unwrap()), (0, 3, 0, 1));
+    workspace.coverage_command(CoverageCommand::Status);
+    assert_eq!(
+        workspace.take_feedback(),
+        "Exploration: Seen 0/3 lines · 0/1 files visited"
+    );
     workspace.coverage_command(CoverageCommand::Mark(true));
     assert_eq!(workspace.take_feedback(), COMPLETE_FEEDBACK);
     assert!(!workspace.coverage_feedback_stale(COMPLETE_FEEDBACK));
     let new = root.join("new.txt");
     fs::write(&new, "new addition").unwrap();
     scan(&mut workspace, now + Duration::from_secs(4)).await;
-    assert_eq!(workspace.active_coverage().unwrap().totals(), (3, 4, 1, 2));
+    assert_eq!(counts(workspace.active_coverage().unwrap()), (3, 4, 1, 2));
     assert!(workspace.coverage_feedback_stale(COMPLETE_FEEDBACK));
     assert!(!workspace.coverage_feedback_stale("Written"));
     assert!(workspace.message.is_empty());
@@ -309,7 +363,7 @@ fn visual_marks_and_navigation_use_unseen_regions_not_each_line() {
     workspace.coverage_command(CoverageCommand::File);
     keys(&mut workspace, "3GVjj");
     workspace.coverage_command(CoverageCommand::Mark(true));
-    assert_eq!(workspace.active_coverage().unwrap().totals(), (3, 10, 1, 1));
+    assert_eq!(counts(workspace.active_coverage().unwrap()), (3, 10, 1, 1));
     assert_eq!(workspace.coverage_target(false), Some((path.clone(), 5)));
     assert_eq!(workspace.coverage_target(true), Some((path.clone(), 0)));
     keys(&mut workspace, "G");
@@ -317,7 +371,7 @@ fn visual_marks_and_navigation_use_unseen_regions_not_each_line() {
     workspace.coverage_command(CoverageCommand::Pause);
     assert!(workspace.coverage_target(false).is_none());
     workspace.coverage_command(CoverageCommand::Pause);
-    assert_eq!(workspace.active_coverage().unwrap().totals(), (3, 10, 1, 1));
+    assert_eq!(counts(workspace.active_coverage().unwrap()), (3, 10, 1, 1));
 }
 
 fn git(root: &Path, args: &[&str]) {
@@ -377,7 +431,7 @@ async fn rejected_compare_reactivates_the_previous_review_without_reopening_it()
     workspace.coverage_command(CoverageCommand::Mark(true));
     let original = workspace.active_coverage().unwrap().id;
     let at = workspace.coverage_location();
-    assert_eq!(workspace.active_coverage().unwrap().totals(), (2, 2, 1, 1));
+    assert_eq!(counts(workspace.active_coverage().unwrap()), (2, 2, 1, 1));
 
     keys(&mut workspace, " xxsingle");
     workspace.handle(Input::Enter);
@@ -385,9 +439,16 @@ async fn rejected_compare_reactivates_the_previous_review_without_reopening_it()
     workspace.handle(Input::Enter);
     let rejected = workspace.active_coverage().unwrap().id;
     assert_ne!(original, rejected);
+    let progress = workspace.exploration_progress().unwrap();
+    assert!(matches!(progress.unit, ProgressUnit::ChangedRows));
+    assert_eq!(progress.percent(), 0);
+    assert_eq!(
+        workspace.coverage_status().as_deref(),
+        Some("Seen 0/0 changed rows · 0/0 files visited")
+    );
     scan(&mut workspace, now).await;
     assert_eq!(workspace.active_coverage().unwrap().id, original);
-    assert_eq!(workspace.active_coverage().unwrap().totals(), (2, 2, 1, 1));
+    assert_eq!(counts(workspace.active_coverage().unwrap()), (2, 2, 1, 1));
     assert!(workspace.coverage_location() == at);
     assert!(workspace.next_coverage_open().is_none());
     assert!(workspace.message.starts_with("Cannot start exploration:"));
@@ -452,14 +513,14 @@ fn a_visual_mark_exits_selection_but_only_a_later_move_starts_dwell() {
     keys(&mut workspace, "22GVjj$ xu");
     assert_eq!(workspace.modal.mode(), Mode::Normal);
     assert!(workspace.view.selection.is_none());
-    assert_eq!(workspace.active_coverage().unwrap().totals().0, 78);
+    assert_eq!(workspace.active_coverage().unwrap().progress().seen, 78);
     workspace.layout_panes(80, 14);
     assert_eq!(workspace.tick_coverage(now), CoverageTick::Idle);
     assert_eq!(workspace.tick_coverage(now + DWELL), CoverageTick::Idle);
     keys(&mut workspace, "22gg");
     workspace.layout_panes(80, 14);
     dwell(&mut workspace, now + 2 * DWELL);
-    assert_eq!(workspace.active_coverage().unwrap().totals().0, 81);
+    assert_eq!(workspace.active_coverage().unwrap().progress().seen, 81);
 }
 
 #[tokio::test]
@@ -503,7 +564,7 @@ async fn staging_and_unstaging_save_a_paused_destination_when_no_peer_exists() {
         }
         scan(&mut workspace, now + Duration::from_secs(4)).await;
         assert_eq!(workspace.active_coverage().unwrap().id, origin);
-        assert_eq!(workspace.active_coverage().unwrap().totals(), (0, 0, 0, 0));
+        assert_eq!(counts(workspace.active_coverage().unwrap()), (0, 0, 0, 0));
         let scope = Scope::Diff(to);
         let destination = workspace
             .coverage_sets()
@@ -515,7 +576,7 @@ async fn staging_and_unstaging_save_a_paused_destination_when_no_peer_exists() {
             destination.files[&excluded.join("out.txt")].counts(),
             (0, 2)
         );
-        assert_eq!(destination.totals(), (2, 4, 1, 2));
+        assert_eq!(counts(destination), (2, 4, 1, 2));
         assert!(!destination.requested);
         scan(&mut workspace, now + Duration::from_secs(8)).await;
         assert_eq!(workspace.coverage_sets().count(), 2);
@@ -528,11 +589,11 @@ async fn staging_and_unstaging_save_a_paused_destination_when_no_peer_exists() {
         assert!(restarted.active_coverage().is_none());
         restarted.resume_coverage(saved);
         scan(&mut restarted, now).await;
-        assert_eq!(restarted.active_coverage().unwrap().totals(), (2, 4, 1, 2));
+        assert_eq!(counts(restarted.active_coverage().unwrap()), (2, 4, 1, 2));
         restarted.start_coverage(root.into(), scope, Vec::new());
         scan(&mut restarted, now).await;
-        assert_eq!(restarted.active_coverage().unwrap().totals(), (0, 4, 0, 2));
-        assert_eq!(restarted.explorations.sets[&saved].totals(), (2, 4, 1, 2));
+        assert_eq!(counts(restarted.active_coverage().unwrap()), (0, 4, 0, 2));
+        assert_eq!(counts(&restarted.explorations.sets[&saved]), (2, 4, 1, 2));
     }
 }
 
@@ -576,7 +637,7 @@ async fn a_transfer_does_not_add_a_duplicate_or_exceed_the_set_limit() {
             workspace.start_coverage(nested, destination.clone(), Vec::new());
         }
         workspace.finish_coverage_scan(refresh.run().await, later);
-        assert_eq!(workspace.explorations.sets[&origin].totals(), (0, 0, 0, 0));
+        assert_eq!(counts(&workspace.explorations.sets[&origin]), (0, 0, 0, 0));
         if at_limit {
             assert_eq!(workspace.coverage_sets().count(), MAX_SETS);
             assert!(
@@ -588,7 +649,7 @@ async fn a_transfer_does_not_add_a_duplicate_or_exceed_the_set_limit() {
             scan(&mut workspace, later).await;
             assert_eq!(workspace.coverage_sets().count(), 2);
             assert_eq!(workspace.active_coverage().unwrap().scope, destination);
-            assert_eq!(workspace.active_coverage().unwrap().totals(), (0, 2, 0, 1));
+            assert_eq!(counts(workspace.active_coverage().unwrap()), (0, 2, 0, 1));
         }
     }
 }
@@ -633,7 +694,7 @@ async fn staging_and_unstaging_move_identified_visits_between_existing_sets() {
     git(root, &["add", "source.txt"]);
     scan(&mut workspace, now + Duration::from_secs(4)).await;
     assert_eq!(workspace.active_coverage().unwrap().id, unstaged);
-    assert_eq!(workspace.active_coverage().unwrap().totals(), (0, 0, 0, 0));
+    assert_eq!(counts(workspace.active_coverage().unwrap()), (0, 0, 0, 0));
     let file = &workspace.explorations.sets[&staged].files[&path];
     assert!(!file.seen(0));
     assert!(file.seen(1));
@@ -645,7 +706,7 @@ async fn staging_and_unstaging_move_identified_visits_between_existing_sets() {
     assert!(file.seen(1));
     workspace.start_coverage(root.into(), Scope::Diff(ReviewSpec::Unstaged), Vec::new());
     scan(&mut workspace, now + Duration::from_secs(8)).await;
-    assert_eq!(workspace.active_coverage().unwrap().totals(), (0, 2, 0, 1));
+    assert_eq!(counts(workspace.active_coverage().unwrap()), (0, 2, 0, 1));
 }
 
 #[tokio::test]
@@ -765,7 +826,7 @@ async fn unseen_diff_jumps_dwell_and_shade_only_the_final_hunk() {
     workspace.finish_coverage_diff_jump(open.run().await);
     workspace.layout_panes(100, 25);
     assert_eq!(workspace.tick_coverage(now), CoverageTick::Idle);
-    assert_eq!(workspace.active_coverage().unwrap().totals(), (0, 4, 0, 1));
+    assert_eq!(counts(workspace.active_coverage().unwrap()), (0, 4, 0, 1));
     let mut visited_hunks = Vec::new();
     for _ in 0..2 {
         workspace.handle(Input::Char(']'));

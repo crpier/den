@@ -51,6 +51,40 @@ pub(in crate::workspace) enum Scope {
     Diff(ReviewSpec),
 }
 
+pub(crate) enum ProgressUnit {
+    Lines,
+    ChangedRows,
+}
+
+impl ProgressUnit {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Lines => "lines",
+            Self::ChangedRows => "changed rows",
+        }
+    }
+}
+
+pub(crate) struct ExplorationProgress {
+    pub(crate) seen: usize,
+    pub(crate) total: usize,
+    pub(crate) visited_files: usize,
+    pub(crate) total_files: usize,
+    pub(crate) unit: ProgressUnit,
+}
+
+impl ExplorationProgress {
+    pub(crate) fn percent(&self) -> usize {
+        percent(self.seen, self.total)
+    }
+}
+
+fn percent(seen: usize, total: usize) -> usize {
+    seen.saturating_mul(100)
+        .checked_div(total)
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Copy)]
 struct ScannedFile {
     pub lines: usize,
@@ -117,18 +151,24 @@ impl Coverage {
         }
     }
 
-    pub fn totals(&self) -> (usize, usize, usize, usize) {
-        self.files
-            .values()
-            .fold((0, 0, 0, 0), |(seen, lines, visited, files), file| {
-                let (n, total) = file.counts();
-                (
-                    seen + n,
-                    lines + total,
-                    visited + usize::from(n > 0),
-                    files + 1,
-                )
-            })
+    fn progress(&self) -> ExplorationProgress {
+        let mut progress = ExplorationProgress {
+            seen: 0,
+            total: 0,
+            visited_files: 0,
+            total_files: self.files.len(),
+            unit: match self.scope {
+                Scope::Files | Scope::Project => ProgressUnit::Lines,
+                Scope::Diff(_) => ProgressUnit::ChangedRows,
+            },
+        };
+        for file in self.files.values() {
+            let (seen, total) = file.counts();
+            progress.seen += seen;
+            progress.total += total;
+            progress.visited_files += usize::from(seen > 0);
+        }
+        progress
     }
 
     fn complete(&self) -> bool {
@@ -138,17 +178,6 @@ impl Coverage {
     fn request(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.requested = true;
-    }
-
-    fn status(&self) -> String {
-        let (seen, total, visited, files) = self.totals();
-        match self.scope {
-            Scope::Files if self.paths.len() == 1 => format!("Seen {seen}/{total} lines"),
-            Scope::Diff(_) => {
-                format!("Seen {seen}/{total} changed rows · {visited}/{files} files visited")
-            }
-            _ => format!("Seen {seen}/{total} lines · {visited}/{files} files visited"),
-        }
     }
 }
 
@@ -263,13 +292,13 @@ impl Workspace {
                     };
                     vec![path.to_owned()]
                 } else {
-                    self.panes.quickfix.file_paths()
+                    self.panes.tabs.layout.quickfix.file_paths()
                 };
-                let Some(root) = self.git_project_directory().map(Path::to_owned) else {
+                let Some(root) = self.project_facts().exploration_file_directory() else {
                     self.message = "No directory for exploration".into();
                     return;
                 };
-                self.start_coverage(root, Scope::Files, paths);
+                self.start_coverage(root.to_owned(), Scope::Files, paths);
             }
             CoverageCommand::Previous => {
                 if let Some(id) = self.explorations.previous.or(self.explorations.suspended) {
@@ -280,9 +309,9 @@ impl Workspace {
             }
             CoverageCommand::Status => {
                 self.sync_coverage();
-                self.message = self.active_coverage().map_or_else(
+                self.message = self.coverage_status().map_or_else(
                     || "No exploration in progress".into(),
-                    |set| format!("Exploration: {}", set.status()),
+                    |status| format!("Exploration: {status}"),
                 );
             }
             CoverageCommand::ToggleShading => {
@@ -782,7 +811,7 @@ impl Workspace {
     pub fn next_coverage_open(&mut self) -> Option<Effect> {
         let (id, root, spec) = self.explorations.pending_open.take()?;
         if self.explorations.active == Some(id) {
-            let effect = self.open_coverage_diff(root, spec, None);
+            let effect = self.show_review_diff(root, spec, None);
             self.explorations.activation_request = match &effect {
                 Some(Effect::GitDiff(request)) => Some(request.serial),
                 _ => None,
@@ -891,8 +920,25 @@ impl Workspace {
         })
     }
 
+    pub(crate) fn exploration_progress(&self) -> Option<ExplorationProgress> {
+        self.active_coverage().map(Coverage::progress)
+    }
+
     pub(crate) fn coverage_status(&self) -> Option<String> {
-        self.active_coverage().map(Coverage::status)
+        let set = self.active_coverage()?;
+        let ExplorationProgress {
+            seen,
+            total,
+            visited_files,
+            total_files,
+            unit,
+        } = set.progress();
+        let unit = unit.label();
+        Some(if set.scope == Scope::Files && set.paths.len() == 1 {
+            format!("Seen {seen}/{total} {unit}")
+        } else {
+            format!("Seen {seen}/{total} {unit} · {visited_files}/{total_files} files visited")
+        })
     }
 
     pub(in crate::workspace) fn coverage_target(&self, backward: bool) -> Option<(PathBuf, usize)> {

@@ -20,16 +20,64 @@ pub(in crate::workspace) enum AgentChoice {
     },
 }
 
+/// Budget for the draft's stored text, not its protocol payload. In particular,
+/// a Pi image label counts here even though its image is sent separately.
+#[derive(Clone, Copy)]
+pub(super) struct DraftBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl DraftBudget {
+    pub(super) fn for_pi(used: usize) -> Self {
+        Self {
+            used,
+            limit: pi::MAX_DRAFT_BYTES,
+        }
+    }
+
+    pub(super) fn for_nest(used: usize) -> Self {
+        Self {
+            used,
+            limit: nest::MAX_DRAFT_BYTES,
+        }
+    }
+
+    pub(super) fn bytes_left(self) -> usize {
+        self.limit.saturating_sub(self.used)
+    }
+
+    fn separator(self) -> &'static str {
+        if self.used == 0 { "" } else { "\n\n" }
+    }
+
+    fn append_room(self) -> Option<usize> {
+        self.bytes_left().checked_sub(self.separator().len())
+    }
+
+    fn fits_append(self, text: &str) -> bool {
+        self.append_room().is_some_and(|room| text.len() <= room)
+    }
+
+    /// Produce only the suffix, so Pi can insert one rich undo transaction
+    /// without rebuilding the existing draft and Nest can keep plain text.
+    pub(super) fn append_text(self, text: &str) -> Option<String> {
+        self.fits_append(text)
+            .then(|| [self.separator(), text].concat())
+    }
+}
+
 impl Workspace {
     pub(crate) fn draft_capacity(&self) -> Option<usize> {
-        let limit = if self.document.is_pi_draft() {
-            pi::MAX_DRAFT_BYTES
+        let used = self.document.len();
+        let budget = if self.document.is_pi_draft() {
+            DraftBudget::for_pi(used)
         } else if self.document.is_nest_draft() {
-            nest::MAX_DRAFT_BYTES
+            DraftBudget::for_nest(used)
         } else {
             return None;
         };
-        Some(limit.saturating_sub(self.document.len()))
+        Some(budget.bytes_left())
     }
 
     pub(in crate::workspace) fn retain_agent_draft(&mut self) {
@@ -77,7 +125,7 @@ impl Workspace {
             self.agent_choice = None;
             return None;
         }
-        if !self.close_choices_visible() {
+        if !self.confirmation_choices_visible() {
             return None;
         }
         match (self.agent_choice.as_ref()?, input) {
@@ -118,11 +166,11 @@ impl Workspace {
             self.message = "Select nonempty text for an annotation".into();
             return None;
         }
-        let limit = match destination {
-            Destination::Pi { .. } => pi::MAX_DRAFT_BYTES,
-            Destination::Nest { .. } => nest::MAX_DRAFT_BYTES,
+        let budget = match destination {
+            Destination::Pi { .. } => DraftBudget::for_pi(used),
+            Destination::Nest { .. } => DraftBudget::for_nest(used),
         };
-        let room = limit.saturating_sub(used + if used == 0 { 0 } else { 2 });
+        let room = budget.append_room().unwrap_or_default();
         let line = self.document.line_of(range.start) + 1;
         let source = match destination {
             Destination::Nest { id, .. } if self.document.is_nest() => {
@@ -142,7 +190,7 @@ impl Workspace {
         }
         let text = self.document.slice(range.start..end);
         let quote = |text: &str, clipped| {
-            let fence = super::pi::annotations::tilde_fence(text);
+            let fence = tilde_fence(text);
             let newline = if text.ends_with('\n') { "" } else { "\n" };
             let note = if clipped { " (excerpt)" } else { "" };
             let mut quote =
@@ -154,7 +202,7 @@ impl Workspace {
         };
         if end == range.end {
             let full = quote(&text, false);
-            if full.len() <= room {
+            if budget.fits_append(&full) {
                 return self.apply_annotation(destination, full);
             }
         }
@@ -169,7 +217,7 @@ impl Workspace {
         let mut high = text.len();
         while low < high {
             let mid = low + (high - low).div_ceil(2);
-            if quote(prefix(mid), true).len() <= room {
+            if budget.fits_append(&quote(prefix(mid), true)) {
                 low = mid;
             } else {
                 high = mid - 1;
@@ -182,13 +230,16 @@ impl Workspace {
             let path = path
                 .to_str()
                 .filter(|path| !path.chars().any(char::is_control))?;
-            let last = self.document.line_of(range.end - 1) + 1;
+            // The exclusive end can follow a multibyte grapheme or a line break.
+            let last_grapheme = self.document.previous_grapheme(range.end);
+            let last = self.document.line_of(last_grapheme) + 1;
             let reference = format!("File: {path}:{line}-{last}\n");
-            (reference.len() <= room).then_some(reference)
+            budget.fits_append(&reference).then_some(reference)
         });
         if excerpt.is_none() && reference.is_none() {
             self.message = "No room for an annotation; shorten the draft first".into();
         } else {
+            self.renew_confirmation();
             self.agent_choice = Some(AgentChoice::Annotation {
                 destination,
                 excerpt,
@@ -208,4 +259,8 @@ impl Workspace {
             Destination::Nest { id, fork } => self.apply_nest_annotation(id, fork, quote),
         }
     }
+}
+
+pub(super) fn tilde_fence(text: &str) -> String {
+    "~".repeat(3.max(1 + text.split(|c| c != '~').map(str::len).max().unwrap_or(0)))
 }

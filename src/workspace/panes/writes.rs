@@ -138,6 +138,7 @@ impl Workspace {
             SaveIntent::Close(mut close) => {
                 close.saving_revision = Some(save.revision);
                 self.panes.tabs.closing = Some(close);
+                self.renew_confirmation();
                 return Some(Effect::SaveTabBuffer {
                     document: id,
                     request: save.request,

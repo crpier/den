@@ -37,7 +37,7 @@ impl Workspace {
             && self.panes.explorers.applying.is_none();
         let mut request = None;
         for (pane, _) in self.panes.areas() {
-            let Some(parked) = self.panes.views.get(&pane) else {
+            let Some(parked) = self.panes.tabs.view(pane) else {
                 continue;
             };
             let id = parked.document;
@@ -141,8 +141,8 @@ impl Workspace {
         // Preserve the explorer's own caret by entry identity as new rows are inserted.
         for pane in self
             .panes
-            .views
-            .values_mut()
+            .tabs
+            .views_mut()
             .filter(|pane| pane.document == id)
         {
             let line = parked.document.line_of(pane.view.cursor);

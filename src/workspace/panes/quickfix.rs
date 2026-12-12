@@ -24,15 +24,22 @@ pub(super) struct QuickfixView {
     highlights: Vec<Span>,
 }
 
+impl QuickfixView {
+    pub(super) fn forget_editor(&mut self, pane: PaneId) {
+        if self.last_editor == Some(pane) {
+            self.last_editor = None;
+        }
+    }
+}
+
 impl Panes {
     pub(in crate::workspace) fn quickfix_target_mut(&mut self) -> Option<&mut ModalTarget> {
-        self.quickfix_view.buffer.as_deref_mut()
+        self.tabs.layout.quickfix_view.buffer.as_deref_mut()
     }
 
     pub(super) fn focused_quickfix_window(&self) -> Option<PaneId> {
-        self.quickfix_view
-            .window
-            .filter(|_| self.quickfix_view.focused)
+        let view = &self.tabs.layout.quickfix_view;
+        view.window.filter(|_| view.focused)
     }
 
     pub(super) fn quickfix_layout(&self, editors: &Tree) -> Option<Tree> {
@@ -40,13 +47,13 @@ impl Panes {
     }
 
     pub(super) fn quickfix_layout_in(&self, editors: &Tree, bounds: PaneArea) -> Option<Tree> {
-        editors.append_bottom(bounds, self.quickfix_view.window?, MAX_HEIGHT)
+        editors.append_bottom(bounds, self.tabs.layout.quickfix_view.window?, MAX_HEIGHT)
     }
 }
 
 impl Workspace {
     pub(crate) fn quickfix_focused(&self) -> bool {
-        self.panes.quickfix_view.focused
+        self.panes.tabs.layout.quickfix_view.focused
     }
 
     pub fn quickfix_cancel_needs_fence(&self) -> bool {
@@ -59,20 +66,20 @@ impl Workspace {
     }
 
     pub(crate) fn is_quickfix_window(&self, id: PaneId) -> bool {
-        self.panes.quickfix_view.window == Some(id)
+        self.panes.tabs.layout.quickfix_view.window == Some(id)
     }
 
     pub(crate) fn quickfix_highlighted_row(&self) -> Option<usize> {
-        self.panes.quickfix.highlighted_row()
+        self.panes.tabs.layout.quickfix.highlighted_row()
     }
 
     pub(crate) fn quickfix_buffer(&self) -> Option<&ModalTarget> {
         self.quickfix_focused().then_some(())?;
-        self.panes.quickfix_view.buffer.as_deref()
+        self.panes.tabs.layout.quickfix_view.buffer.as_deref()
     }
 
     pub(crate) fn quickfix_buffer_mut(&mut self) -> Option<&mut ModalTarget> {
-        self.panes.quickfix_view.buffer.as_deref_mut()
+        self.panes.tabs.layout.quickfix_view.buffer.as_deref_mut()
     }
 
     pub(crate) fn prepare_quickfix_buffer(
@@ -80,7 +87,7 @@ impl Workspace {
         width: u16,
         height: u16,
     ) -> Option<(&ModalTarget, &[Span])> {
-        let view = &mut self.panes.quickfix_view;
+        let view = &mut self.panes.tabs.layout.quickfix_view;
         let buffer = view.buffer.as_deref_mut()?;
         if let Some(hit) = buffer.view.search_preview_hit(buffer.document.revision())
             && buffer.document.line_of(hit.start) == buffer.document.line_of(hit.end)
@@ -109,7 +116,7 @@ impl Workspace {
 
     pub(in crate::workspace) fn toggle_quickfix_window(&mut self) {
         self.modal.cancel_pending();
-        if self.panes.quickfix_view.window.is_some() {
+        if self.panes.tabs.layout.quickfix_view.window.is_some() {
             self.close_quickfix_window();
         } else {
             self.show_quickfix_window();
@@ -117,8 +124,12 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn show_quickfix_window(&mut self) {
-        if let Some(id) = self.panes.quickfix_view.window {
-            if self.panes.quickfix_layout(&self.panes.tree).is_some() {
+        if let Some(id) = self.panes.tabs.layout.quickfix_view.window {
+            if self
+                .panes
+                .quickfix_layout(&self.panes.tabs.layout.tree)
+                .is_some()
+            {
                 if !self.quickfix_focused() {
                     self.focus_quickfix_window(id);
                 }
@@ -127,7 +138,7 @@ impl Workspace {
             }
             return;
         }
-        if self.panes.quickfix.len() == 0 {
+        if self.panes.tabs.layout.quickfix.len() == 0 {
             self.message = super::super::picker::QUICKFIX_EMPTY.into();
             return;
         }
@@ -135,6 +146,8 @@ impl Workspace {
         if self.pane_count() >= MAX_PANES
             || self
                 .panes
+                .tabs
+                .layout
                 .tree
                 .append_bottom(self.panes.bounds, id, MAX_HEIGHT)
                 .is_none()
@@ -143,7 +156,7 @@ impl Workspace {
             return;
         }
         self.panes.next_pane += 1;
-        self.panes.quickfix_view.window = Some(id);
+        self.panes.tabs.layout.quickfix_view.window = Some(id);
         self.reset_quickfix_selection();
         self.focus_quickfix_window(id);
         self.prepare_active_viewport();
@@ -155,7 +168,7 @@ impl Workspace {
         }
         self.invalidate_macro_recording();
         self.remember_quickfix_editor();
-        self.panes.quickfix_view.resume_terminal = self.terminal_input_mode();
+        self.panes.tabs.layout.quickfix_view.resume_terminal = self.terminal_input_mode();
         self.leave_terminal_input();
         self.cancel_open();
         self.cancel_search();
@@ -163,13 +176,13 @@ impl Workspace {
         self.cancel_git_read();
         self.modal.cancel_pending();
         self.preview = None;
-        self.panes.quickfix_view.focused = true;
+        self.panes.tabs.layout.quickfix_view.focused = true;
         true
     }
 
     pub(super) fn leave_quickfix_window(&mut self) {
-        self.panes.quickfix_view.focused = false;
-        self.panes.quickfix_view.resume_terminal = false;
+        self.panes.tabs.layout.quickfix_view.focused = false;
+        self.panes.tabs.layout.quickfix_view.resume_terminal = false;
         if let Some(buffer) = self.quickfix_buffer_mut() {
             buffer.dismiss_local_search();
             buffer.modal.leave_insert();
@@ -178,7 +191,7 @@ impl Workspace {
     }
 
     fn return_from_quickfix_window(&mut self) {
-        let resume = self.panes.quickfix_view.resume_terminal;
+        let resume = self.panes.tabs.layout.quickfix_view.resume_terminal;
         self.leave_quickfix_window();
         if resume && self.is_terminal_buffer(self.active_document_id()) {
             self.enter_terminal_input();
@@ -186,12 +199,12 @@ impl Workspace {
     }
 
     pub(super) fn close_quickfix_window(&mut self) {
-        if self.panes.quickfix_view.window.take().is_some() {
+        if self.panes.tabs.layout.quickfix_view.window.take().is_some() {
             if self.quickfix_focused() {
                 self.cancel_open();
             }
             self.return_from_quickfix_window();
-            self.panes.quickfix_view.buffer = None;
+            self.panes.tabs.layout.quickfix_view.buffer = None;
             self.prepare_active_viewport();
         }
     }
@@ -208,22 +221,24 @@ impl Workspace {
     pub(super) fn remember_quickfix_editor(&mut self) {
         let active = self.active_pane();
         if self.is_quickfix_editor(active) {
-            self.panes.quickfix_view.last_editor = Some(active);
+            self.panes.tabs.layout.quickfix_view.last_editor = Some(active);
         }
     }
 
     pub(in crate::workspace) fn reset_quickfix_selection(&mut self) {
-        self.rebuild_quickfix_buffer(self.panes.quickfix.selection(), false);
+        self.rebuild_quickfix_buffer(self.panes.tabs.layout.quickfix.selection(), false);
     }
 
     fn rebuild_quickfix_buffer(&mut self, row: usize, keep_search: bool) {
-        let Some(window) = self.panes.quickfix_view.window else {
+        let Some(window) = self.panes.tabs.layout.quickfix_view.window else {
             return;
         };
         let mut text = String::new();
-        let view = &mut self.panes.quickfix_view;
+        let view = &mut self.panes.tabs.layout.quickfix_view;
         view.highlights.clear();
-        for (index, (path, (line, column), source)) in self.panes.quickfix.rows().enumerate() {
+        for (index, (path, (line, column), source)) in
+            self.panes.tabs.layout.quickfix.rows().enumerate()
+        {
             if index != 0 {
                 text.push('\n');
             }
@@ -278,11 +293,11 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn quickfix_entry_removed(&mut self, index: usize) {
-        if self.panes.quickfix.len() == 0 {
+        if self.panes.tabs.layout.quickfix.len() == 0 {
             self.close_quickfix_window();
             return;
         }
-        if let Some(buffer) = self.panes.quickfix_view.buffer.as_deref() {
+        if let Some(buffer) = self.panes.tabs.layout.quickfix_view.buffer.as_deref() {
             let row = buffer.cursor_line();
             self.rebuild_quickfix_buffer(row - usize::from(row > index), true);
         }
@@ -361,7 +376,7 @@ impl Workspace {
     }
 
     fn visit_quickfix_buffer_row(&mut self) -> Option<Effect> {
-        let view = &self.panes.quickfix_view;
+        let view = &self.panes.tabs.layout.quickfix_view;
         let buffer = view.buffer.as_deref()?;
         if !self.quickfix_rows_visible(buffer) {
             self.message = "Resize to see Quickfix rows".into();
@@ -385,7 +400,7 @@ impl Workspace {
     }
 
     fn quickfix_rows_visible(&self, buffer: &ModalTarget) -> bool {
-        let Some(window) = self.panes.quickfix_view.window else {
+        let Some(window) = self.panes.tabs.layout.quickfix_view.window else {
             return false;
         };
         self.panes.areas().into_iter().any(|(id, area)| {

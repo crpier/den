@@ -10,7 +10,6 @@ mod jump_store;
 mod lsp_runtime;
 mod pi_runtime;
 mod spell_runtime;
-mod state_file;
 mod tool_health;
 mod usage_store;
 
@@ -24,7 +23,8 @@ use den::{
     terminal_ui::{self, FrontendEvent, TerminalSession},
     theme::Theme,
     workspace::{
-        Effect, NestReply, NestRequest, OpenDocument, OpenedDocument, SearchWorker, Workspace,
+        ConfirmationInput, Effect, NestReply, NestRequest, OpenDocument, OpenedDocument,
+        SearchWorker, Workspace,
     },
 };
 use lsp_runtime::LspRuntime;
@@ -326,6 +326,7 @@ async fn run() -> io::Result<()> {
         workspace.restore_file_positions(positions);
         (workspace, None)
     };
+    workspace.use_confirmation_fences();
     workspace.set_scratch_history_dir(history_dir());
     let bookmark_dir = startup_state.as_ref().map(|dir| dir.join("bookmarks"));
     let jump_dir = startup_state.as_ref().map(|dir| dir.join("jumps"));
@@ -652,6 +653,9 @@ async fn run() -> io::Result<()> {
                 if !workspace.message.is_empty() { continue; }
             }
             let waiting_for_substitution = workspace.substitution_submission_pending();
+            if workspace.request_confirmation_fence() {
+                expected_fence = fence_picker_handoff();
+            }
             tokio::select! {
                 _ = async { tokio::time::sleep_until(spell_deadline.unwrap().into()).await }, if spell_deadline.is_some() => {},
                 _ = async { tokio::time::sleep_until(yank_deadline.unwrap().into()).await }, if yank_deadline.is_some() => workspace.expire_yank(Instant::now()),
@@ -754,13 +758,7 @@ async fn run() -> io::Result<()> {
                     git_running = false;
                     workspace.finish_git_refresh(response);
                 }
-                Some(result) = git_stage_rx.recv() => {
-                    workspace.finish_git_stage(result);
-                    if workspace.reviewing_git_stage() {
-                        draining_input = true;
-                        expected_fence = fence_picker_handoff();
-                    }
-                },
+                Some(result) = git_stage_rx.recv() => workspace.finish_git_stage(result),
                 Some(result) = branch_rx.recv() => workspace.finish_branch_switch(result),
                 Some(response) = git_read_rx.recv() => {
                     if let Some(Effect::Clipboard { copy: Some(text) }) = workspace.finish_git_read(response) {
@@ -822,8 +820,8 @@ async fn run() -> io::Result<()> {
                 }, if !waiting_for_substitution || substitution_typeahead.len() < 64 => {
                     // A worker reply may arrive between any two keys. Replay
                     // held keys first, in order, through the ordinary router.
-                    let (event, fence, repeat) = if let Some(input) = deferred {
-                        (Some(FrontendEvent::Input(input)), None, false)
+                    let (event, fence, repeat) = if let Some((input, repeat)) = deferred {
+                        (Some(FrontendEvent::Input(input)), None, repeat)
                     } else {
                         let (fence, event) = event.ok_or_else(|| io::Error::other("terminal input stopped"))?;
                         if let Some(event) = event {
@@ -835,33 +833,38 @@ async fn run() -> io::Result<()> {
                         }
                     };
                     let event = if fence.is_none() {
-                        if matches!(event, Some(FrontendEvent::FocusIn)) {
-                            workspace.refresh_git_diffs();
+                        match event {
+                            Some(FrontendEvent::FocusIn) => workspace.refresh_git_diffs(),
+                            Some(FrontendEvent::Resize) => workspace.invalidate_confirmation_layout(),
+                            _ => {}
                         }
                         if let Some(FrontendEvent::Input(input)) = &event {
-                            let reviewing_explorer = workspace.reviewing_explorer();
-                            if repeat && (workspace.confirming_buffer_close() || workspace.reviewing_git_stage() || reviewing_explorer) && matches!(input, Input::Char('s' | 'd' | 'a') | Input::Enter) {
-                                continue;
-                            }
                             let cancel = matches!(input, Input::Escape | Input::Control('c'));
                             if waiting_for_substitution {
                                 if cancel {
                                     substitution_typeahead.clear();
                                 } else {
-                                    substitution_typeahead.push_back(input.clone());
+                                    substitution_typeahead.push_back((input.clone(), repeat));
                                     continue;
                                 }
                             }
-                            let cancel_keeps_owner_until_fence = workspace.confirming_buffer_close()
-                                || workspace.reviewing_git_stage() || reviewing_explorer
-                                || workspace.picker_opening() || workspace.command_opening()
-                                || workspace.diff_tree_loading();
+                            match workspace.route_confirmation_input(
+                                input, repeat, draining_input || deferred_choice.is_some(),
+                            ) {
+                                ConfirmationInput::Ignore => continue,
+                                ConfirmationInput::Queued => {
+                                    session.dismiss_toast();
+                                    continue;
+                                }
+                                ConfirmationInput::Pass => {}
+                            }
+                            let cancel_keeps_owner_until_fence = workspace.picker_opening()
+                                || workspace.command_opening() || workspace.diff_tree_loading();
                             let generated_cancel = cancel && (workspace.quickfix_cancel_needs_fence()
                                 || workspace.pi_queue_cancel_needs_fence());
                             if draining_input || deferred_choice.is_some() {
                                 if cancel {
-                                    // Cancel is idempotent. It can replace a queued close
-                                    // choice, but must not cancel a prior Cancel.
+                                    // Leave the opening owner in place until the burst drains.
                                     deferred_choice = cancel_keeps_owner_until_fence.then(|| input.clone());
                                     draining_input = true;
                                 }
@@ -876,11 +879,7 @@ async fn run() -> io::Result<()> {
                                 draining_input = true;
                                 expected_fence = fence_picker_handoff();
                             } else if workspace.picker_accepts_synchronously(input)
-                                || workspace.reviewing_git_stage() && matches!(input, Input::Char('s'))
-                                || reviewing_explorer && matches!(input, Input::Enter)
                                 || cancel && cancel_keeps_owner_until_fence
-                                || workspace.confirming_buffer_close() && workspace.may_choose_close()
-                                    && matches!(input, Input::Char('s' | 'd' | 'a') | Input::Enter)
                             {
                                 deferred_choice = Some(input.clone());
                                 expected_fence = fence_picker_handoff();
@@ -890,19 +889,22 @@ async fn run() -> io::Result<()> {
                         event
                     } else if fence == Some(expected_fence) {
                         draining_input = false;
-                        workspace.set_close_warming_up(false);
                         if let Some(message) = rejection_message.take() { workspace.message = message; }
-                        let choice = deferred_choice.take();
+                        let mut choice = deferred_choice.take().filter(|_| !workspace.confirmation_owns_input());
                         // A Cancel preceding this marker wins over I/O replies
                         // still held at the fence, even if they arrived first.
-                        let choice = if let Some(cancel @ (Input::Escape | Input::Control('c'))) = choice {
+                        let cancel = workspace.confirmation_input_drained().or_else(|| {
+                            if matches!(choice, Some(Input::Escape | Input::Control('c'))) {
+                                choice.take()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(cancel) = cancel {
                             lsp.input(Instant::now());
                             spell.input();
                             let _ = workspace.handle(cancel);
-                            None
-                        } else {
-                            choice
-                        };
+                        }
                         for (document, pane, saved, quit_after) in queued_close_saves.drain(..) {
                             workspace.finish_pane_save(document, pane, saved, quit_after);
                         }
@@ -912,24 +914,19 @@ async fn run() -> io::Result<()> {
                         if let Some(reply) = guarded_diff_reply.take() {
                             workspace.finish_coverage_diff_jump(reply);
                         }
-                        choice.or_else(|| workspace.take_picker_acceptance()).map(FrontendEvent::Input)
+                        workspace.take_confirmed_input()
+                            .or_else(|| choice.filter(|_| !workspace.confirmation_owns_input()))
+                            .or_else(|| workspace.take_picker_acceptance())
+                            .map(FrontendEvent::Input)
                     } else {
                         None
                     };
                     if let Some(FrontendEvent::Input(input)) = event {
                         lsp.input(Instant::now());
                         spell.input();
-                        let confirming = workspace.confirming_buffer_close();
-                        let reviewing_explorer = workspace.reviewing_explorer();
                         let question = workspace.pi_question_input_sequence();
                         let effect = workspace.handle(input);
-                        let opened_close = !confirming && workspace.confirming_buffer_close();
-                        if opened_close || !reviewing_explorer && workspace.reviewing_explorer()
-                            || question != workspace.pi_question_input_sequence()
-                        {
-                            if opened_close {
-                                workspace.set_close_warming_up(true);
-                            }
+                        if question != workspace.pi_question_input_sequence() {
                             draining_input = true;
                             expected_fence = fence_picker_handoff();
                         }

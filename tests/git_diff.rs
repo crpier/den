@@ -1511,6 +1511,8 @@ async fn project_stage_reviews_a_narrow_scope_and_refuses_a_changed_target_set()
     assert!(!w.reviewing_git_stage());
     assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
     project_stage(&mut w, " ga").await;
+    assert!(keys(&mut w, "s").is_none()); // The replacement has not been painted.
+    assert!(frame(&mut w, 122, 28).contains("s Stage saved"));
     fs::write(root.join("late.txt"), "must not be staged\n").unwrap();
     project_stage(&mut w, "s").await;
     assert!(w.message.contains("paths changed"), "{}", w.message);

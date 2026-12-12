@@ -20,7 +20,6 @@ const MAX_SOURCE: usize = 256 * 1024;
 
 #[derive(Default)]
 pub(super) struct Spell {
-    windows: BTreeMap<PaneId, bool>,
     checks: BTreeMap<DocumentId, Checked>,
     dictionary_generation: u64,
     backend_error: Option<(&'static str, Instant)>,
@@ -183,27 +182,15 @@ async fn check(
 
 impl Workspace {
     fn spell_enabled(&self, pane: PaneId, path: Option<&Path>) -> bool {
-        self.spell
-            .windows
-            .get(&pane)
-            .copied()
+        self.panes
+            .spell_override(pane)
             .unwrap_or_else(|| Prose::for_path(path) != Prose::Plain)
-    }
-
-    pub(super) fn forget_spell_window(&mut self, window: PaneId) {
-        self.spell.windows.remove(&window);
-    }
-
-    pub(super) fn inherit_spell_window(&mut self, new: PaneId) {
-        if let Some(&enabled) = self.spell.windows.get(&self.active_pane()) {
-            self.spell.windows.insert(new, enabled);
-        }
     }
 
     pub(super) fn set_spell_check(&mut self, enabled: Option<bool>) {
         let pane = self.active_pane();
         let enabled = enabled.unwrap_or_else(|| !self.spell_enabled(pane, self.document.path()));
-        self.spell.windows.insert(pane, enabled);
+        self.panes.set_spell_override(enabled);
         if enabled {
             self.spell.backend_error = None;
         }
@@ -217,11 +204,6 @@ impl Workspace {
 
     /// Call from the idle background scheduler, at most one check at a time.
     pub fn next_spell_check(&mut self) -> Option<SpellRequest> {
-        let windows = std::mem::take(&mut self.spell.windows);
-        self.spell.windows = windows
-            .into_iter()
-            .filter(|(id, _)| self.pane_document_id(*id).is_some())
-            .collect();
         let active = self.active_pane();
         let documents: BTreeSet<_> = std::iter::once(active)
             .chain(

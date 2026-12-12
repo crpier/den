@@ -47,12 +47,27 @@ pub(super) fn status(
     occupied: usize,
     minimum: usize,
 ) -> Option<String> {
-    let [detail, summary, percent] = workspace.exploration_status()?;
+    let progress = workspace.exploration_progress()?;
+    let percent = format!("{}%", progress.percent());
     let spare = width.saturating_sub(occupied + 2);
-    [detail, summary]
-        .into_iter()
-        .find(|label| display_width(label, 0) <= spare)
-        .or_else(|| (minimum + 2 + percent.len() <= width).then_some(percent))
+    let summary = format!(
+        "{percent} · {}/{} files",
+        progress.visited_files, progress.total_files
+    );
+    if display_width(&summary, 0) <= spare {
+        let detail = format!(
+            "{summary} · Seen {}/{} {}",
+            progress.seen,
+            progress.total,
+            progress.unit.label()
+        );
+        return Some(if display_width(&detail, 0) <= spare {
+            detail
+        } else {
+            summary
+        });
+    }
+    (minimum + 2 + percent.len() <= width).then_some(percent)
 }
 
 pub(super) fn paint(
@@ -66,7 +81,9 @@ pub(super) fn paint(
     let width = area.width.min(78);
     let bordered = width >= 12 && area.height >= 5;
     let border_cells = u16::from(bordered) * 2;
-    if workspace.picker().is_some_and(Picker::is_exploration) {
+    if workspace.exploration_dialog().is_none()
+        && workspace.picker().is_some_and(Picker::is_exploration)
+    {
         let picker = workspace.picker_mut()?;
         if area.is_empty() {
             picker.layout_results(0);
@@ -80,14 +97,16 @@ pub(super) fn paint(
     } else {
         let dialog = workspace.exploration_dialog()?;
         if area.is_empty() {
-            workspace.set_exploration_confirmation_visible(false);
             return Some(area);
         }
         title = dialog.title();
         if let Some((target, choices)) = dialog.confirmation() {
+            let decision = workspace.confirmation();
+            let warming_up = workspace.confirmation_warming_up();
+            let choices = if warming_up { "Esc Cancel" } else { choices };
             let (rect, visible) =
                 paint_confirmation(frame, area, width, theme, title, target, choices);
-            workspace.set_exploration_confirmation_visible(visible);
+            workspace.report_confirmation_drawn(decision.filter(|_| visible && !warming_up));
             return Some(rect);
         }
         input = dialog.input()?;
@@ -585,6 +604,42 @@ mod tests {
     }
 
     #[test]
+    fn source_status_selects_detail_summary_percent_or_nothing_at_width_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("scope.txt");
+        fs::write(&path, "zero\none").unwrap();
+        let mut workspace = Workspace::open(&path).unwrap();
+        keys(&mut workspace, ":coverage\nV xv\x1b");
+
+        // Counts must fit beside the full filename; only the percentage can
+        // use the room recovered by shortening it.
+        for (width, expected) in [
+            (54, Some("50% · 1/1 files · Seen 1/2 lines")),
+            (53, Some("50% · 1/1 files")),
+            (37, Some("50% · 1/1 files")),
+            (36, Some("50%")),
+            (15, Some("50%")),
+            (14, None),
+        ] {
+            assert_eq!(status(&workspace, width, 20, 10).as_deref(), expected);
+        }
+
+        keys(&mut workspace, ":coverage status\n");
+        assert_eq!(workspace.take_feedback(), "Exploration: Seen 1/2 lines");
+        keys(&mut workspace, " xp");
+        assert_eq!(workspace.take_feedback(), "Exploration paused");
+        assert_eq!(status(&workspace, 54, 20, 10), None);
+        keys(&mut workspace, ":coverage status\n");
+        assert_eq!(workspace.take_feedback(), "No exploration in progress");
+        keys(&mut workspace, " xp");
+        assert_eq!(workspace.take_feedback(), "Exploration: Seen 1/2 lines");
+        assert_eq!(
+            status(&workspace, 54, 20, 10).as_deref(),
+            Some("50% · 1/1 files · Seen 1/2 lines")
+        );
+    }
+
+    #[test]
     fn narrow_source_status_keeps_progress_dirty_filename_pending_key_and_position() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("long-exploration-source-name.txt");
@@ -676,6 +731,12 @@ mod tests {
             "{status:?}"
         );
         assert_eq!(status.matches('%').count(), 1);
+
+        keys(&mut workspace, ":coverage status\n");
+        assert_eq!(
+            workspace.take_feedback(),
+            "Exploration: Seen 8/9 changed rows · 2/2 files visited"
+        );
     }
 
     #[test]

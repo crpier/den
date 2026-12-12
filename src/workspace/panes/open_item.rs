@@ -195,9 +195,11 @@ impl Workspace {
         replaced: DocumentId,
     ) -> Option<DocumentId> {
         self.panes
+            .tabs
+            .window(window)?
+            .memory
             .alternate
-            .get(&window)
-            .copied()
+            .map(|alternate| alternate.document)
             .filter(|&id| id != replaced && recent.contains(&id) && self.reusable_item(id).is_ok())
     }
 
@@ -221,9 +223,9 @@ impl Workspace {
     pub(super) fn retire_unplaced_item(&mut self, id: DocumentId) {
         if self.resident_item_placement(id) == Placement::ExistingWindowOnly
             && id != self.active_document_id()
-            && !self.panes.views.values().any(|view| view.document == id)
+            && self.panes.tabs.parked_view_for(id).is_none()
         {
-            self.panes.recent.retain(|&other| other != id);
+            self.panes.tabs.layout.recent.retain(|&other| other != id);
             self.drop_parked_buffer(id);
         }
     }
