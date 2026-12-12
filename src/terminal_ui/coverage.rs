@@ -1,5 +1,6 @@
 use ratatui::{
     Frame,
+    buffer::Buffer,
     layout::Rect,
     style::Style,
     text::Line,
@@ -10,8 +11,35 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::{Theme, clear_overlay, paint_input, safe_text};
 use crate::{
     editing::columns::{cell_width, display_width},
-    workspace::Workspace,
+    workspace::{Picker, Workspace, coverage::FileCoverage},
 };
+
+pub(super) fn shade_line_number(
+    buffer: &mut Buffer,
+    cells: Rect,
+    coverage: Option<(&FileCoverage, usize)>,
+    current: bool,
+    theme: &Theme,
+) {
+    let Some((file, ordinal)) = coverage else {
+        return;
+    };
+    let palette = theme.exploration;
+    let background = if file.seen(ordinal) {
+        palette.explored_background
+    } else {
+        palette.unexplored_background
+    };
+    let foreground = if current {
+        palette.current_line_number
+    } else {
+        palette.line_number
+    };
+    buffer.set_style(
+        cells,
+        Style::default().bg(background.into()).fg(foreground.into()),
+    );
+}
 
 pub(super) fn status(
     workspace: &Workspace,
@@ -33,46 +61,63 @@ pub(super) fn paint(
     workspace: &mut Workspace,
     theme: &Theme,
 ) -> Option<Rect> {
-    let menu = workspace.exploration_menu()?;
-    if area.is_empty() {
-        return Some(area);
-    }
+    let title;
+    let (input, detail, rows, keys, extra_keys);
     let width = area.width.min(78);
-    if let Some((target, choices)) = menu.confirmation() {
-        let (rect, visible) =
-            paint_confirmation(frame, area, width, theme, menu.title(), target, choices);
-        workspace.set_exploration_confirmation_visible(visible);
-        return Some(rect);
-    }
-    let input = menu.input();
-    let detail = menu.detail();
     let bordered = width >= 12 && area.height >= 5;
     let border_cells = u16::from(bordered) * 2;
-    let (keys, extra_keys) = menu.hints(width - border_cells);
-    let input_rows = u16::from(input.is_some());
+    if workspace.picker().is_some_and(Picker::is_exploration) {
+        let picker = workspace.picker_mut()?;
+        if area.is_empty() {
+            picker.layout_results(0);
+            return Some(area);
+        }
+        title = picker.title();
+        input = picker.query_view();
+        detail = picker.status();
+        rows = picker.len().min(14) as u16;
+        (keys, extra_keys) = picker.exploration_hints(width - border_cells)?;
+    } else {
+        let dialog = workspace.exploration_dialog()?;
+        if area.is_empty() {
+            workspace.set_exploration_confirmation_visible(false);
+            return Some(area);
+        }
+        title = dialog.title();
+        if let Some((target, choices)) = dialog.confirmation() {
+            let (rect, visible) =
+                paint_confirmation(frame, area, width, theme, title, target, choices);
+            workspace.set_exploration_confirmation_visible(visible);
+            return Some(rect);
+        }
+        input = dialog.input()?;
+        detail = dialog.detail();
+        rows = 0;
+        keys = "Enter Start   Ctrl-c Close".into();
+        extra_keys = None;
+    }
     let detail_rows = u16::from(detail.is_some());
-    let rows = menu.count().min(14) as u16;
     let height = area
         .height
-        .min(border_cells + input_rows + detail_rows + rows + 1 + u16::from(extra_keys.is_some()));
+        .min(border_cells + 1 + detail_rows + rows + 1 + u16::from(extra_keys.is_some()));
     let (rect, content) = panel(
         frame,
         area,
         (width, height),
         theme,
-        bordered.then(|| menu.title()),
+        bordered.then_some(title),
     );
-    let mut y = content.y;
-    if let Some(input) = input {
-        let cursor = paint_input(
-            frame.buffer_mut(),
-            Rect::new(content.x, y, content.width, 1),
-            input,
-            theme,
-        );
-        frame.set_cursor_position(cursor);
-        y += 1;
-    }
+    let cursor = paint_input(
+        frame.buffer_mut(),
+        Rect {
+            height: 1,
+            ..content
+        },
+        input,
+        theme,
+    );
+    frame.set_cursor_position(cursor);
+    let mut y = content.y + 1;
     if let Some(detail) = detail
         && y < content.bottom()
     {
@@ -88,26 +133,30 @@ pub(super) fn paint(
     let remaining = content.bottom() - y;
     let available_hints = remaining.saturating_sub(u16::from(rows > 0));
     let hint_rows = available_hints.min(1 + u16::from(extra_keys.is_some()));
-    let visible = usize::from(remaining.saturating_sub(hint_rows));
-    let start = menu.selected().saturating_sub(visible.saturating_sub(1));
-    for i in start..start + visible {
-        let Some(row) = menu.row(i) else { break };
-        let style = if i == menu.selected() {
-            Style::default().bg(theme.picker_selection.into()).bold()
-        } else {
-            Style::default()
-        };
-        frame
-            .buffer_mut()
-            .set_style(Rect::new(content.x, y, content.width, 1), style);
-        frame.buffer_mut().set_stringn(
-            content.x,
-            y,
-            safe_text(row),
-            usize::from(content.width),
-            style,
-        );
-        y += 1;
+    if let Some(picker) = workspace
+        .picker_mut()
+        .filter(|picker| picker.is_exploration())
+    {
+        let capacity = usize::from(remaining.saturating_sub(hint_rows));
+        for i in picker.layout_results(capacity) {
+            let Some(row) = picker.label(i) else { break };
+            let style = if i == picker.selection() {
+                Style::default().bg(theme.picker_selection.into()).bold()
+            } else {
+                Style::default()
+            };
+            frame
+                .buffer_mut()
+                .set_style(Rect::new(content.x, y, content.width, 1), style);
+            frame.buffer_mut().set_stringn(
+                content.x,
+                y,
+                safe_text(row),
+                usize::from(content.width),
+                style,
+            );
+            y += 1;
+        }
     }
     let style = Style::default().fg(theme.overlay_muted.into());
     if hint_rows > 0 {
@@ -247,7 +296,7 @@ fn wrap_target(target: &str, width: usize, height: usize) -> Option<Vec<&str>> {
 mod tests {
     use std::{fs, path::Path, process::Command, time::Instant};
 
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
 
     use crate::{
         document::Document,
@@ -257,14 +306,16 @@ mod tests {
 
     use super::*;
 
-    fn draw(workspace: &mut Workspace, width: u16, height: u16) -> Vec<String> {
+    fn draw_buffer(workspace: &mut Workspace, width: u16, height: u16) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| crate::terminal_ui::render(frame, workspace))
             .unwrap();
-        terminal
-            .backend()
-            .buffer()
+        terminal.backend().buffer().clone()
+    }
+
+    fn draw(workspace: &mut Workspace, width: u16, height: u16) -> Vec<String> {
+        draw_buffer(workspace, width, height)
             .content
             .chunks(usize::from(width))
             .map(|row| row.iter().map(|cell| cell.symbol()).collect())
@@ -281,6 +332,154 @@ mod tests {
                 })
             })
             .last()
+    }
+
+    #[test]
+    fn source_number_shading_is_opt_in_and_limited_to_the_active_exploration() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("scope.txt");
+        fs::write(&path, "zero\none").unwrap();
+        let mut workspace = Workspace::open(&path).unwrap();
+        keys(&mut workspace, ":coverage\nV xv\x1b");
+        let before = draw_buffer(&mut workspace, 26, 8);
+        assert_eq!(
+            before[(0, 0)].fg,
+            Theme::MACCHIATO.current_line_number.into()
+        );
+        assert_eq!(before[(0, 1)].fg, Theme::MACCHIATO.line_number.into());
+        for row in 0..2 {
+            assert_eq!(before[(0, row)].bg, Theme::MACCHIATO.background.into());
+        }
+
+        keys(&mut workspace, " x");
+        assert!(
+            workspace
+                .prefix_suggestions(workspace.prefix_deadline().unwrap())
+                .iter()
+                .any(|hint| hint.starts_with("Space xs "))
+        );
+        keys(&mut workspace, "s");
+        assert!(workspace.take_feedback().is_empty());
+        keys(&mut workspace, "V");
+        let shown = draw_buffer(&mut workspace, 26, 8);
+        assert_eq!(shown[(0, 0)].fg, Color::Rgb(0xe2, 0xe5, 0xfc));
+        assert_eq!(shown[(0, 1)].fg, Color::Rgb(0xa3, 0xa9, 0xc1));
+        assert_eq!(shown[(0, 0)].bg, Color::Rgb(0x29, 0x3c, 0x40));
+        assert_eq!(shown[(0, 1)].bg, Color::Rgb(0x63, 0x48, 0x32));
+        for row in 0..2 {
+            assert_eq!(shown[(0, row)].symbol(), before[(0, row)].symbol());
+            assert_eq!(shown[(0, row)].modifier, before[(0, row)].modifier);
+            assert_eq!(shown[(1, row)], before[(1, row)]);
+        }
+        assert_eq!(shown[(2, 0)].symbol(), "z");
+        assert_eq!(shown[(2, 0)].bg, Theme::MACCHIATO.selection.into());
+
+        keys(&mut workspace, "\x1b xp");
+        workspace.take_feedback();
+        let paused = draw_buffer(&mut workspace, 26, 8);
+        assert_eq!(&paused.content[..52], &before.content[..52]);
+        keys(&mut workspace, " xp");
+        workspace.take_feedback();
+        let resumed = draw_buffer(&mut workspace, 26, 8);
+        assert_eq!(resumed[(0, 0)], shown[(0, 0)]);
+        assert_eq!(resumed[(0, 1)], shown[(0, 1)]);
+        let outside = root.path().join("outside.txt");
+        fs::write(&outside, "quartz\nstay").unwrap();
+        draw_buffer(&mut workspace, 64, 8);
+        let Some(Effect::Open(open)) =
+            keys(&mut workspace, &format!(":vsplit {}\n", outside.display()))
+        else {
+            panic!("expected a split with an out-of-scope file");
+        };
+        workspace.finish_open(open.read(None));
+        workspace.take_feedback();
+        let split = draw_buffer(&mut workspace, 64, 8);
+        let quartz = split
+            .content
+            .iter()
+            .position(|cell| cell.symbol() == "q")
+            .unwrap();
+        let y = (quartz / 64) as u16;
+        let x = (quartz % 64) as u16 - 2;
+        assert_eq!(split[(0, y)].bg, shown[(0, 0)].bg);
+        assert_eq!(
+            split[(x, y)].fg,
+            Theme::MACCHIATO.current_line_number.into()
+        );
+        assert_eq!(split[(x, y + 1)].fg, Theme::MACCHIATO.line_number.into());
+        for row in y..y + 2 {
+            assert_eq!(split[(x, row)].bg, Theme::MACCHIATO.background.into());
+        }
+
+        keys(&mut workspace, ":coverage show\n");
+        assert!(workspace.take_feedback().is_empty());
+        let hidden = draw_buffer(&mut workspace, 64, 8);
+        assert_eq!(hidden[(0, y)], before[(0, 0)]);
+        assert_eq!(hidden[(x, y)], split[(x, y)]);
+        assert_eq!(hidden[(x, y + 1)], split[(x, y + 1)]);
+    }
+
+    #[test]
+    fn wrapped_source_shading_connects_numbered_rows_and_continuations() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("scope.md");
+        fs::write(&path, "abcdefghijklmnopqrstuvwx\nunvisited").unwrap();
+        let mut workspace = Workspace::open(&path).unwrap();
+        keys(&mut workspace, ":coverage\nV xv\x1b xs");
+        let buffer = draw_buffer(&mut workspace, 12, 8);
+        let theme = Theme::MACCHIATO;
+        for (row, label, first_letter) in
+            [(0, "1", "a"), (1, " ", "k"), (2, " ", "u"), (3, "1", "u")]
+        {
+            let background = if row < 3 {
+                theme.exploration.explored_background
+            } else {
+                theme.exploration.unexplored_background
+            };
+            assert_eq!(buffer[(0, row)].symbol(), label);
+            assert_eq!(buffer[(0, row)].bg, background.into());
+            assert_eq!(buffer[(1, row)].symbol(), " ");
+            assert_eq!(buffer[(1, row)].bg, theme.background.into());
+            assert_eq!(buffer[(2, row)].symbol(), first_letter);
+        }
+    }
+
+    #[tokio::test]
+    async fn source_shading_includes_number_padding_but_excludes_git_signs() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("scope.txt");
+        git(root.path(), &["init", "-q"]);
+        for (line_count, sign_x) in [(2, 1), (12, 2)] {
+            let tail = "\none".repeat(line_count - 1);
+            fs::write(&path, format!("before{tail}")).unwrap();
+            git(root.path(), &["add", "--", "scope.txt"]);
+            fs::write(&path, format!("after{tail}")).unwrap();
+            let mut workspace = Workspace::open(&path).unwrap();
+            let refresh = workspace
+                .git_refresh(workspace.git_snapshot().unwrap())
+                .unwrap();
+            workspace.finish_git_refresh(refresh.run().await);
+            keys(&mut workspace, ":coverage\nV xv\x1b");
+            let before = draw_buffer(&mut workspace, 26, 8);
+            assert_eq!(before[(sign_x, 0)].symbol(), "┃");
+            assert_eq!(before[(sign_x, 0)].fg, Theme::MACCHIATO.git.changed.into());
+            keys(&mut workspace, " xs");
+            let shown = draw_buffer(&mut workspace, 26, 8);
+            assert_eq!(shown[(sign_x, 0)], before[(sign_x, 0)]);
+            assert_eq!(shown[(sign_x + 1, 0)], before[(sign_x + 1, 0)]);
+            assert_eq!(shown[(sign_x, 1)], before[(sign_x, 1)]);
+            assert_eq!(shown[(0, 0)].symbol(), "1");
+            let palette = Theme::MACCHIATO.exploration;
+            for x in 0..sign_x {
+                assert_eq!(shown[(x, 0)].symbol(), before[(x, 0)].symbol());
+                assert_eq!(shown[(x, 0)].fg, palette.current_line_number.into());
+                assert_eq!(shown[(x, 0)].bg, palette.explored_background.into());
+                assert_eq!(shown[(x, 0)].modifier, before[(x, 0)].modifier);
+                assert_eq!(shown[(x, 1)].symbol(), before[(x, 1)].symbol());
+                assert_eq!(shown[(x, 1)].fg, palette.line_number.into());
+                assert_eq!(shown[(x, 1)].bg, palette.unexplored_background.into());
+            }
+        }
     }
 
     #[test]

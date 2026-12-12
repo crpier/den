@@ -5,6 +5,7 @@ mod config;
 mod coverage_store;
 mod embedded_terminal;
 mod file_position_store;
+mod image_attachment;
 mod jump_store;
 mod lsp_runtime;
 mod pi_runtime;
@@ -430,6 +431,8 @@ async fn run() -> io::Result<()> {
     let (check_tx, mut check_rx) = mpsc::channel(1);
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let (clipboard_tx, mut clipboard_rx) = mpsc::channel(1);
+    let (image_tx, mut image_rx) =
+        mpsc::channel::<(u64, io::Result<image_attachment::LoadedImage>)>(1);
     let (health_tx, mut health_rx) = mpsc::channel(1);
     let mut health_running = false;
     let mut queued_health: Option<(u64, Option<String>)> = None;
@@ -450,6 +453,9 @@ async fn run() -> io::Result<()> {
     let mut lsp = LspRuntime::new();
     let (markdown_tx, mut markdown_rx) = mpsc::channel(1);
     let mut markdown_running = false;
+    let (pi_history_tx, mut pi_history_rx) = mpsc::channel(1);
+    let mut pi_history_running = false;
+    let mut queued_pi_history = None;
     let (syntax_tx, mut syntax_rx) = mpsc::channel(1);
     let mut syntax = Syntax::default();
     let mut syntax_cancel = None;
@@ -502,9 +508,6 @@ async fn run() -> io::Result<()> {
                 let tx = explorer_tx.clone();
                 tokio::spawn(async move { let _ = tx.send(request.run().await).await; });
             }
-            if let Some(tip) = workspace.take_shortcut_tip() {
-                session.show_toast(tip, Duration::from_secs(4));
-            }
             let progress = lsp.before_draw(&mut workspace);
             workspace.resume_diagnostic_display();
             let before_sizes = workspace.terminal_sizes().clone();
@@ -513,6 +516,13 @@ async fn run() -> io::Result<()> {
                 pi.request(request, &pi_tx, &mut workspace);
             }
             workspace.flush_pi_view();
+            if !pi_history_running
+                && let Some(request) = workspace.next_pi_history_page().or_else(|| queued_pi_history.take())
+            {
+                let tx = pi_history_tx.clone();
+                pi_history_running = true;
+                tokio::task::spawn_blocking(move || { let _ = tx.blocking_send(request.run()); });
+            }
             let mut markdown_deadline = None;
             if !markdown_running {
                 let (update, deadline) = workspace.next_markdown_update(Instant::now());
@@ -678,8 +688,13 @@ async fn run() -> io::Result<()> {
                 Some(reply) = explorer_rx.recv() => workspace.finish_explorer(reply),
                 Some(reply) = nest_rx.recv() => workspace.finish_nest(reply),
                 Some(update) = pi_rx.recv() => {
+                    let question = workspace.pi_question_input_sequence();
                     if let Some(request) = workspace.finish_pi(update) {
                         pi.request(request, &pi_tx, &mut workspace);
+                    }
+                    if question != workspace.pi_question_input_sequence() {
+                        draining_input = true;
+                        expected_fence = fence_picker_handoff();
                     }
                 },
                 Some(reply) = diff_rx.recv() => {
@@ -697,6 +712,16 @@ async fn run() -> io::Result<()> {
                 }
                 Some(observation) = reload_rx.recv() => workspace.finish_reload(observation),
                 Some(result) = clipboard_rx.recv() => workspace.finish_clipboard(result),
+                Some((id, result)) = image_rx.recv() => {
+                    match result {
+                        Ok(image) => {
+                            if workspace.finish_pi_image(id, Ok(image.image.clone())) {
+                                session.remember_image(&image.image, image.thumbnail, image.preview);
+                            }
+                        }
+                        Err(error) => { workspace.finish_pi_image(id, Err(error)); }
+                    }
+                }
                 Some((id, rows)) = health_rx.recv() => {
                     health_running = false;
                     workspace.finish_health(id, rows);
@@ -708,6 +733,12 @@ async fn run() -> io::Result<()> {
                         queued_search.push_back(request);
                     }
                 }
+                Some(reply) = pi_history_rx.recv() => {
+                    pi_history_running = false;
+                    if let Some(request) = workspace.finish_pi_history(reply) {
+                        pi.request(request, &pi_tx, &mut workspace);
+                    }
+                },
                 Some(result) = markdown_rx.recv() => {
                     markdown_running = false;
                     workspace.finish_markdown_update(result);
@@ -825,7 +856,8 @@ async fn run() -> io::Result<()> {
                                 || workspace.reviewing_git_stage() || reviewing_explorer
                                 || workspace.picker_opening() || workspace.command_opening()
                                 || workspace.diff_tree_loading();
-                            let quickfix_cancel = cancel && workspace.quickfix_cancel_needs_fence();
+                            let generated_cancel = cancel && (workspace.quickfix_cancel_needs_fence()
+                                || workspace.pi_queue_cancel_needs_fence());
                             if draining_input || deferred_choice.is_some() {
                                 if cancel {
                                     // Cancel is idempotent. It can replace a queued close
@@ -836,9 +868,11 @@ async fn run() -> io::Result<()> {
                                 continue;
                             }
                             session.dismiss_toast();
-                            if quickfix_cancel && !cancel_keeps_owner_until_fence {
-                                // Cancel a search while it still owns this key, before a
-                                // ready reply can move the caret. Drop the rest of the burst.
+                            if (generated_cancel && !cancel_keeps_owner_until_fence)
+                                || workspace.pi_action_needs_fence(input)
+                            {
+                                // Apply the key to its current owner/selection, before
+                                // a ready reply can change it. Drop the rest of the burst.
                                 draining_input = true;
                                 expected_fence = fence_picker_handoff();
                             } else if workspace.picker_accepts_synchronously(input)
@@ -887,9 +921,12 @@ async fn run() -> io::Result<()> {
                         spell.input();
                         let confirming = workspace.confirming_buffer_close();
                         let reviewing_explorer = workspace.reviewing_explorer();
+                        let question = workspace.pi_question_input_sequence();
                         let effect = workspace.handle(input);
                         let opened_close = !confirming && workspace.confirming_buffer_close();
-                        if opened_close || !reviewing_explorer && workspace.reviewing_explorer() {
+                        if opened_close || !reviewing_explorer && workspace.reviewing_explorer()
+                            || question != workspace.pi_question_input_sequence()
+                        {
                             if opened_close {
                                 workspace.set_close_warming_up(true);
                             }
@@ -957,6 +994,7 @@ async fn run() -> io::Result<()> {
                             }
                             Effect::Nest(request) => spawn_nest(request, nest_tx.clone()),
                             Effect::Pi(request) => pi.request(request, &pi_tx, &mut workspace),
+                            Effect::PiHistory(request) => queued_pi_history = Some(request),
                             Effect::GitDiff(request) => {
                                 if let Some(previous) = diff_task.take() { previous.abort(); }
                                 let tx = diff_tx.clone();
@@ -989,6 +1027,13 @@ async fn run() -> io::Result<()> {
                             }
                             Effect::ImageClipboard(png) => {
                                 workspace.finish_clipboard(session.copy_png_to_clipboard(&png).map(|()| None));
+                            }
+                            Effect::AttachImage(request) => {
+                                let tx = image_tx.clone();
+                                tokio::spawn(async move {
+                                    let result = image_attachment::load(request.source).await;
+                                    let _ = tx.send((request.id, result)).await;
+                                });
                             }
                             Effect::SaveRename(request) => {
                                 let tx = rename_tx.clone();

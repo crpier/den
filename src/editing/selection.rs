@@ -45,6 +45,14 @@ impl Block {
     /// the returned column is the actual display column at the start of the range.
     pub fn row(&self, document: &Document, line: usize) -> (Range<usize>, usize) {
         let base = document.line_start(line);
+        if let Some(span) = document.annotation_on_line(line) {
+            return if self.covers_columns(0, 1) {
+                (span.range.clone(), 0)
+            } else {
+                let end = span.range.end;
+                (end..end, 1)
+            };
+        }
         let text = document.line(line);
         let right = if self.to_eol {
             usize::MAX
@@ -79,6 +87,9 @@ impl Block {
 }
 
 pub fn offset_column(document: &Document, at: usize) -> usize {
+    if let Some(span) = document.annotation_on_line(document.line_of(at)) {
+        return usize::from(at >= span.range.end);
+    }
     display_width(
         &document.slice(document.line_start(document.line_of(at))..at),
         0,
@@ -86,7 +97,7 @@ pub fn offset_column(document: &Document, at: usize) -> usize {
 }
 
 fn glyph_width(document: &Document, at: usize, column: usize) -> usize {
-    if at >= document.line_end(document.line_of(at)) {
+    if document.annotation_at(at).is_some() || at >= document.line_end(document.line_of(at)) {
         1
     } else {
         cell_width(&document.slice(at..document.next_grapheme(at)), column)

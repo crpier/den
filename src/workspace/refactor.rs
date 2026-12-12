@@ -2,8 +2,8 @@
 //!
 //! Mounted under `panes` so hidden-buffer mutation stays within pane internals.
 use super::{
-    Document, DocumentId, DocumentView, PaneId, ParkedDocument, Position, Workspace, normal_offset,
-    translate,
+    Document, DocumentId, DocumentView, PaneId, ParkedDocument, Position, Workspace,
+    buffers::Buffer, normal_offset, translate,
 };
 use crate::{
     document::Transaction,
@@ -12,7 +12,11 @@ use crate::{
         RefactorBase, RefactorFile, RefactorKind, RefactorPlan, RefactorRequest, RefactorResponse,
         RefactorResult, RefactorSource, Source, read_refactor_disk,
     },
-    workspace::{Effect, PromptView, prompt::PromptEditor},
+    workspace::{
+        Effect, PromptView,
+        modal_target::{EditSession, ModalTarget},
+        prompt::PromptEditor,
+    },
 };
 use std::{
     io,
@@ -187,6 +191,15 @@ impl RefactorCheck {
     }
 }
 
+impl RefactorState {
+    pub(in crate::workspace) fn rename_target_mut(&mut self) -> Option<&mut ModalTarget> {
+        let Phase::Naming { prompt, .. } = self.phase.as_mut()? else {
+            return None;
+        };
+        Some(&mut prompt.editor)
+    }
+}
+
 impl Workspace {
     pub(in crate::workspace) fn start_rename(&mut self) -> Option<Effect> {
         if !self.refactor.saving.is_empty() {
@@ -217,7 +230,7 @@ impl Workspace {
     }
 
     fn can_start_refactor(&mut self) -> bool {
-        if self.modal.mode() != Mode::Normal || self.prompt_limit.is_some() || self.repeating {
+        if self.modal.mode() != Mode::Normal || self.edit_state.repeating {
             return false;
         }
         if self
@@ -247,14 +260,7 @@ impl Workspace {
     }
 
     fn refactor_is_current(&self, origin: Origin) -> bool {
-        self.refactor_origin() == origin
-            && self.modal.mode() == Mode::Normal
-            && !self.is_terminal_buffer(self.active_document_id())
-            && !self.confirming_buffer_close()
-            && self.history_selection.is_none()
-            && self.prompt.is_none()
-            && self.picker.is_none()
-            && self.usage_report().is_none()
+        self.refactor_origin() == origin && self.editor_navigation_focused()
     }
 
     fn request_refactor(&mut self, origin: Origin, kind: RefactorKind) -> Option<Effect> {
@@ -345,13 +351,17 @@ impl Workspace {
             self.refactor.phase = Some(Phase::Naming { origin, prompt });
             return None;
         }
-        let (effect, _) = prompt.handle(input, &mut self.registers, &mut self.macros);
+        let (effect, _) = prompt.handle(
+            input,
+            &mut EditSession::new(
+                &mut self.registers,
+                &mut self.macro_slots,
+                &mut self.usage.delta,
+            ),
+        );
         self.message.clone_from(&prompt.editor.message);
-        self.absorb_usage(prompt.editor.take_usage_delta());
         self.refactor.phase = Some(Phase::Naming { origin, prompt });
-        // Modal text editing is local. Never route a workspace operation
-        // from this name input into the source buffer.
-        effect.filter(|effect| matches!(effect, Effect::Clipboard { copy: Some(_) }))
+        effect
     }
 
     fn handle_refactor_review(&mut self, mut review: Review, input: Input) -> Option<Effect> {
@@ -513,13 +523,13 @@ impl Workspace {
         }));
     }
 
-    fn refactor_target(&self, path: &Path) -> Option<(DocumentId, &Document, bool)> {
-        if self.document.path() == Some(path) {
-            return Some((self.active_document_id(), &self.document, self.saving));
+    fn refactor_target(&self, path: &Path) -> Option<(DocumentId, Buffer<'_>)> {
+        let active = self.active_buffer();
+        if active.document.path() == Some(path) {
+            return Some((self.active_document_id(), active));
         }
-        self.panes.documents.iter().find_map(|(&id, slot)| {
-            (slot.document.path() == Some(path)).then_some((id, &slot.document, slot.saving))
-        })
+        self.resident_buffers()
+            .find(|(_, buffer)| buffer.document.path() == Some(path))
     }
 
     fn refactor_target_is_current(&self, file: &RefactorFile) -> bool {
@@ -537,11 +547,10 @@ impl Workspace {
         revision: u64,
         disk: &Arc<Option<Vec<u8>>>,
     ) -> Option<DocumentId> {
-        let (id, document, saving) = self.refactor_target(path)?;
-        (!saving
-            && !self.is_reloading(id)
-            && document.revision() == revision
-            && Arc::ptr_eq(disk, &document.saved_disk()))
+        let (id, buffer) = self.refactor_target(path)?;
+        (!buffer.is_busy()
+            && buffer.document.revision() == revision
+            && Arc::ptr_eq(disk, &buffer.document.saved_disk()))
         .then_some(id)
     }
 
@@ -691,7 +700,7 @@ impl Workspace {
         if let (Some(position), Some(view)) = (parked_position, parked_view) {
             *position = Position::from(&view);
         } else {
-            self.call = None;
+            self.edit_state.call = None;
             self.completion = None;
         }
     }
@@ -745,6 +754,7 @@ fn preview_text(chars: impl Iterator<Item = char>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editing::Command;
     use std::fs;
 
     fn plan(workspace: &mut Workspace, path: &Path) -> RefactorResponse {
@@ -788,6 +798,8 @@ mod tests {
             assert!(workspace.handle(Input::Char(key)).is_none());
         }
         assert_eq!(workspace.prompt().unwrap().text, "old");
+        let input = workspace.focused_input();
+        assert_eq!((input.prompt_prefix, input.mode), (Some('R'), Mode::Insert));
         workspace.handle(Input::Control('u'));
         workspace.handle(Input::Paste("new".into()));
         let Some(Effect::Refactor(request)) = workspace.handle(Input::Enter) else {
@@ -802,6 +814,37 @@ mod tests {
         };
         assert!(matches!(request.kind, RefactorKind::QuickFix));
         assert_eq!(workspace.document.line(0), "old");
+    }
+
+    #[test]
+    fn rename_name_search_resumes_editing_without_touching_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.rs");
+        fs::write(&path, "old\n").unwrap();
+        let mut workspace = Workspace::open(&path).unwrap();
+        for input in "grn".chars().map(Input::Char).chain([
+            Input::Escape,
+            Input::Char('0'),
+            Input::Char('/'),
+            Input::Char('l'),
+        ]) {
+            assert!(workspace.handle(input).is_none());
+        }
+        let Some(Effect::Search(search)) = workspace.handle(Input::Enter) else {
+            panic!("expected a search of the name draft");
+        };
+        assert!(workspace.handle(Input::Char('x')).is_none());
+        assert_eq!(workspace.prompt().unwrap().text, "old");
+        let response = crate::workspace::SearchWorker::default().run(search);
+        assert!(workspace.finish_search(response).is_none());
+        assert_eq!(workspace.prompt().unwrap().cursor, 1);
+        assert!(workspace.handle(Input::Char('x')).is_none());
+        assert_eq!(workspace.prompt().unwrap().text, "od");
+        assert_eq!(workspace.document.line(0), "old");
+        let Some(Effect::Refactor(request)) = workspace.handle(Input::Enter) else {
+            panic!("expected rename request after editing the matched name");
+        };
+        assert!(matches!(request.kind, RefactorKind::Rename(name) if name == "od"));
     }
 
     #[test]
@@ -904,11 +947,63 @@ mod tests {
     }
 
     #[test]
-    fn rename_save_preflights_every_disk_then_saves_only_reviewed_snapshots() {
+    fn rename_preflight_rejects_a_parked_member_with_pending_io() {
+        for command in [
+            Command::Save,
+            Command::Reload {
+                discard_edits: true,
+            },
+        ] {
+            let (_dir, mut workspace, _, other) = applied_rename();
+            let first = workspace.active_document_id();
+            workspace.handle(Input::Down);
+            workspace.handle(Input::Enter);
+            let second = workspace.active_document_id();
+            assert_eq!(workspace.document.path(), Some(other.as_path()));
+            let pending = workspace
+                .execute(command)
+                .expect("start I/O on the second member");
+            workspace.switch_window_buffer(first);
+
+            reopen(&mut workspace);
+            for action in ['s', 'u'] {
+                assert!(workspace.handle(Input::Char(action)).is_none());
+                assert_eq!(workspace.message, "Save/reload pending: other.rs");
+                assert!(!workspace.buffer_by_id(first).unwrap().is_busy());
+                assert!(workspace.buffer_by_id(second).unwrap().is_busy());
+                assert!(workspace.refactor.saving.is_empty());
+            }
+            workspace.handle(Input::Escape);
+            match pending {
+                Effect::Save { request, .. } => workspace.finish_pane_save(
+                    second,
+                    workspace.active_pane(),
+                    request.write(),
+                    false,
+                ),
+                Effect::Reload(check) => workspace.finish_reload(check.read()),
+                _ => panic!("expected a save or reload"),
+            }
+            assert!(!workspace.buffer_by_id(second).unwrap().is_busy());
+        }
+    }
+
+    #[test]
+    fn rename_save_releases_buffers_after_focus_changes_and_preserves_newer_edits() {
         let (_dir, mut workspace, active, other) = applied_rename();
+        let first = workspace.active_document_id();
+        let second = workspace.refactor_target(&other).unwrap().0;
         let Some(Effect::SaveRename(save)) = workspace.handle(Input::Char('s')) else {
             panic!("expected group save");
         };
+        workspace.open_tab_for(second);
+        assert_eq!(workspace.active_document_id(), second);
+        for id in [first, second] {
+            assert!(workspace.buffer_by_id(id).unwrap().saving);
+        }
+        assert!(workspace.execute(Command::Save).is_none());
+        assert_eq!(workspace.message, "A save is already in progress");
+
         fs::write(&other, "outside\n").unwrap();
         workspace.finish_rename_save(save.write());
         assert!(workspace.message.contains("Disk changed; save refused"));
@@ -916,27 +1011,24 @@ mod tests {
         assert_eq!(fs::read_to_string(&active).unwrap(), "old\n");
         assert_eq!(fs::read_to_string(&other).unwrap(), "outside\n");
         assert!(!workspace.any_saving_buffers());
+
         fs::write(&other, "old\n").unwrap();
         reopen(&mut workspace);
         let Some(Effect::SaveRename(save)) = workspace.handle(Input::Char('s')) else {
             panic!("expected group save");
         };
         workspace.handle(Input::Char('x'));
+        workspace.switch_tab(true, None);
+        assert_eq!(workspace.active_document_id(), first);
         workspace.finish_rename_save(save.write());
         assert_eq!(fs::read_to_string(&active).unwrap(), "new\n");
         assert_eq!(fs::read_to_string(&other).unwrap(), "new\n");
-        assert_eq!(workspace.document.line(0), "ew");
-        assert!(workspace.document.is_dirty());
-        assert!(
-            !workspace
-                .panes
-                .documents
-                .values()
-                .next()
-                .unwrap()
-                .document
-                .is_dirty()
-        );
+        assert_eq!(workspace.document.line(0), "new");
+        assert!(!workspace.document.is_dirty());
+        let parked = workspace.document_by_id(second).unwrap();
+        assert_eq!(parked.line(0), "ew");
+        assert!(parked.is_dirty());
+        assert!(!workspace.any_saving_buffers());
         assert!(workspace.message.contains("newer edits"));
     }
 
@@ -958,7 +1050,8 @@ mod tests {
         );
         workspace.handle(Input::Char('u'));
         for path in [active, other] {
-            let (_, document, _) = workspace.refactor_target(&path).unwrap();
+            let (_, buffer) = workspace.refactor_target(&path).unwrap();
+            let document = buffer.document;
             assert!(document.is_dirty());
             assert_eq!(document.line(0), "old");
             assert_eq!(fs::read_to_string(path).unwrap(), "new\n");
@@ -982,7 +1075,15 @@ mod tests {
             assert!(workspace.handle(Input::Char(key)).is_none());
             assert!(workspace.message.contains("Changed since"));
             assert_eq!(workspace.document.line(0), "ew");
-            assert_eq!(workspace.refactor_target(&active).unwrap().1.line(0), "new");
+            assert_eq!(
+                workspace
+                    .refactor_target(&active)
+                    .unwrap()
+                    .1
+                    .document
+                    .line(0),
+                "new"
+            );
         }
         assert_eq!(fs::read_to_string(active).unwrap(), "old\n");
         assert_eq!(fs::read_to_string(other).unwrap(), "old\n");

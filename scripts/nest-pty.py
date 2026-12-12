@@ -202,22 +202,47 @@ def main():
                         editor.send(command)
                         editor.wait_for(marker, since)
 
+                    def attach(command, *, expected=None, draft=None):
+                        since = len(editor.output)
+                        editor.send(command)
+
+                        # Den can repaint the toast in separate cursor-addressed runs.
+                        toast = rb"Attached to(?: |\x1b\[\d+;\d+H)Nest #(\d+)(?=[ \x1b])"
+
+                        def attached():
+                            return re.search(toast, editor.output[since:])
+
+                        editor.wait_until(attached, "Nest attachment confirmation")
+                        session = int(attached()[1])
+                        if expected is not None:
+                            assert session == expected, (session, expected)
+                        if draft is not None:
+                            editor.wait_for(draft, since)
+                        return session
+
+                    def write_draft(text):
+                        run(b"\r", b"INSERT")
+                        # Paste in one input event so the PTY paints the full line at once.
+                        run(b"\x1b[200~" + text + b"\x1b[201~", text)
+                        run(b"\x03", b"NORMAL")
+
                     editor.wait_for(b"First file")
                     editor.send(b":tabnew\r")
                     run(f":vsplit {other}\r".encode(), b"Neighbor")
                     editor.send(b"\x1b[104;5u")  # Attach Nest in the left window.
                     run(b":nest\r", b"Nest sessions")
                     editor.send(b"\x1b")
-                    run(f":nestnew {project}\r".encode(), b"Nest #")
-                    first, = sessions()
+                    create = f":nestnew {project}\r".encode()
+                    first = attach(create)
+                    assert sessions() == [first]
                     editor.wait_for(b"Nest prompt")
-                    editor.send(b"\rparked-draft\x03")
-                    run(f":nestnew {project}\r".encode(), b"Nest #")
-                    second, = set(sessions()) - {first}
-                    editor.send(b"\rZZZ-OTHER\x03")
-                    run(f":nest {first}\r".encode(), b"parked-draft")
-                    run(f":nest {second}\r".encode(), b"ZZZ-OTHER")
-                    run(f":nest {first}\r".encode(), f"Nest #{first}".encode())
+                    write_draft(b"parked-draft")
+                    second = attach(create)
+                    assert second != first and set(sessions()) == {first, second}
+                    write_draft(b"ZZZ-OTHER")
+                    attach(f":nest {first}\r".encode(), expected=first, draft=b"parked-draft")
+                    attach(f":nest {second}\r".encode(), expected=second, draft=b"ZZZ-OTHER")
+                    attach(f":nest {first}\r".encode(), expected=first, draft=b"parked-draft")
                     run(b"\r", b"INSERT")
                     editor.send(b"\x7f" * len("parked-draft"))
                     run(b"Record one effect.\r\r- Keep the **result**.\x19", b"accepted")

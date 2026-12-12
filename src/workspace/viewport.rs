@@ -4,7 +4,7 @@ use crate::{document::Document, editing::columns::cell_width};
 
 use super::{DocumentId, DocumentView, PaneArea, scroll, wrap};
 
-fn gutter(document: &Document) -> u16 {
+pub(super) fn gutter(document: &Document) -> u16 {
     (document.line_count().ilog10() as u16 + 2).min(8)
 }
 
@@ -243,6 +243,10 @@ impl DocumentView {
 
     fn fit_horizontal(&mut self, document: &Document, width: usize) -> usize {
         let line = document.line_of(self.cursor);
+        if document.annotation_on_line(line).is_some() {
+            self.left_column = 0;
+            return 0;
+        }
         let text_column = self.text_cursor_column(document, line);
         let column = self.block_cursor_column().unwrap_or(text_column);
         let mut visible = column..column + 1;

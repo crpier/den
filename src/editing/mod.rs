@@ -158,6 +158,13 @@ pub(crate) const MAX_PATTERN_BYTES: usize = 4096;
 pub(crate) const MAX_REPLACEMENT_BYTES: usize = 4096;
 pub(crate) const REPLACEMENT_PASTE_HINT: &str = "Paste one grapheme";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PiJumpKind {
+    Prompt,
+    Reply,
+    Error,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     ToggleVisual(SelectionKind),
@@ -345,6 +352,7 @@ pub enum Command {
     ResumePicker,
     PickProjects,
     PickBookmarks,
+    PickRegisters,
     BookmarkCurrent,
     OpenTerminal,
     HideTerminal,
@@ -383,6 +391,11 @@ pub enum Command {
         last: bool,
     },
     TodoJump {
+        backward: bool,
+        count: usize,
+    },
+    PiJump {
+        kind: PiJumpKind,
         backward: bool,
         count: usize,
     },
@@ -587,9 +600,6 @@ impl Modal {
             && !self.has_usage_prefix()
     }
 
-    pub(crate) fn prompt_count(&self) -> usize {
-        self.search_count
-    }
     /// Whether an operator needs a motion or `r` needs a replacement character.
     /// Prompt editors share the normal `s` prefix, but Keymaps belongs to
     /// the outer workspace rather than to the temporary text editor.
@@ -818,6 +828,7 @@ impl Modal {
             "noh" | "nohlsearch" => ClearSearchHighlight,
             "files" => PickGitFiles { query: "" },
             "buffers" => PickDocuments,
+            "registers" | "reg" => PickRegisters,
             "project" => ProjectRoot(None),
             "project!" => AutoProjectRoot,
             "nearback" => NearbyBack,
@@ -1069,6 +1080,9 @@ impl Modal {
                 (PickerPrefix::Search, K::Char('r')) if self.mode == Mode::Normal => {
                     Some(ResumePicker)
                 }
+                (PickerPrefix::Search, K::Char('"')) if self.mode == Mode::Normal => {
+                    Some(PickRegisters)
+                }
                 (PickerPrefix::Search, K::Char('o')) if self.mode == Mode::Normal => {
                     Some(PickRecentFiles)
                 }
@@ -1124,6 +1138,7 @@ impl Modal {
                         'v' | 'u' => CoverageCommand::Mark(key == 'v'),
                         'x' if self.mode == Mode::Normal => CoverageCommand::Menu,
                         'f' if self.mode == Mode::Normal => CoverageCommand::Files,
+                        's' if self.mode == Mode::Normal => CoverageCommand::ToggleShading,
                         'p' if self.mode == Mode::Normal => CoverageCommand::Pause,
                         'e' if self.mode == Mode::Normal => CoverageCommand::Exclude,
                         'r' if self.mode == Mode::Normal => CoverageCommand::Refresh,
@@ -1153,11 +1168,27 @@ impl Modal {
                     let action = match key {
                         'p' => Open(None),
                         'i' => Prompt,
+                        '/' => Commands,
                         't' => Tools,
+                        'T' => ToggleThinking,
+                        'f' => Find,
                         'm' => Model,
+                        'M' => CycleModel,
+                        'h' => Thinking,
+                        'H' => CycleThinking,
+                        'n' => New,
+                        'N' => Rename,
                         's' => Sessions,
+                        'S' => SessionInfo,
+                        'q' => Question,
+                        'u' => Queue,
                         'a' => Abort,
                         'c' => Close,
+                        'C' => Compact(String::new()),
+                        'z' => Stash,
+                        'v' => PasteImage,
+                        'o' => ChooseImage,
+                        'B' => History(panes::PiHistoryAction::Open),
                         _ => return None,
                     };
                     Some(Pane(PaneCommand::Pi(action)))
@@ -1536,6 +1567,15 @@ impl Modal {
                     count,
                 }),
                 K::Char('t') => Some(TodoJump { backward, count }),
+                K::Char(key @ ('p' | 'a' | 'e')) => Some(PiJump {
+                    kind: match key {
+                        'p' => PiJumpKind::Prompt,
+                        'a' => PiJumpKind::Reply,
+                        _ => PiJumpKind::Error,
+                    },
+                    backward,
+                    count,
+                }),
                 K::Char(key @ ('[' | ']')) if (key == '[') == backward => Some(HeadingJump {
                     backward,
                     count,

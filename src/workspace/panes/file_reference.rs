@@ -3,13 +3,12 @@ use super::{Effect, OpenIntent, Path, PathBuf, Workspace};
 use crate::document::{is_web_url, rendered_markdown::Source};
 use url::Url;
 
-const MAX_REFERENCE_LINE: usize = 16 * 1024;
+pub(super) const MAX_REFERENCE_LINE: usize = 16 * 1024;
 
 impl Workspace {
     pub(in crate::workspace) fn file_reference_available(&self) -> bool {
         let id = self.active_document_id();
-        self.prompt_limit.is_none()
-            && !self.is_terminal_buffer(id)
+        !self.is_terminal_buffer(id)
             && !self.is_explorer(id)
             && (self.document.read_only_reason().is_none()
                 || self.document.rendered_markdown().is_some()
@@ -27,24 +26,21 @@ impl Workspace {
         if count > 1 {
             return self.reject_file_reference("File references do not take a count");
         }
-        if let Some(target) = self
-            .document
-            .rendered_markdown()
-            .and_then(|rendered| rendered.link_at(self.view.cursor))
-        {
-            if let Some(fragment) = target.strip_prefix('#') {
-                let Some(offset) = self
-                    .document
-                    .rendered_markdown()
-                    .and_then(|reader| reader.anchor(fragment))
-                else {
-                    return self.reject_file_reference("No matching Markdown anchor");
-                };
-                let origin = self.current_location();
-                self.land_at(offset);
-                self.record_jump(origin);
-                return None;
-            }
+        let reader = self.document.rendered_markdown();
+        let link = reader.and_then(|rendered| rendered.link_at(self.view.cursor));
+        if let Some(fragment) = link.and_then(|target| target.strip_prefix('#')) {
+            let Some(offset) = reader.and_then(|reader| reader.anchor(fragment)) else {
+                return self.reject_file_reference("No matching Markdown anchor");
+            };
+            let origin = self.current_location();
+            self.land_at(offset);
+            self.record_jump(origin);
+            return None;
+        }
+        if self.document.is_pi() {
+            return self.follow_pi_file_reference(with_line);
+        }
+        if let Some(target) = link {
             return self.open_reference(target.to_owned(), None, with_line, true);
         }
         let row = self.cursor_line();
@@ -61,7 +57,7 @@ impl Workspace {
         self.open_reference(reference.name, reference.position, with_line, false)
     }
 
-    fn open_reference(
+    pub(super) fn open_reference(
         &mut self,
         name: String,
         position: Option<(usize, usize)>,
@@ -73,9 +69,16 @@ impl Workspace {
         }
         let reader = self.document.rendered_markdown();
         let web_base = self.document.web_snapshot_url();
+        let pi_generation = if self.document.is_pi() {
+            self.attached_pi_directory()
+                .map(|(generation, _)| generation)
+        } else {
+            None
+        };
         let mut intent = OpenIntent::FileReference {
             position,
             render: reader.is_some(),
+            pi_generation,
             origin: self.lookup_origin(),
         };
         let web_target = if is_web_url(&name) {
@@ -138,7 +141,7 @@ impl Workspace {
         self.request_local_open(path, fallback, None, intent)
     }
 
-    fn reject_file_reference(&mut self, reason: &str) -> Option<Effect> {
+    pub(super) fn reject_file_reference(&mut self, reason: &str) -> Option<Effect> {
         self.message = reason.into();
         self.panes.rejected_navigation = true;
         None
@@ -210,9 +213,9 @@ fn raw_github_url(url: Url) -> Url {
     .unwrap_or(url)
 }
 
-struct Reference {
-    name: String,
-    position: Option<(usize, usize)>, // zero-based line and display column
+pub(super) struct Reference {
+    pub(super) name: String,
+    pub(super) position: Option<(usize, usize)>, // zero-based line and display column
 }
 
 fn path_char(c: char) -> bool {
@@ -230,7 +233,11 @@ fn token_char(c: char) -> bool {
     path_char(c) || matches!(c, ':' | '\\' | ';' | '!')
 }
 
-fn reference_at(text: &str, cursor: usize, with_line: bool) -> Result<Reference, &'static str> {
+pub(super) fn reference_at(
+    text: &str,
+    cursor: usize,
+    with_line: bool,
+) -> Result<Reference, &'static str> {
     let mut chars = text.char_indices().peekable();
     while let Some((start, first)) = chars.find(|(_, c)| token_char(*c)) {
         let mut end = start + first.len_utf8();
@@ -257,7 +264,11 @@ fn reference_at(text: &str, cursor: usize, with_line: bool) -> Result<Reference,
     Err("No file reference on this line")
 }
 
-fn parse_reference(token: &str, after: &str, with_line: bool) -> Result<Reference, &'static str> {
+pub(super) fn parse_reference(
+    token: &str,
+    after: &str,
+    with_line: bool,
+) -> Result<Reference, &'static str> {
     if is_web_url(token) {
         let mut name = token.trim_end_matches(['.', ',', ';', '!']);
         for (opening, closing) in [('(', ')'), ('[', ']'), ('{', '}')] {

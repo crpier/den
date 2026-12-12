@@ -160,13 +160,38 @@ pub enum NestCommand {
 pub enum PiCommand {
     Open(Option<String>),
     Prompt,
+    Commands,
     Sessions,
+    SessionInfo,
     Name(String),
+    Rename,
+    New,
     Model,
+    CycleModel,
+    Thinking,
+    CycleThinking,
     Tools,
+    ToggleThinking,
+    Find,
+    Question,
+    Queue,
     Abort,
+    Compact(String),
     Close,
     Annotate,
+    Stash,
+    PasteImage,
+    ChooseImage,
+    AttachImage(PathBuf),
+    History(PiHistoryAction),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PiHistoryAction {
+    Open,
+    Older,
+    Newer,
+    Live,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -230,6 +255,7 @@ impl PaneCommand {
                     "quickfix" => CoverageCommand::Quickfix,
                     "previous" => CoverageCommand::Previous,
                     "status" => CoverageCommand::Status,
+                    "show" => CoverageCommand::ToggleShading,
                     "stop" => CoverageCommand::Stop,
                     "menu" => CoverageCommand::Menu,
                     "files" => CoverageCommand::Files,
@@ -272,13 +298,36 @@ impl PaneCommand {
                 )));
             }
             "piprompt" if arg.is_empty() => return Some(Self::Pi(PiCommand::Prompt)),
+            "picommands" if arg.is_empty() => return Some(Self::Pi(PiCommand::Commands)),
+            "piqueue" if arg.is_empty() => return Some(Self::Pi(PiCommand::Queue)),
+            "pihistory" => {
+                let action = match arg {
+                    "" => PiHistoryAction::Open,
+                    "older" => PiHistoryAction::Older,
+                    "newer" => PiHistoryAction::Newer,
+                    "live" => PiHistoryAction::Live,
+                    _ => return None,
+                };
+                return Some(Self::Pi(PiCommand::History(action)));
+            }
+            "pistash" if arg.is_empty() => return Some(Self::Pi(PiCommand::Stash)),
+            "pipaste" if arg.is_empty() => return Some(Self::Pi(PiCommand::PasteImage)),
+            "piattach" if arg.is_empty() => return Some(Self::Pi(PiCommand::ChooseImage)),
+            "piattach" => return Some(Self::Pi(PiCommand::AttachImage(arg.into()))),
             "pimodel" if arg.is_empty() => return Some(Self::Pi(PiCommand::Model)),
+            "pimodelnext" if arg.is_empty() => return Some(Self::Pi(PiCommand::CycleModel)),
+            "pithinking" if arg.is_empty() => return Some(Self::Pi(PiCommand::Thinking)),
+            "pithinkingnext" if arg.is_empty() => return Some(Self::Pi(PiCommand::CycleThinking)),
+            "pinew" if arg.is_empty() => return Some(Self::Pi(PiCommand::New)),
             "pitools" if arg.is_empty() => return Some(Self::Pi(PiCommand::Tools)),
+            "pithinkingview" if arg.is_empty() => return Some(Self::Pi(PiCommand::ToggleThinking)),
+            "pifind" if arg.is_empty() => return Some(Self::Pi(PiCommand::Find)),
             "pisessions" | "pisession" if arg.is_empty() => {
                 return Some(Self::Pi(PiCommand::Sessions));
             }
             "piname" => return Some(Self::Pi(PiCommand::Name(arg.into()))),
             "piabort" if arg.is_empty() => return Some(Self::Pi(PiCommand::Abort)),
+            "picompact" => return Some(Self::Pi(PiCommand::Compact(arg.into()))),
             "piclose" if arg.is_empty() => return Some(Self::Pi(PiCommand::Close)),
             "gitdiffrefresh" if arg.is_empty() => return Some(Self::RefreshDiffList),
             "diffbase" if arg.is_empty() => return Some(Self::DiffStage(DiffStage::Base)),

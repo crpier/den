@@ -3,7 +3,10 @@ use crate::{
     editing::Input,
     workspace::{
         Effect, Workspace,
-        coverage::{CoverageTick, Scope, diff::locate},
+        coverage::{
+            CoverageTick, Scope,
+            diff::{Visit, locate},
+        },
     },
 };
 use crop::Rope;
@@ -404,8 +407,9 @@ async fn review_activation_skips_binary_and_empty_files_and_resumes_without_move
     w.finish_coverage_diff_jump(request.run().await);
     assert_eq!(path(&w), settings);
     w.handle(Input::Char('j'));
-    let offset = viewer(&w).offset;
-    assert!(offset > 0);
+    assert!(viewer(&w).editable);
+    let cursor = w.view.cursor;
+    assert!(cursor > 0);
     w.handle(Input::Char('g'));
     w.handle(Input::Char('T'));
     assert_eq!(w.active_pane(), source);
@@ -413,7 +417,7 @@ async fn review_activation_skips_binary_and_empty_files_and_resumes_without_move
     assert!(w.next_coverage_open().is_none());
     assert_eq!(w.active_pane(), review);
     assert_eq!(path(&w), settings);
-    assert_eq!(viewer(&w).offset, offset);
+    assert_eq!(w.view.cursor, cursor);
     assert_eq!(w.tick_coverage(now), CoverageTick::Idle);
 
     w.exclude_coverage(settings);
@@ -458,7 +462,7 @@ async fn viewer_jumps_and_refreshes_in_its_original_comparison() {
     let mut w = Workspace::open(&a).unwrap();
     w.layout_panes(101, 19);
     let source = w.active_pane();
-    let request = w.show_review_diff(root.clone(), spec.clone(), Some((a.clone(), 1)));
+    let request = w.show_review_diff(root.clone(), spec.clone(), Some((a.clone(), Visit::Row(1))));
     assert!(w.diff_tree_loading());
     apply(&mut w, request).await;
     let review = w.active_pane();
@@ -466,7 +470,7 @@ async fn viewer_jumps_and_refreshes_in_its_original_comparison() {
     assert_eq!(path(&w), a);
     assert_eq!(viewer(&w).review_spec(), spec);
     assert_eq!(
-        (viewer(&w).hunk, viewer(&w).offset),
+        viewer(&w).snapshot_position(),
         locate(viewer(&w).hunks(), 1, false).unwrap()
     );
     assert!(!viewer(&w).editable);
@@ -480,7 +484,7 @@ async fn viewer_jumps_and_refreshes_in_its_original_comparison() {
     assert_eq!(path(&w), b);
     assert_eq!(added(viewer(&w).hunks()), ["feature b"]);
     w.handle(Input::Char('j'));
-    let offset = viewer(&w).offset;
+    let offset = viewer(&w).snapshot_position().1;
     assert!(offset > 0);
     fs::write(&b, "feature b v2\n").unwrap();
     commit(&root, "feature moves");
@@ -491,7 +495,7 @@ async fn viewer_jumps_and_refreshes_in_its_original_comparison() {
     assert_eq!(w.active_pane(), review);
     assert_eq!(viewer(&w).review_spec(), spec);
     assert_eq!(path(&w), b);
-    assert_eq!(viewer(&w).offset, offset);
+    assert_eq!(viewer(&w).snapshot_position().1, offset);
     assert_eq!(added(viewer(&w).hunks()), ["feature b v2"]);
 
     w.handle(Input::Char('g'));
@@ -501,6 +505,59 @@ async fn viewer_jumps_and_refreshes_in_its_original_comparison() {
     assert_eq!(w.active_pane(), review);
     assert_eq!(path(&w), b);
     assert_eq!(w.tab_count(), 2);
+}
+
+#[tokio::test]
+async fn unseen_removal_in_the_current_region_opens_its_reader_and_keeps_the_file_editable() {
+    let repo = repo();
+    let root = repo.path().canonicalize().unwrap();
+    let file = root.join("replacement");
+    fs::write(&file, "old text\n").unwrap();
+    commit(&root, "base");
+    fs::write(&file, "new text\n").unwrap();
+
+    let mut w = Workspace::new(crate::document::Document::from_text(""));
+    w.layout_panes(82, 16);
+    w.start_coverage(root, Scope::Diff(ReviewSpec::Unstaged), Vec::new());
+    scan_coverage(&mut w, Instant::now()).await;
+    open_coverage_review(&mut w).await;
+    let live = w.active_document_id();
+    assert_eq!(w.document.path(), Some(file.as_path()));
+    assert_eq!(w.coverage_target(false), Some((file.clone(), 0)));
+    w.handle(Input::Char(']'));
+    let Some(Effect::GitDiff(request)) = w.handle(Input::Char('u')) else {
+        panic!("expected a jump to the removed row, got {}", w.message);
+    };
+    w.finish_coverage_diff_jump(request.run().await);
+    assert_eq!(w.active_document_id(), live);
+    assert!(w.coverage_target(false).is_none());
+    assert_eq!(w.diff_text().unwrap().document.line(0), "old text");
+    for key in [
+        Input::Char(':'),
+        Input::Char('w'),
+        Input::Char('q'),
+        Input::Enter,
+    ] {
+        assert!(w.handle(key).is_none());
+    }
+    assert!(
+        w.diff_text().is_some(),
+        "rejected :wq must not dismiss the reader"
+    );
+    assert_eq!(w.document.snapshot().to_string(), "new text\n");
+
+    for key in "v2ly".chars() {
+        assert!(w.handle(Input::Char(key)).is_none());
+    }
+    assert_eq!(w.registers.get(None).unwrap().text(), "old");
+    for key in "gf".chars() {
+        assert!(w.handle(Input::Char(key)).is_none());
+    }
+    assert!(w.diff_text().is_none());
+    assert_eq!(w.active_document_id(), live);
+    w.handle(Input::Char('p'));
+    assert_eq!(w.document.snapshot().to_string(), "noldew text\n");
+    assert_eq!(fs::read_to_string(file).unwrap(), "new text\n");
 }
 
 #[tokio::test]
@@ -515,14 +572,215 @@ async fn unstaged_inspection_can_position_a_removed_row_without_editing() {
     w.handle(Input::Char('j'));
     w.handle(Input::Char('d'));
     w.handle(Input::Char('d'));
-    let request = w.show_review_diff(root, ReviewSpec::Unstaged, Some((file.clone(), 0)));
+    let request = w.show_review_diff(
+        root,
+        ReviewSpec::Unstaged,
+        Some((file.clone(), Visit::Row(0))),
+    );
     apply(&mut w, request).await;
-    assert!(!viewer(&w).editable);
-    assert!(viewer(&w).data.selected.as_ref().unwrap().live);
+    assert!(viewer(&w).editable);
+    assert_eq!(w.document.path(), Some(file.as_path()));
+    assert!(w.document.is_dirty());
     assert_eq!(removed(viewer(&w).hunks()), ["old second"]);
-    assert_eq!(viewer(&w).offset, 1 + viewer(&w).hunks()[0].before.len());
+    let reader = w.diff_text().unwrap();
+    let row = reader.cursor_line();
+    assert_eq!(row, viewer(&w).hunks()[0].before.len());
+    assert_eq!(
+        reader
+            .document
+            .slice(reader.document.line_start(row)..reader.document.line_end(row)),
+        "old second"
+    );
+    w.handle(Input::Escape);
+    assert!(w.diff_text().is_none());
+    w.handle(Input::Char('u'));
+    assert_eq!(
+        w.document.snapshot().to_string(),
+        "keep\nold first\nold second\n"
+    );
     assert_eq!(
         fs::read_to_string(file).unwrap(),
         "keep\nold first\nold second\n"
     );
+}
+
+#[tokio::test]
+async fn generated_text_clipboard_yank_flashes_only_the_original_focused_patch() {
+    let repo = repo();
+    let root = repo.path().canonicalize().unwrap();
+    let [a, b] = [root.join("a"), root.join("b")];
+    for file in [&a, &b] {
+        fs::write(file, "old text\n").unwrap();
+    }
+    commit(&root, "base");
+    fs::write(&a, "first patch\n").unwrap();
+    fs::write(&b, "second patch\n").unwrap();
+    git(&root, &["add", "--", "a", "b"]);
+
+    let mut w = Workspace::open(&a).unwrap();
+    w.layout_panes(82, 16);
+    let request = w.show_review_diff(root, ReviewSpec::Staged, Some((a, Visit::Row(1))));
+    apply(&mut w, request).await;
+    let copy = |w: &mut Workspace| {
+        assert!(w.handle(Input::Char(' ')).is_none());
+        assert!(w.handle(Input::Char('y')).is_none());
+        let Some(Effect::Clipboard { copy: Some(text) }) = w.handle(Input::Char('$')) else {
+            panic!("expected a clipboard copy: {}", w.message);
+        };
+        assert_eq!(text, "first patch");
+        assert!(w.diff_text().unwrap().yank_shape().is_none());
+    };
+
+    copy(&mut w);
+    w.finish_clipboard(Err(std::io::Error::other("copy failed")));
+    assert!(w.diff_text().unwrap().yank_shape().is_none());
+    assert!(w.registers.get(None).is_none());
+
+    copy(&mut w);
+    w.finish_clipboard(Ok(None));
+    let patch = w.diff_text().unwrap();
+    let row = patch.cursor_line();
+    let start = patch.document.line_start(row);
+    let shape = patch.yank_shape().expect("successful clipboard yank pulse");
+    assert!(shape.covers(row, start, 0, 1));
+    assert!(!shape.covers(row - 1, start - 1, 0, 1));
+    w.expire_yank(w.yank_deadline().unwrap());
+
+    copy(&mut w);
+    w.handle(Input::Control('h'));
+    assert!(w.diff_tree_focused());
+    w.finish_clipboard(Ok(None));
+    assert!(w.diff_text().unwrap().yank_shape().is_none());
+    w.handle(Input::Control('l'));
+    assert!(!w.diff_tree_focused());
+    assert!(w.diff_text().unwrap().yank_shape().is_none());
+
+    copy(&mut w);
+    let pane = w.active_pane();
+    let document = w.active_document_id();
+    w.handle(Input::Char(']'));
+    let request = w.handle(Input::Char('f'));
+    apply(&mut w, request).await;
+    assert_eq!(path(&w), b);
+    assert_eq!(w.active_pane(), pane);
+    assert_eq!(w.active_document_id(), document);
+    assert_eq!(w.diff_text().unwrap().document.revision(), 0);
+    w.finish_clipboard(Ok(None));
+    assert!(w.diff_text().unwrap().yank_shape().is_none());
+}
+
+#[tokio::test]
+async fn staged_replacement_honors_explicit_split_without_reordering_patch_text() {
+    use crate::{terminal_ui, theme::Theme, workspace::SearchWorker};
+    use ratatui::{
+        Terminal,
+        backend::{Backend, TestBackend},
+        layout::Position,
+    };
+
+    let repo = repo();
+    let root = repo.path().canonicalize().unwrap();
+    let file = root.join("replacement");
+    fs::write(&file, "minus token first\nminus token second\n").unwrap();
+    commit(&root, "base");
+    fs::write(&file, "plus token first\nplus token second\n").unwrap();
+    git(&root, &["add", "--", "replacement"]);
+
+    let keys = |w: &mut Workspace, text: &str| {
+        for key in text.chars() {
+            assert!(w.handle(Input::Char(key)).is_none());
+        }
+    };
+    let theme = Theme::default();
+    let draw = |terminal: &mut Terminal<TestBackend>, w: &mut Workspace| {
+        terminal
+            .draw(|frame| terminal_ui::render_with_theme(frame, w, &theme))
+            .unwrap();
+        terminal.backend_mut().get_cursor_position().unwrap()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(120, 16)).unwrap();
+    let mut w = Workspace::open(&file).unwrap();
+    keys(&mut w, ":gitdiffall --staged --no-tree --side-by-side");
+    let request = w.handle(Input::Enter);
+    apply(&mut w, request).await;
+    assert!(!viewer(&w).editable);
+    assert!(!viewer(&w).snapshot_splits(16));
+
+    keys(&mut w, "gg");
+    let first = draw(&mut terminal, &mut w).y + 1;
+    for (offset, line) in [
+        "1 - minus token first",
+        "2 - minus token second",
+        "1 + plus token first",
+        "2 + plus token second",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (side, mut gap, foreground, background) = if offset < 2 {
+            (
+                0..59,
+                60..120,
+                theme.git.deleted,
+                theme.git.deleted_background,
+            )
+        } else {
+            (60..120, 0..59, theme.git.added, theme.git.added_background)
+        };
+        keys(&mut w, "j");
+        let y = first + offset as u16;
+        assert_eq!(
+            draw(&mut terminal, &mut w),
+            Position::new(side.start + 7, y)
+        );
+        let screen = terminal.backend().buffer();
+        assert_eq!(screen[(side.start + 5, y)].fg, foreground.into());
+        assert_eq!(screen[(side.end - 1, y)].bg, background.into());
+        let text: String = side.map(|x| screen[(x, y)].symbol()).collect();
+        assert_eq!(text.trim(), line);
+        assert!(gap.all(|x| screen[(x, y)].symbol() == "╱"));
+    }
+    keys(&mut w, "2k");
+    assert_eq!(draw(&mut terminal, &mut w), Position::new(7, first + 1));
+
+    let mut search = SearchWorker::default();
+    keys(&mut w, "gg");
+    for input in "/token".chars().map(Input::Char).chain([Input::Enter]) {
+        match w.handle(input) {
+            Some(Effect::Search(request)) => {
+                let mut next = Some(request);
+                while let Some(request) = next {
+                    next = w.finish_search(search.run(request));
+                }
+            }
+            None => {}
+            _ => panic!("expected only a local search"),
+        }
+    }
+    assert_eq!(draw(&mut terminal, &mut w), Position::new(13, first));
+    keys(&mut w, "2n");
+    let added = Position::new(72, first + 2);
+    assert_eq!(draw(&mut terminal, &mut w), added);
+    assert_eq!(
+        terminal.backend().buffer()[added].bg,
+        theme.search_match.into()
+    );
+    keys(&mut w, "l");
+    assert_eq!(
+        draw(&mut terminal, &mut w),
+        Position::new(added.x + 1, added.y)
+    );
+    keys(&mut w, "hN");
+    assert_eq!(draw(&mut terminal, &mut w), Position::new(13, first + 1));
+    keys(&mut w, "ggj4yy");
+    assert_eq!(
+        w.registers.get(None).unwrap().text(),
+        "minus token first\nminus token second\nplus token first\nplus token second\n"
+    );
+
+    let mut auto = Workspace::open(&file).unwrap();
+    keys(&mut auto, ":gitdiffall --staged --no-tree");
+    let request = auto.handle(Input::Enter);
+    apply(&mut auto, request).await;
+    assert!(!viewer(&auto).snapshot_splits(120));
 }

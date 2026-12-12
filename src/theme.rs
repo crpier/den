@@ -68,6 +68,7 @@ pub struct Theme {
     pub syntax: SyntaxTheme,
     pub virtual_text: VirtualTextTheme,
     pub git: GitTheme,
+    pub exploration: ExplorationTheme,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -139,6 +140,21 @@ pub struct GitTheme {
     pub added_inline: ThemeColor,
     pub changed_inline: ThemeColor,
     pub deleted_inline: ThemeColor,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExplorationTheme {
+    pub unexplored_background: ThemeColor,
+    pub explored_background: ThemeColor,
+    pub line_number: ThemeColor,
+    pub current_line_number: ThemeColor,
+}
+
+impl Default for ExplorationTheme {
+    fn default() -> Self {
+        Theme::MACCHIATO.exploration
+    }
 }
 
 impl Default for GitTheme {
@@ -261,6 +277,12 @@ impl Theme {
             added_inline: rgb(0x53675b),
             changed_inline: rgb(0x323a54),
             deleted_inline: rgb(0x6c4a5b),
+        },
+        exploration: ExplorationTheme {
+            unexplored_background: rgb(0x634832),
+            explored_background: rgb(0x293c40),
+            line_number: rgb(0xa3a9c1),
+            current_line_number: rgb(0xe2e5fc),
         },
         virtual_text: VirtualTextTheme {
             error_foreground: rgb(0xed8796),

@@ -1,74 +1,188 @@
 //! A bounded projection of native Pi message events, not a second history store.
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io,
+    sync::Arc,
 };
 
 use serde_json::Value;
 
 use super::{
     brief,
-    tools::{Display, Tool},
+    tools::{Display, Outcome, Tool, tool_id},
 };
-use crate::document::{
-    Document,
-    rendered_markdown::{PI_ASSISTANT_HEADING, PI_USER_HEADING, PiBlock, render_pi_sections},
-};
+mod projection;
+pub(in crate::workspace) use projection::{SavedDisplay, SavedLayout};
 
 const MAX_HISTORY: usize = 400 * 1024;
 const MAX_MESSAGE: usize = 64 * 1024;
-const MAX_BLOCKS: usize = 256;
+const MAX_ERROR: usize = 4096;
+pub(in crate::workspace) const MAX_BLOCKS: usize = 256;
 const MAX_TOOLS: usize = 16;
+// Saved entries can include a full round of tool calls, beyond the live cap.
+// Keys reserve distinct slots for calls, message metadata, and native thinking blocks.
+const STRIDE: u64 = 1024;
+const COMPACTION: u64 = MAX_BLOCKS as u64 + 1;
+const ERROR: u64 = COMPACTION + 1;
+const THINKING: u64 = ERROR + 1;
+const SUMMARY: u64 = THINKING + MAX_BLOCKS as u64;
 
 #[derive(Default)]
-pub(super) struct Transcript {
+pub(in crate::workspace) struct Transcript {
     history: VecDeque<Section>,
     bytes: usize,
     older_omitted: bool,
     history_unavailable: bool,
     event_omitted: bool,
-    live: BTreeMap<usize, Block>,
-    opening: String,
-    assistant_open: bool,
-    live_bytes: usize,
-    live_truncated: bool,
-    tools: BTreeMap<String, (u64, Tool)>,
+    live: Option<Section>,
+    tools: BTreeMap<String, RunningTool>,
     sequence: u64,
     tool_layout: u64,
     display: Display,
     overrides: HashSet<u64>,
+    thinking_expanded: bool,
+    thinking_overrides: HashSet<u64>,
+    compactions_expanded: HashSet<u64>,
     changed: bool,
 }
 
 struct Section {
-    text: String,
-    assistant_at: Option<u64>,
-    tools: Vec<Tool>,
-    stats: Option<String>,
     key: u64,
+    native_id: Option<Arc<str>>,
+    saved_position: Option<usize>,
+    timestamp: Option<u64>,
+    entry: Entry,
+    stats: Option<String>,
+}
+
+enum Entry {
+    Message(Message),
+    Result {
+        tool: Tool,
+        outcome: Outcome,
+        execution_only: bool,
+    },
+    Compaction(Compaction),
+    CompactionError(String),
+    Metrics,
+}
+
+#[derive(Default)]
+struct Message {
     user: bool,
+    blocks: BTreeMap<usize, Block>,
+    block_bytes: usize,
+    truncated: bool,
+    error: Option<String>,
+    calls: Vec<Call>,
 }
 
-impl Section {
-    fn len(&self) -> usize {
-        64 + self.text.len()
-            + self.tools.iter().map(Tool::len).sum::<usize>()
-            + self.stats.as_ref().map_or(0, String::len)
-    }
+struct Call {
+    key: u64,
+    tool: Tool,
 }
 
-type Rows<'a> = Vec<(Option<PiBlock>, Cow<'a, str>)>;
-
-fn text_row<'a>(rows: &mut Rows<'a>, block: Option<PiBlock>, text: &'a str) {
-    if !text.is_empty() {
-        rows.push((block, text.into()));
-    }
+struct RunningTool {
+    key: u64,
+    tool: Tool,
+    output: Option<Outcome>,
 }
 
+#[derive(PartialEq, Eq)]
 struct Block {
     thinking: bool,
     text: String,
+}
+
+struct Compaction {
+    summary: String,
+    truncated: bool,
+    before: Option<u64>,
+    after: Option<u64>,
+}
+
+impl Section {
+    fn new(entry: Entry, timestamp: Option<u64>) -> Self {
+        Self {
+            key: 0,
+            native_id: None,
+            saved_position: None,
+            timestamp,
+            entry,
+            stats: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        64 + self.native_id.as_ref().map_or(0, |id| id.len())
+            + self.stats.as_ref().map_or(0, String::len)
+            + match &self.entry {
+                Entry::Message(message) => {
+                    message.block_bytes
+                        + message.blocks.len() * 48
+                        + message.error.as_ref().map_or(0, String::len)
+                        + message
+                            .calls
+                            .iter()
+                            .map(|call| call.tool.len())
+                            .sum::<usize>()
+                }
+                Entry::Result { tool, outcome, .. } => tool.len() + outcome.len(),
+                Entry::Compaction(compaction) => compaction.summary.len(),
+                Entry::CompactionError(error) => error.len(),
+                Entry::Metrics => 0,
+            }
+    }
+
+    fn user(&self) -> bool {
+        matches!(&self.entry, Entry::Message(message) if message.user)
+    }
+
+    fn assistant_at(&self) -> Option<u64> {
+        match &self.entry {
+            Entry::Message(message) if !message.user => self.timestamp,
+            Entry::Metrics => self.timestamp,
+            _ => None,
+        }
+    }
+
+    fn calls(&self) -> &[Call] {
+        match &self.entry {
+            Entry::Message(message) => &message.calls,
+            _ => &[],
+        }
+    }
+
+    fn origin(&self) -> Option<Origin<'_>> {
+        match &self.entry {
+            Entry::Message(message) => Some(Origin::Message(message.user, self.timestamp?)),
+            Entry::Result { tool, .. } if !tool.id.is_empty() => Some(Origin::Tool(&tool.id)),
+            Entry::Compaction(compaction) => {
+                Some(Origin::Compaction(&compaction.summary, compaction.before))
+            }
+            _ => None,
+        }
+    }
+
+    fn set_call_keys(&mut self, mut lookup: impl FnMut(&str) -> Option<u64>) {
+        if let Entry::Message(message) = &mut self.entry {
+            for (index, call) in message.calls.iter_mut().enumerate() {
+                call.key = lookup(&call.tool.id).unwrap_or(self.key + index as u64 + 1);
+            }
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum Origin<'a> {
+    Message(bool, u64),
+    Tool(&'a str),
+    Compaction(&'a str, Option<u64>),
+}
+
+enum NativeSource {
+    Live,
+    Saved,
 }
 
 impl Transcript {
@@ -76,37 +190,142 @@ impl Transcript {
         std::mem::take(&mut self.changed)
     }
 
+    fn new_key(&mut self) -> u64 {
+        self.sequence += STRIDE;
+        self.sequence
+    }
+
     pub(super) fn load(&mut self, messages: &Value) -> io::Result<()> {
-        let messages = messages
-            .as_array()
-            .ok_or_else(|| io::Error::other("Pi returned no message list"))?;
-        let mut history = VecDeque::new();
-        let mut bytes = 0;
-        for section in messages.iter().rev().filter_map(section) {
-            bytes += section.len();
-            if bytes > MAX_HISTORY {
-                bytes -= section.len();
+        let messages = list(messages, "Pi returned no message list")?;
+        self.replace_history(
+            messages
+                .iter()
+                .rev()
+                .filter_map(|value| section(value, NativeSource::Live)),
+            Some(MAX_HISTORY),
+        );
+        Ok(())
+    }
+
+    /// Load a bounded, chronological slice of the saved active branch, including
+    /// any neighbouring entries needed to associate calls with their results.
+    pub(in crate::workspace) fn load_entries(
+        &mut self,
+        entries: impl IntoIterator<Item = io::Result<(usize, Value)>>,
+    ) -> io::Result<()> {
+        let mut sections = Vec::new();
+        for entry in entries {
+            let (position, entry) = entry?;
+            let section = match entry["type"].as_str() {
+                Some("message") => section(&entry["message"], NativeSource::Saved),
+                Some("compaction") => {
+                    let summary = entry["summary"].as_str().unwrap_or_default();
+                    let compaction = Compaction::with_summary(&entry, summary);
+                    Some(Section::new(Entry::Compaction(compaction), None))
+                }
+                _ => None,
+            };
+            if let Some(mut section) = section {
+                section.native_id = entry["id"].as_str().map(Arc::from);
+                section.saved_position = Some(position);
+                sections.push(section);
+            }
+        }
+        // The saved page reader bounds input independently. The live byte cap
+        // must not drop the oldest entries of an already selected page.
+        self.replace_history(sections.into_iter().rev(), None);
+        self.compactions_expanded
+            .extend(self.history.iter().filter_map(|section| {
+                matches!(section.entry, Entry::Compaction(_)).then_some(section.key + COMPACTION)
+            }));
+        Ok(())
+    }
+
+    fn replace_history(
+        &mut self,
+        newest_first: impl Iterator<Item = Section>,
+        byte_limit: Option<usize>,
+    ) {
+        let old = std::mem::take(&mut self.history);
+        let native: HashMap<_, _> = old
+            .iter()
+            .filter_map(|section| Some((section.native_id.as_deref()?, section)))
+            .collect();
+        let mut origins = HashMap::new();
+        for section in &old {
+            if let Some(origin) = section.origin() {
+                // A timestamp or tool ID is not a native entry ID. Do not match ambiguous origins.
+                origins
+                    .entry(origin)
+                    .and_modify(|previous| *previous = None)
+                    .or_insert(Some(section));
+            }
+        }
+        let mut used = HashSet::new();
+        self.bytes = 0;
+        self.older_omitted = false;
+        self.history_unavailable = false;
+        for mut section in newest_first {
+            let previous = section
+                .native_id
+                .as_deref()
+                .and_then(|id| native.get(id).copied())
+                .or_else(|| {
+                    origins
+                        .get(&section.origin()?)
+                        .copied()
+                        .flatten()
+                        .filter(|previous| {
+                            section.native_id.is_none() || previous.native_id.is_none()
+                        })
+                })
+                .filter(|previous| used.insert(previous.key));
+            section.key = previous.map_or_else(|| self.new_key(), |previous| previous.key);
+            if let Some(previous) = previous {
+                section.stats.clone_from(&previous.stats);
+                if section.native_id.is_none() {
+                    section.native_id.clone_from(&previous.native_id);
+                }
+                if let (Entry::Compaction(next), Entry::Compaction(was)) =
+                    (&mut section.entry, &previous.entry)
+                {
+                    next.after = next.after.or(was.after);
+                }
+            }
+            section.set_call_keys(|id| {
+                if id.is_empty() {
+                    return None;
+                }
+                previous
+                    .and_then(|section| section.calls().iter().find(|call| call.tool.id == id))
+                    .map(|call| call.key)
+                    .or_else(|| self.tools.get(id).map(|tool| tool.key))
+                    .or_else(|| {
+                        origins
+                            .get(&Origin::Tool(id))
+                            .copied()
+                            .flatten()
+                            .map(|section| section.key)
+                    })
+            });
+            let len = section.len();
+            if byte_limit.is_some_and(|max| self.bytes + len > max) {
                 self.older_omitted = true;
                 break;
             }
-            history.push_front(section);
+            self.bytes += len;
+            self.history.push_front(section);
         }
-        // Startup can include an extension-started turn. Its earlier events are
-        // already represented in the snapshot; subsequent events append normally.
-        for section in &mut history {
-            self.sequence += 32;
-            section.key = self.sequence;
+        if !old.is_empty() {
+            self.layout_changed();
         }
-        self.overrides.clear();
-        self.history = history;
-        self.bytes = bytes;
+        self.retain_folds();
         self.changed = true;
-        Ok(())
     }
 
     pub(super) fn restore_turns(&mut self, mut saved: HashMap<u64, String>) {
         for section in self.history.iter_mut().rev() {
-            if let Some(stats) = section.assistant_at.and_then(|at| saved.remove(&at))
+            if let Some(stats) = section.assistant_at().and_then(|at| saved.remove(&at))
                 && section.stats.as_ref() != Some(&stats)
             {
                 self.bytes += stats.len();
@@ -118,56 +337,115 @@ impl Transcript {
     }
 
     pub(super) fn turn_stats(&mut self, assistant_at: Option<u64>, stats: String) {
-        self.bytes += stats.len();
         if let Some(last) = self
             .history
             .back_mut()
-            .filter(|last| assistant_at.is_some() && last.assistant_at == assistant_at)
+            .filter(|last| assistant_at.is_some() && last.assistant_at() == assistant_at)
         {
+            self.bytes += stats.len();
             self.bytes -= last.stats.replace(stats).as_ref().map_or(0, String::len);
+            self.trim();
         } else {
-            self.sequence += 32;
-            self.bytes += 64;
-            self.history.push_back(Section {
-                text: String::new(),
-                assistant_at,
-                tools: Vec::new(),
-                stats: Some(stats),
-                key: self.sequence,
-                user: false,
-            });
+            let mut section = Section::new(Entry::Metrics, assistant_at);
+            section.stats = Some(stats);
+            self.push(section);
         }
-        self.trim();
         self.changed = true;
     }
 
+    fn push(&mut self, mut section: Section) {
+        if section.key == 0 {
+            section.key = self.new_key();
+        }
+        self.bytes += section.len();
+        self.history.push_back(section);
+        self.trim();
+    }
+
     fn trim(&mut self) {
+        let mut removed = false;
         while self.bytes > MAX_HISTORY {
-            let Some(removed) = self.history.pop_front() else {
+            let Some(section) = self.history.pop_front() else {
                 break;
             };
-            self.bytes -= removed.len();
+            self.bytes -= section.len();
             self.older_omitted = true;
+            removed = true;
         }
-        let first = self
-            .history
-            .front()
-            .map_or(self.sequence, |section| section.key);
-        self.overrides.retain(|&key| key >= first);
+        if removed {
+            self.retain_folds();
+        }
+    }
+
+    fn retain_folds(&mut self) {
+        if self.overrides.is_empty()
+            && self.thinking_overrides.is_empty()
+            && self.compactions_expanded.is_empty()
+        {
+            return;
+        }
+        let mut keys = HashSet::new();
+        for section in self.history.iter().chain(self.live.iter()) {
+            keys.insert(section.key);
+            keys.extend(section.calls().iter().map(|call| call.key));
+        }
+        keys.extend(self.tools.values().map(|running| running.key));
+        self.overrides.retain(|key| {
+            *key == SUMMARY
+                || keys.contains(key)
+                || keys.contains(&(key / STRIDE * STRIDE))
+                || key
+                    .checked_sub(SUMMARY)
+                    .is_some_and(|base| keys.contains(&base))
+        });
+        self.thinking_overrides
+            .retain(|key| keys.contains(&(key / STRIDE * STRIDE)));
+        self.compactions_expanded
+            .retain(|key| keys.contains(&(key - COMPACTION)));
     }
 
     pub(super) fn change_tools(&mut self, key: Option<u64>) {
         if let Some(key) = key {
-            let first = self.history.front().map_or(0, |section| section.key);
-            if (first..=self.sequence + MAX_TOOLS as u64).contains(&key)
-                && !self.overrides.remove(&key)
+            let slot = key % STRIDE;
+            let base = key - slot;
+            if slot == COMPACTION
+                && self.history.iter().any(|section| {
+                    section.key == base && matches!(section.entry, Entry::Compaction(_))
+                })
             {
-                self.overrides.insert(key);
+                toggle(&mut self.compactions_expanded, key);
+            } else if (THINKING..THINKING + MAX_BLOCKS as u64).contains(&slot)
+                && self
+                    .history
+                    .iter()
+                    .chain(self.live.iter())
+                    .any(|section| section.key == base)
+            {
+                toggle(&mut self.thinking_overrides, key);
+            } else if key == SUMMARY
+                || self.history.iter().any(|section| {
+                    section.key == key
+                        || section.key + SUMMARY == key
+                        || section.calls().iter().any(|call| call.key == key)
+                })
+                || self.tools.values().any(|tool| tool.key == key)
+            {
+                toggle(&mut self.overrides, key);
             }
         } else {
             self.display.cycle();
             self.overrides.clear();
         }
+        self.layout_changed();
+    }
+
+    pub(super) fn toggle_thinking(&mut self) {
+        self.thinking_expanded = !self.thinking_expanded;
+        self.thinking_overrides.clear();
+        self.layout_changed();
+    }
+
+    fn layout_changed(&mut self) {
         self.tool_layout = self.tool_layout.wrapping_add(1);
         self.changed = true;
     }
@@ -183,68 +461,217 @@ impl Transcript {
     }
 
     pub(super) fn settled(&mut self) {
-        self.clear_live();
-        self.tools.clear();
+        self.live = None;
+        // If Pi never reported a result, keep only the partial it actually exposed.
+        let mut unfinished: Vec<_> = std::mem::take(&mut self.tools).into_values().collect();
+        unfinished.sort_unstable_by_key(|tool| tool.key);
+        for RunningTool { key, tool, output } in unfinished {
+            let outcome = output.unwrap_or_else(|| Outcome::parse(&Value::Null, false, true, 0));
+            let mut section = Section::new(
+                Entry::Result {
+                    tool,
+                    outcome,
+                    execution_only: true,
+                },
+                None,
+            );
+            section.key = key;
+            self.push(section);
+        }
+        self.retain_folds();
         self.changed = true;
-    }
-
-    fn clear_live(&mut self) {
-        self.live.clear();
-        self.opening.clear();
-        self.assistant_open = false;
-        self.live_bytes = 0;
-        self.live_truncated = false;
     }
 
     pub(super) fn observe(&mut self, event: &Value) -> Option<String> {
         let message = &event["message"];
-        let assistant = message["role"] == "assistant";
         match event["type"].as_str() {
-            Some("message_start") if assistant => {
-                self.clear_live();
-                self.assistant_open = true;
-                let (body, truncated) = message_body(message, true);
-                self.opening = body;
-                self.live_truncated = truncated;
+            Some("message_start") if message["role"] == "assistant" => {
+                let mut live = section(message, NativeSource::Live)
+                    .unwrap_or_else(|| Section::new(Entry::Message(Message::default()), None));
+                live.key = self.new_key();
+                self.live = Some(live);
             }
             Some("message_update") => self.delta(&event["assistantMessageEvent"]),
             Some("message_end") => {
-                if assistant {
-                    self.clear_live();
-                }
-                if let Some(mut section) = section(message) {
-                    self.sequence += 32;
-                    section.key = self.sequence;
-                    self.bytes += section.len();
-                    self.history.push_back(section);
-                    self.trim();
-                }
+                self.record_message(message);
                 self.changed = true;
                 return message["errorMessage"].as_str().map(brief);
             }
-            Some("tool_execution_start") => {
-                if let Some(id) = event["toolCallId"].as_str().filter(|id| id.len() <= 256)
-                    && self.tools.len() < MAX_TOOLS
-                {
-                    self.sequence += 32;
-                    self.tools.insert(
-                        id.to_owned(),
-                        (
-                            self.sequence,
-                            Tool::call(&event["toolCallId"], &event["toolName"], &event["args"]),
-                        ),
-                    );
-                }
-            }
-            Some("tool_execution_end") => {
-                if let Some(id) = event["toolCallId"].as_str() {
-                    self.tools.remove(id);
+            Some("tool_execution_start") => self.start_tool(event),
+            Some("tool_execution_update") => self.update_tool(event),
+            Some("tool_execution_end") => self.finish_tool(event),
+            Some("compaction_end") if event["aborted"] != true => {
+                if let Some(compaction) = Compaction::parse(&event["result"]) {
+                    self.push(Section::new(Entry::Compaction(compaction), None));
+                } else if let Some(error) = event["errorMessage"].as_str() {
+                    self.push(Section::new(
+                        Entry::CompactionError(error_text(error)),
+                        None,
+                    ));
                 }
             }
             _ => return None,
         }
         self.changed = true;
         None
+    }
+
+    fn record_message(&mut self, message: &Value) {
+        let live = if message["role"] == "assistant" {
+            self.live.take()
+        } else {
+            None
+        };
+        let Some(mut section) = section(message, NativeSource::Live) else {
+            return;
+        };
+        section.key = live
+            .as_ref()
+            .map_or_else(|| self.new_key(), |live| live.key);
+        if let Entry::Result { tool, outcome, .. } = &mut section.entry
+            && !tool.id.is_empty()
+        {
+            let previous = self.current_result(&tool.id);
+            if let Some(RunningTool {
+                key,
+                tool: running,
+                output,
+            }) = self.tools.remove(&tool.id)
+            {
+                section.key = key;
+                *tool = running;
+                if let Some(mut output) = output {
+                    outcome.reuse_missing(&mut output);
+                }
+            }
+            if let Some(index) = previous {
+                let old = &mut self.history[index];
+                section.key = old.key;
+                self.bytes -= old.len();
+                if let Entry::Result {
+                    tool: prior,
+                    outcome: output,
+                    execution_only,
+                } = &mut old.entry
+                {
+                    if *execution_only {
+                        std::mem::swap(tool, prior);
+                    }
+                    outcome.reuse_missing(output);
+                }
+                self.bytes += section.len();
+                *old = section;
+                self.trim();
+                return;
+            }
+        }
+        section.set_call_keys(|id| {
+            self.tools
+                .get(id)
+                .map(|running| running.key)
+                .or_else(|| self.current_result(id).map(|index| self.history[index].key))
+        });
+        self.push(section);
+    }
+
+    fn current_turn(&self) -> impl Iterator<Item = (usize, &Section)> {
+        self.history
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, section)| !section.user())
+    }
+
+    fn current_result(&self, id: &str) -> Option<usize> {
+        if id.is_empty() {
+            return None;
+        }
+        self.current_turn()
+            .find_map(|(index, section)| match &section.entry {
+                Entry::Result { tool, .. } if tool.id == id => Some(index),
+                _ => None,
+            })
+    }
+
+    fn start_tool(&mut self, event: &Value) {
+        let id = tool_id(&event["toolCallId"]);
+        if id.is_empty()
+            || self.tools.len() >= MAX_TOOLS
+            || self.tools.contains_key(id)
+            || self.current_result(id).is_some()
+        {
+            return;
+        }
+        let key = self
+            .current_turn()
+            .flat_map(|(_, section)| section.calls())
+            .find(|call| call.tool.id == id)
+            .map(|call| call.key);
+        let key = key.unwrap_or_else(|| self.new_key());
+        let tool = Tool::call(&event["toolCallId"], &event["toolName"], &event["args"]);
+        self.tools.insert(
+            id.to_owned(),
+            RunningTool {
+                key,
+                tool,
+                output: None,
+            },
+        );
+    }
+
+    fn update_tool(&mut self, event: &Value) {
+        let id = tool_id(&event["toolCallId"]);
+        if event["partialResult"].is_null() || !self.tools.contains_key(id) {
+            return;
+        }
+        let used = self
+            .tools
+            .iter()
+            .filter(|(candidate, _)| candidate.as_str() != id)
+            .filter_map(|(_, tool)| tool.output.as_ref())
+            .map(Outcome::len)
+            .sum::<usize>();
+        if let Some(tool) = self.tools.get_mut(id) {
+            // RPC provides a tool-defined snapshot, not an appendable universal delta.
+            let output = Outcome::parse(
+                &event["partialResult"],
+                false,
+                true,
+                MAX_MESSAGE.saturating_sub(used),
+            );
+            if output.has_payload() {
+                tool.output = Some(output);
+            }
+        }
+    }
+
+    fn finish_tool(&mut self, event: &Value) {
+        let id = tool_id(&event["toolCallId"]);
+        if !self.tools.contains_key(id) {
+            self.start_tool(event);
+        }
+        let Some(RunningTool { key, tool, output }) = self.tools.remove(id) else {
+            return;
+        };
+        let mut outcome = Outcome::parse(
+            &event["result"],
+            event["isError"] == true,
+            false,
+            MAX_MESSAGE,
+        );
+        if let Some(mut output) = output {
+            outcome.reuse_missing(&mut output);
+        }
+        let mut section = Section::new(
+            Entry::Result {
+                tool,
+                outcome,
+                execution_only: true,
+            },
+            None,
+        );
+        section.key = key;
+        self.push(section);
     }
 
     fn delta(&mut self, event: &Value) {
@@ -257,302 +684,150 @@ impl Transcript {
             Some("thinking_end") => (true, true, event["content"].as_str().unwrap_or_default()),
             _ => return,
         };
-        let Some(index) = event["contentIndex"]
-            .as_u64()
-            .and_then(|index| usize::try_from(index).ok())
-            .filter(|&index| index < MAX_BLOCKS)
+        if self.live.is_none() {
+            let mut live = Section::new(Entry::Message(Message::default()), None);
+            live.key = self.new_key();
+            self.live = Some(live);
+        }
+        let Some(Section {
+            entry: Entry::Message(message),
+            ..
+        }) = &mut self.live
         else {
-            self.live_truncated = true;
             return;
         };
-        let block = self.live.entry(index).or_insert_with(|| Block {
+        let Some(index) = event["contentIndex"]
+            .as_u64()
+            .filter(|&i| i < MAX_BLOCKS as u64)
+        else {
+            message.truncated = true;
+            return;
+        };
+        message.write(index as usize, thinking, replace, content);
+    }
+}
+
+impl Message {
+    fn write(&mut self, index: usize, thinking: bool, replace: bool, content: &str) {
+        if content.is_empty() && !self.blocks.contains_key(&index) {
+            return;
+        }
+        let block = self.blocks.entry(index).or_insert_with(|| Block {
             thinking,
             text: String::new(),
         });
         if replace {
-            self.live_bytes -= block.text.len();
+            self.block_bytes -= block.text.len();
             block.text.clear();
         }
         block.thinking = thinking;
-        let slice = clipped(content, MAX_MESSAGE.saturating_sub(self.live_bytes));
-        block.text.push_str(slice);
-        self.live_bytes += slice.len();
-        self.live_truncated |= slice.len() < content.len();
+        let prefix = clipped(content, MAX_MESSAGE.saturating_sub(self.block_bytes));
+        block.text.push_str(prefix);
+        self.block_bytes += prefix.len();
+        self.truncated |= prefix.len() < content.len();
+    }
+}
+
+impl Compaction {
+    fn parse(value: &Value) -> Option<Self> {
+        Some(Self::with_summary(value, value["summary"].as_str()?))
     }
 
-    pub(super) fn render(&self, busy: bool) -> io::Result<Document> {
-        let heading = "# Pi";
-        let (mut text, mut truncated) = (String::new(), self.live_truncated);
-        for block in self.live.values().filter(|block| !block.text.is_empty()) {
-            if block.thinking {
-                truncated |= append(&mut text, "**Pi thinking**");
-            }
-            truncated |= append(&mut text, &block.text);
-        }
-        if text.is_empty() {
-            text.clone_from(&self.opening);
-        }
-        let live = (self.assistant_open || !text.is_empty() || truncated)
-            .then(|| formatted(PI_ASSISTANT_HEADING, &text, truncated));
-        let status = (busy && self.tools.is_empty()).then_some("*Pi is working…*");
-        let mut rows = Vec::new();
-        for text in [Some(heading),
-            self.history_unavailable.then_some("*Saved history exceeds Den’s RPC limit. Open native Pi to read it. New messages are shown below.*"),
-            self.older_omitted.then_some("*Older messages omitted. Full history stays in Pi.*"),
-            self.event_omitted.then_some("*An oversized Pi event was omitted.*"),
-        ].into_iter().flatten() { text_row(&mut rows, None, text); }
-        let history: Vec<_> = self.history.iter().collect();
-        let mut turns = history.chunk_by(|_, next| !next.user).peekable();
-        while let Some(turn) = turns.next() {
-            self.turn_rows(&mut rows, turn, turns.peek().is_none());
-        }
-        if history.is_empty() {
-            self.turn_rows(&mut rows, &[], true);
-        }
-        if let Some(text) = live.as_deref() {
-            text_row(&mut rows, Some(PiBlock::Live), text);
-        }
-        if let Some(status) = status {
-            text_row(&mut rows, None, status);
-        }
-        render_pi_sections(rows.iter().map(|(key, text)| (*key, text.as_ref())), self.tool_layout).or_else(|_| {
-            let notice = "*Some transcript content omitted: Markdown exceeded Den’s rendering limits. Native Pi history is unaffected.*";
-            let latest = live.is_none().then(|| self.history.back()).flatten();
-            let recent = [heading, notice].into_iter().chain(live.as_deref())
-                .chain(latest.map(|section| section.text.as_str())).chain(status);
-            render_pi_sections(recent.map(|text| (None, text)), self.tool_layout)
-                .or_else(|_| render_pi_sections([heading, notice].into_iter().chain(status).map(|text| (None, text)), self.tool_layout))
-        })
-    }
-
-    fn turn_rows<'a>(&'a self, rows: &mut Rows<'a>, turn: &[&'a Section], last: bool) {
-        let results: HashMap<_, _> = turn
-            .iter()
-            .flat_map(|section| &section.tools)
-            .filter(|tool| tool.is_result() && !tool.id.is_empty())
-            .map(|tool| (tool.id.as_str(), tool))
-            .collect();
-        let calls: HashSet<_> = turn
-            .iter()
-            .flat_map(|section| &section.tools)
-            .filter(|tool| !tool.is_result() && !tool.id.is_empty())
-            .map(|tool| tool.id.as_str())
-            .collect();
-        let visible = |tool: &&Tool| !tool.is_result() || !calls.contains(tool.id.as_str());
-        let live = self.tools.values().filter(|(_, tool)| {
-            last && !calls.contains(tool.id.as_str()) && !results.contains_key(tool.id.as_str())
-        });
-        let summary_key = turn.first().map_or(0, |section| section.key);
-        let summarizing = matches!(self.display, Display::Summary);
-        let open = !summarizing || self.overrides.contains(&summary_key);
-        let mut summary = summarizing
-            .then(|| {
-                tool_summary(
-                    turn.iter()
-                        .flat_map(|section| &section.tools)
-                        .filter(visible)
-                        .chain(live.clone().map(|(_, tool)| tool)),
-                    &results,
-                    last.then_some(&self.tools),
-                    open,
-                )
-            })
-            .flatten();
-        for section in turn {
-            text_row(rows, Some(PiBlock::Message(section.key)), &section.text);
-            for (index, tool) in section
-                .tools
-                .iter()
-                .enumerate()
-                .filter(|(_, tool)| visible(tool))
-            {
-                if let Some(summary) = summary.take() {
-                    rows.push((Some(PiBlock::Summary(summary_key)), summary.into()));
-                }
-                if open {
-                    let key = section.key + index as u64 + 1;
-                    let expanded =
-                        matches!(self.display, Display::Expanded) ^ self.overrides.contains(&key);
-                    let result = results.get(tool.id.as_str()).copied();
-                    let running = last && self.tools.contains_key(tool.id.as_str());
-                    let block = PiBlock::Tool {
-                        key,
-                        turn: summary_key,
-                        foldable: tool.name != "read",
-                    };
-                    rows.push((Some(block), tool.render(result, expanded, running).into()));
-                }
-            }
-            if let Some(stats) = &section.stats {
-                text_row(rows, Some(PiBlock::Metrics(section.key)), stats);
-            }
-        }
-        if let Some(summary) = summary {
-            rows.push((Some(PiBlock::Summary(summary_key)), summary.into()));
-        }
-        if open {
-            for &(key, ref tool) in live {
-                let block = PiBlock::Tool {
-                    key,
-                    turn: summary_key,
-                    foldable: false,
-                };
-                rows.push((Some(block), tool.render(None, false, true).into()));
-            }
+    fn with_summary(value: &Value, text: &str) -> Self {
+        let summary = clipped(text, MAX_MESSAGE);
+        Self {
+            summary: summary.to_owned(),
+            truncated: summary.len() < text.len(),
+            before: value["tokensBefore"].as_u64(),
+            after: value["estimatedTokensAfter"].as_u64(),
         }
     }
 }
 
-fn tool_summary<'a>(
-    tools: impl Iterator<Item = &'a Tool>,
-    results: &HashMap<&str, &Tool>,
-    live: Option<&BTreeMap<String, (u64, Tool)>>,
-    open: bool,
-) -> Option<String> {
-    let (mut commands, mut reads, mut other, mut failed, mut running) = (0, 0, 0, 0, 0);
-    for tool in tools {
-        match tool.name.as_str() {
-            "bash" => commands += 1,
-            "read" => reads += 1,
-            _ => other += 1,
-        }
-        let result = results.get(tool.id.as_str());
-        failed += usize::from(tool.failed() || result.is_some_and(|result| result.failed()));
-        running += usize::from(
-            result.is_none()
-                && !tool.is_result()
-                && live.is_some_and(|live| live.contains_key(tool.id.as_str())),
-        );
-    }
-    let categories = [
-        (commands, "command", "commands"),
-        (reads, "read", "reads"),
-        (other, "other action", "other actions"),
-        (failed, "failure", "failures"),
-        (running, "running", "running"),
-    ];
-    let counts = categories
-        .into_iter()
-        .filter(|(count, _, _)| *count != 0)
-        .map(|(count, single, plural)| {
-            format!("{count} {}", if count == 1 { single } else { plural })
-        })
-        .collect::<Vec<_>>();
-    (!counts.is_empty()).then(|| {
-        format!(
-            "{} **Tools · {}**",
-            if open { '▾' } else { '▸' },
-            counts.join(" · ")
-        )
-    })
-}
-
-fn section(message: &Value) -> Option<Section> {
-    let role = match message["role"].as_str()? {
-        "user" => PI_USER_HEADING,
-        "assistant" => PI_ASSISTANT_HEADING,
-        "toolResult" => {
-            let (body, truncated) = if message["toolName"] == "read" {
-                (String::new(), false)
-            } else {
-                message_body(message, false)
+fn section(value: &Value, source: NativeSource) -> Option<Section> {
+    let saved = matches!(source, NativeSource::Saved);
+    let timestamp = value["timestamp"].as_u64();
+    let entry = match value["role"].as_str()? {
+        role @ ("user" | "assistant") => {
+            let mut message = Message {
+                user: role == "user",
+                error: value["errorMessage"].as_str().map(error_text),
+                ..Message::default()
             };
-            return Some(Section {
-                text: String::new(),
-                assistant_at: None,
-                tools: vec![Tool::result(message, body, truncated)],
-                stats: None,
-                key: 0,
-                user: false,
-            });
-        }
-        _ => return None,
-    };
-    let (body, truncated) = message_body(message, false);
-    let mut tools = Vec::new();
-    if role == PI_ASSISTANT_HEADING
-        && let Some(content) = message["content"].as_array()
-    {
-        for block in content
-            .iter()
-            .take(MAX_BLOCKS)
-            .filter(|block| block["type"] == "toolCall")
-        {
-            if tools.len() == MAX_TOOLS {
-                break;
+            if let Some(text) = value["content"].as_str() {
+                message.write(0, false, true, text);
             }
-            tools.push(Tool::call(
-                &block["id"],
-                &block["name"],
-                &block["arguments"],
-            ));
-        }
-    }
-    (!body.is_empty() || truncated || !tools.is_empty()).then(|| Section {
-        text: if role == PI_ASSISTANT_HEADING && body.is_empty() && !truncated {
-            String::new()
-        } else {
-            formatted(role, &body, truncated)
-        },
-        assistant_at: (role == PI_ASSISTANT_HEADING)
-            .then(|| message["timestamp"].as_u64())
-            .flatten(),
-        tools,
-        stats: None,
-        key: 0,
-        user: role == PI_USER_HEADING,
-    })
-}
-
-fn formatted(heading: &str, body: &str, truncated: bool) -> String {
-    let warning = if truncated {
-        "*Message truncated in Den.*\n\n"
-    } else {
-        ""
-    };
-    format!("{heading}\n\n{warning}{body}")
-}
-
-fn message_body(message: &Value, live: bool) -> (String, bool) {
-    let mut body = String::new();
-    let mut truncated = false;
-    if let Some(text) = message["content"].as_str() {
-        truncated |= append(&mut body, text);
-    } else if let Some(content) = message["content"].as_array() {
-        truncated |= content.len() > MAX_BLOCKS;
-        for block in content.iter().take(MAX_BLOCKS) {
-            match block["type"].as_str() {
-                Some("text") => {
-                    truncated |= append(&mut body, block["text"].as_str().unwrap_or_default())
-                }
-                Some("thinking") if live => {
-                    if let Some(text) = block["thinking"].as_str() {
-                        truncated |= append(&mut body, "**Pi thinking**");
-                        truncated |= append(&mut body, text);
+            if let Some(blocks) = value["content"].as_array() {
+                message.truncated |= blocks.len() > MAX_BLOCKS;
+                for (index, block) in blocks.iter().take(MAX_BLOCKS).enumerate() {
+                    match block["type"].as_str() {
+                        Some("text") => message.write(
+                            index,
+                            false,
+                            true,
+                            block["text"].as_str().unwrap_or_default(),
+                        ),
+                        Some("thinking") if !message.user => message.write(
+                            index,
+                            true,
+                            true,
+                            block["thinking"].as_str().unwrap_or_default(),
+                        ),
+                        Some("image") => message.write(
+                            index,
+                            false,
+                            true,
+                            if saved {
+                                "[Image omitted from saved history]"
+                            } else {
+                                "[Image omitted]"
+                            },
+                        ),
+                        Some("toolCall")
+                            if !message.user && (saved || message.calls.len() < MAX_TOOLS) =>
+                        {
+                            let parse = if saved { Tool::saved_call } else { Tool::call };
+                            let tool = parse(&block["id"], &block["name"], &block["arguments"]);
+                            message.calls.push(Call { key: 0, tool });
+                        }
+                        Some("toolCall") if !message.user => message.truncated = true,
+                        _ => {}
                     }
                 }
-                Some("image") => truncated |= append(&mut body, "[Image omitted]"),
-                _ => {}
             }
+            Entry::Message(message)
         }
-    }
-    if let Some(error) = message["errorMessage"].as_str() {
-        truncated |= append(&mut body, &brief(error));
-    }
-    (body, truncated)
+        "toolResult" => Entry::Result {
+            tool: Tool::call(&value["toolCallId"], &value["toolName"], &Value::Null),
+            outcome: Outcome::parse(value, value["isError"] == true, false, MAX_MESSAGE),
+            execution_only: false,
+        },
+        "compactionSummary" => Entry::Compaction(Compaction::parse(value)?),
+        _ => return None,
+    };
+    Some(Section::new(entry, timestamp))
 }
 
-fn append(body: &mut String, text: &str) -> bool {
-    let separator = if body.is_empty() { "" } else { "\n\n" };
-    let slice = clipped(
-        text,
-        MAX_MESSAGE.saturating_sub(body.len() + separator.len()),
-    );
-    if !slice.is_empty() {
-        body.push_str(separator);
-        body.push_str(slice);
+fn error_text(error: &str) -> String {
+    let prefix = clipped(error, MAX_ERROR);
+    if prefix.len() < error.len() {
+        format!("{prefix}…\nError text clipped by Den.")
+    } else {
+        prefix.to_owned()
     }
-    slice.len() != text.len()
+}
+
+fn list<'a>(value: &'a Value, error: &'static str) -> io::Result<&'a [Value]> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| io::Error::other(error))
+}
+
+fn toggle(set: &mut HashSet<u64>, key: u64) {
+    if !set.remove(&key) {
+        set.insert(key);
+    }
 }
 
 pub(super) fn clipped(text: &str, limit: usize) -> &str {
@@ -564,131 +839,4 @@ pub(super) fn clipped(text: &str, limit: usize) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn empty_transcript_shows_only_its_title() {
-        let document = Transcript::default().render(false).unwrap();
-        assert_eq!(document.snapshot().to_string().trim(), "Pi");
-    }
-
-    #[test]
-    fn tool_folds_group_turns_and_never_render_read_contents() {
-        let mut t = Transcript::default();
-        t.load(&json!([
-            {"role":"user","content":"first question"},
-            {"role":"assistant","content":[
-                {"type":"toolCall","id":"b","name":"bash","arguments":{"command":"echo hello\necho later","timeout":8}},
-                {"type":"toolCall","id":"r","name":"read","arguments":{"path":"Cargo.toml","offset":2,"limit":3}}
-            ]},
-            {"role":"toolResult","toolCallId":"r","toolName":"read","content":"never show this content","isError":false},
-            {"role":"toolResult","toolCallId":"b","toolName":"bash","content":"first line\n\nsecond line","isError":false},
-            {"role":"assistant","content":"first answer"},
-            {"role":"user","content":"second question"},
-            {"role":"toolResult","toolCallId":"unpaired","toolName":"grep","content":"result","isError":true},
-            {"role":"assistant","content":"second answer"}
-        ])).unwrap();
-        let text = |t: &Transcript| t.render(false).unwrap().snapshot().to_string();
-        let collapsed = text(&t);
-        assert_eq!(collapsed.matches("Tool: bash").count(), 1);
-        assert!(collapsed.contains("Read Cargo.toml · finished · offset 2 · limit 3"));
-        assert!(collapsed.contains("echo hello…") && !collapsed.contains("echo later"));
-        t.change_tools(None);
-        let doc = t.render(false).unwrap();
-        let summaries = &doc.rendered_markdown().unwrap().pi_folds;
-        assert_eq!(summaries.len(), 2);
-        assert_eq!(doc.line_start(doc.line_of(summaries[0].0)), summaries[0].0);
-        let summary = text(&t);
-        assert!(summary.contains("Tools · 1 command · 1 read"));
-        assert!(summary.contains("Tools · 1 other action · 1 failure"));
-        assert!(!summary.contains("echo hello"));
-        assert!(summary.contains("first answer") && summary.contains("second answer"));
-        t.change_tools(Some(summaries[0].1));
-        let doc = t.render(false).unwrap();
-        let fold = doc.rendered_markdown().unwrap().pi_folds[1].1;
-        t.change_tools(Some(fold));
-        let expanded = text(&t);
-        assert!(expanded.contains("Timeout: 8s") && expanded.contains("echo hello\necho later"));
-        assert!(expanded.contains("first line\n\nsecond line"));
-        assert!(!expanded.contains("never show this content"));
-        t.change_tools(Some(fold));
-        assert!(!text(&t).contains("second line"));
-        t.change_tools(None);
-        assert!(text(&t).contains("second line"));
-        assert!(!text(&t).contains("never show this content"));
-        t.change_tools(None);
-        assert_eq!(collapsed, text(&t));
-    }
-
-    #[test]
-    fn live_deltas_are_visible_before_settlement_and_final_text_replaces_them() {
-        let mut t = Transcript::default();
-        t.observe(&json!({"type":"message_start", "message":{"role":"assistant", "content":[]}}));
-        for delta in ["first", " + middle"] {
-            t.observe(&json!({"type":"message_update", "assistantMessageEvent":{"type":"text_delta", "contentIndex":0, "delta":delta}}));
-        }
-        assert!(
-            t.render(true)
-                .unwrap()
-                .snapshot()
-                .to_string()
-                .contains("first + middle")
-        );
-        t.observe(&json!({"type":"message_end", "message":{"role":"assistant", "content":"final answer"}}));
-        t.settled();
-        let text = t.render(false).unwrap().snapshot().to_string();
-        assert!(text.contains("final answer"));
-        assert!(!text.contains("middle"));
-    }
-
-    #[test]
-    fn speaker_headers_are_styled_before_the_first_assistant_delta() {
-        use crate::document::rendered_markdown::Mark;
-        let mut transcript = Transcript::default();
-        transcript.observe(
-            &json!({"type":"message_end", "message":{"role":"user", "content":"question"}}),
-        );
-        transcript.observe(
-            &json!({"type":"message_start", "message":{"role":"assistant", "content":[]}}),
-        );
-        let document = transcript.render(true).unwrap();
-        let text = document.snapshot().to_string();
-        let markdown = document.rendered_markdown().unwrap();
-        for (heading, mark) in [("━━ You", Mark::PiUser), ("━━ Pi", Mark::PiAssistant)] {
-            let offset = text.find(heading).unwrap();
-            assert_ne!(markdown.marks_at(offset) & mark as u8, 0);
-        }
-        assert_eq!(markdown.marks_at(text.find("question").unwrap()), 0);
-    }
-
-    #[test]
-    fn markdown_projection_failure_does_not_hide_later_activity() {
-        let mut t = Transcript::default();
-        let body = format!(
-            "| {} | b |\n|---|---|\n{}",
-            "a".repeat(16_384),
-            "| x | y |\n".repeat(150)
-        );
-        t.load(&json!([{"role":"assistant", "content":body}]))
-            .unwrap();
-        let first = t.render(false).unwrap().snapshot().to_string();
-        assert!(first.contains("Markdown exceeded"));
-        t.observe(&json!({"type":"message_update", "assistantMessageEvent":{"type":"text_delta", "contentIndex":0, "delta":"new reply"}}));
-        let live = t.render(true).unwrap().snapshot().to_string();
-        assert!(live.contains("new reply") && live.contains("Markdown exceeded"));
-    }
-
-    #[test]
-    fn clipping_is_visible_and_respects_utf8() {
-        let mut t = Transcript::default();
-        let body = "日".repeat(MAX_MESSAGE / 2);
-        let messages = vec![json!({"role":"assistant", "content":body}); 8];
-        t.load(&json!(messages)).unwrap();
-        let text = t.render(false).unwrap().snapshot().to_string();
-        assert!(text.contains("Older messages omitted"));
-        assert!(text.contains("Message truncated in Den"));
-        assert!(t.bytes <= MAX_HISTORY);
-    }
-}
+mod tests;

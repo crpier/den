@@ -29,6 +29,9 @@ A widget for choosing from a list of results. File, branch, and keybinding picke
 **Overlay**:
 Content drawn above other content. Floating windows are overlays, but an overlay such as a toast does not have to be a window.
 
+**Input owner**:
+The part of Den currently receiving keystrokes, which can differ from the **Window** showing the active **Buffer**. For example, a **Picker** above a search prompt owns input until dismissed.
+
 **Viewport**:
 The visible portion of a buffer in a window. In a soft-wrapped document buffer, the top of the viewport can be a continuation of a logical line.
 
@@ -38,6 +41,15 @@ A division of the layout into two side-by-side or stacked regions. In casual edi
 **Buffer**:
 A text target in memory, distinct from any saved file and from the window that shows it.
 _Avoid_: File (when referring to in-memory content)
+
+**Rich text**:
+Text that can include **annotations** and **image references** alongside ordinary prose.
+
+**Annotation**:
+An editable snapshot of selected text with its source information. A collapsed annotation shows a compact label for the snapshot, not a live link to the original text.
+
+**Image reference**:
+A place in **rich text** that represents an image. Its compact label and its preview refer to the same image.
 
 **Document buffer**:
 A buffer containing a text document. A scratch buffer has no backing file.
@@ -85,10 +97,16 @@ The terminal application that hosts Den's terminal frontend, such as Ghostty. It
 A native Pi conversation. Pi owns the on-disk history; Den displays a projection of one session at a time.
 
 **Turn**:
-One submitted prompt and Pi's work until the session settles, including its tool rounds. Den does not send another prompt while a turn is active.
+A user prompt and Pi’s work on it, including any tool rounds. A **steer** changes the direction of work in progress; a **follow-up** requests work afterward.
 
 **Draft**:
-Unsent, editable prompt text kept in Den's memory. A **Visual annotation** is an editable snapshot of selected text inserted into the draft, not a submission or a live reference.
+An editable prompt with no scheduled delivery. It may include **annotations** and **image references**.
+
+**Stashed draft**:
+The contents of a **draft**, including **annotations** and images, set aside in a register for later use in the same Den instance, independent of the **Pi session**.
+
+**Queued message**:
+A **steer** or **follow-up** awaiting delivery to the agent without further user action. A follow-up waiting in Den can be retracted; a steer already submitted to Pi cannot.
 
 ### Workspace and editing
 

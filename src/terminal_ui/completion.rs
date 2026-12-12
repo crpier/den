@@ -2,11 +2,18 @@
 use super::{
     Block, Frame, Line, Modifier, Position, Rect, Span, Style, Theme, ThemeColor, display_width,
 };
-use crate::workspace::completion::{CompletionView, Kind};
+use crate::workspace::{
+    PiCommandKind,
+    completion::{CompletionView, Kind},
+};
+
+#[cfg(test)]
+mod pi_commands_tests;
 use ratatui::widgets::Paragraph;
 use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_ROWS: usize = 8;
+const MIN_MENU_HEIGHT: u16 = 3;
 
 fn kind(kind: Kind, theme: &Theme) -> (&'static str, ThemeColor) {
     let syntax = &theme.syntax;
@@ -32,6 +39,16 @@ fn kind(kind: Kind, theme: &Theme) -> (&'static str, ThemeColor) {
         Kind::Struct => ("󱡠Struct", syntax.function),
         Kind::Operator => ("󰪚Operator", syntax.operator),
         Kind::TypeParameter => ("󰬛TypeParameter", syntax.parameter),
+        Kind::Pi(kind) => pi_command_kind(kind, theme),
+    }
+}
+
+pub(super) fn pi_command_kind(kind: PiCommandKind, theme: &Theme) -> (&'static str, ThemeColor) {
+    match kind {
+        PiCommandKind::Action => ("󰘳Action", theme.syntax.keyword),
+        PiCommandKind::Skill => ("󰉿Skill", theme.syntax.enum_member),
+        PiCommandKind::Template => ("󰈔Template", theme.syntax.r#type),
+        PiCommandKind::Extension => ("󰅩Extension", theme.syntax.literal),
     }
 }
 
@@ -57,7 +74,8 @@ fn fit(text: &str, budget: usize) -> (&str, usize, bool) {
 
 pub(super) fn paint(
     frame: &mut Frame,
-    pane: Rect,
+    mut pane: Rect,
+    editor: Rect,
     caret: Position,
     view: CompletionView<'_>,
     theme: &Theme,
@@ -65,12 +83,23 @@ pub(super) fn paint(
     if pane.width < 8 {
         return None;
     }
-    let below = pane.bottom().saturating_sub(caret.y + 1);
-    let above = caret.y.saturating_sub(pane.y);
+    let adjacent_rows = |area: Rect| {
+        (
+            caret.y.saturating_sub(area.y),
+            area.bottom().saturating_sub(caret.y + 1),
+        )
+    };
+    let (mut above, mut below) = adjacent_rows(pane);
+    if above.max(below) < MIN_MENU_HEIGHT {
+        // If even one bordered candidate row won't fit, borrow vertical editor space.
+        pane.y = editor.y;
+        pane.height = editor.height;
+        (above, below) = adjacent_rows(pane);
+    }
     let desired = view.items.len().min(MAX_ROWS) as u16 + 2;
     let under = below >= desired || below >= above;
     let height = desired.min(if under { below } else { above });
-    if height < 3 {
+    if height < MIN_MENU_HEIGHT {
         return None;
     }
     let rows = usize::from(height - 2);
@@ -78,6 +107,28 @@ pub(super) fn paint(
     let mut detail_max = 0;
     let mut kind_max = 0;
     let mut import_max = 0;
+    let compact_pi = pane.width < 23
+        && view
+            .items
+            .iter()
+            .any(|item| matches!(item.kind, Kind::Pi(_)));
+    let kind_badge = |item: Kind| {
+        let (label, color) = kind(item, theme);
+        let label = if compact_pi {
+            match item {
+                Kind::Pi(PiCommandKind::Action) => "Act",
+                Kind::Pi(PiCommandKind::Skill) => "Skill",
+                Kind::Pi(PiCommandKind::Template) => "Tpl",
+                Kind::Pi(PiCommandKind::Extension) => "Ext",
+                Kind::Folder => "Dir",
+                Kind::File => "File",
+                _ => label,
+            }
+        } else {
+            label
+        };
+        (label, color)
+    };
     for item in &view.items {
         let width = display_width(item.label, 0)
             + item.suffix.map_or(0, |s| display_width(s, 0))
@@ -87,7 +138,7 @@ pub(super) fn paint(
             import_max = import_max.max(width);
         }
         detail_max = detail_max.max(item.detail.map_or(0, |s| display_width(s, 0)).min(30));
-        kind_max = kind_max.max(display_width(kind(item.kind, theme).0, 0));
+        kind_max = kind_max.max(display_width(kind_badge(item.kind).0, 0));
     }
     let desired_width = label_max + detail_max + usize::from(detail_max > 0) + kind_max + 5;
     let width = desired_width.clamp(17, 96).min(usize::from(pane.width)) as u16;
@@ -184,7 +235,7 @@ pub(super) fn paint(
             cells = label_width;
         }
         if show_kind {
-            let (label, color) = kind(item.kind, theme);
+            let (label, color) = kind_badge(item.kind);
             spans.push(Span::raw(" ".repeat(label_width - cells + 1)));
             spans.push(Span::styled(label, Style::default().fg(color.into())));
         }

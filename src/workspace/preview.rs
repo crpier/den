@@ -36,6 +36,7 @@ pub(crate) struct Preview {
     origin: Origin,
     prefix: usize,
     comparison_viewport: Option<ComparisonViewport>,
+    pub(crate) comparison: Option<Box<super::PatchText>>,
     pub cursor: PreviewCursor,
 }
 
@@ -118,6 +119,7 @@ impl Workspace {
             origin: self.lookup_origin(),
             prefix: 0,
             comparison_viewport: None,
+            comparison: None,
             cursor: PreviewCursor::default(),
         });
     }
@@ -132,7 +134,7 @@ impl Workspace {
     pub(crate) fn preview(&self) -> Option<&Preview> {
         let preview = self.preview.as_ref()?;
         let current = self.lookup_origin();
-        let captured = preview.comparison_viewport.is_some() && preview.origin.same_view(current);
+        let captured = preview.comparison.is_some() && preview.origin.same_view(current);
         ((preview.origin == current || captured)
             && self.modal.mode() == Mode::Normal
             && (!matches!(preview.content, PreviewContent::Diagnostics)
@@ -144,6 +146,33 @@ impl Workspace {
         self.preview
             .as_ref()
             .is_some_and(|preview| preview.origin != self.lookup_origin())
+    }
+
+    pub(super) fn comparison_hunk_focused(&self) -> bool {
+        self.preview()
+            .is_some_and(|preview| preview.comparison.is_some())
+    }
+
+    pub(super) fn dismiss_comparison_hunk(&mut self) {
+        if let Some(preview) = self.preview.take()
+            && let Some(viewport) = preview.comparison_viewport
+            && preview.origin == self.lookup_origin()
+        {
+            self.view.top_line = viewport.top_line;
+            self.view.left_column = viewport.left_column;
+            self.view.wrap_top = viewport.wrap_top;
+            self.prepare_active_viewport();
+        }
+    }
+
+    pub(super) fn remember_comparison_viewport(&mut self) {
+        if let Some(preview) = &mut self.preview {
+            preview.comparison_viewport = Some(ComparisonViewport {
+                top_line: self.view.top_line,
+                left_column: self.view.left_column,
+                wrap_top: self.view.wrap_top,
+            });
+        }
     }
 
     pub(super) fn preview_input(&mut self, input: Input) -> Option<Input> {
@@ -159,24 +188,11 @@ impl Workspace {
         if matches!(input, Input::Escape | Input::Control('c'))
             || (preview.cursor.focused && input == Input::Char('q'))
         {
-            let preview = self.preview.take().unwrap();
-            // After reload the working viewport belongs to the new revision.
-            // Don't restore coordinates from the old working document.
-            if let Some(viewport) = preview.comparison_viewport
-                && preview.origin == self.lookup_origin()
-            {
-                self.view.top_line = viewport.top_line;
-                self.view.left_column = viewport.left_column;
-                self.view.wrap_top = viewport.wrap_top;
-                self.prepare_active_viewport();
-            }
+            self.preview = None;
             return None;
         }
         if preview.cursor.focused {
-            if matches!(
-                preview.content,
-                PreviewContent::ComparisonHunk { .. } | PreviewContent::BlameFile(_)
-            ) {
+            if matches!(preview.content, PreviewContent::BlameFile(_)) {
                 let pending_g = std::mem::take(&mut preview.prefix) == 1;
                 match input {
                     Input::Char('g') if pending_g => preview.cursor.row = 0,
@@ -199,11 +215,7 @@ impl Workspace {
             if preview.cursor.focused {
                 preview.prefix = 0;
                 if matches!(preview.content, PreviewContent::ComparisonHunk { .. }) {
-                    preview.comparison_viewport = Some(ComparisonViewport {
-                        top_line: self.view.top_line,
-                        left_column: self.view.left_column,
-                        wrap_top: self.view.wrap_top,
-                    });
+                    self.focus_comparison_hunk(0);
                 }
             }
             return None;

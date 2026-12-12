@@ -20,7 +20,7 @@ fn keys(workspace: &mut Workspace, text: &str) -> Option<Effect> {
 fn select(workspace: &mut Workspace, filter: &str) -> Option<Effect> {
     assert!(workspace.coverage_menu_open());
     assert!(keys(workspace, filter).is_none());
-    assert_eq!(workspace.exploration_menu().unwrap().count(), 1);
+    assert_eq!(workspace.picker().unwrap().len(), 1);
     workspace.handle(Input::Enter)
 }
 
@@ -32,21 +32,15 @@ fn exploration_menu_keeps_keys_off_the_source_and_manages_saved_sets() {
     let mut workspace = Workspace::open(&path).unwrap();
 
     keys(&mut workspace, " xx");
-    assert_eq!(
-        workspace.exploration_menu().unwrap().title(),
-        "Explorations"
-    );
+    assert_eq!(workspace.picker().unwrap().title(), "Explorations");
     select(&mut workspace, "current file");
     let first = workspace.active_coverage().unwrap().id;
     keys(&mut workspace, " xv");
     assert_eq!(workspace.active_coverage().unwrap().totals().0, 3);
 
-    keys(&mut workspace, " xxqq");
+    keys(&mut workspace, " xxqq-no-such-exploration");
     assert!(!workspace.should_quit);
-    assert_eq!(
-        workspace.exploration_menu().unwrap().detail(),
-        Some("No matches")
-    );
+    assert_eq!(workspace.picker().unwrap().status(), Some("No matches"));
     workspace.handle(Input::Control('c'));
     assert!(!workspace.coverage_menu_open());
     assert_eq!(workspace.document.snapshot().to_string(), "zero\none\ntwo");
@@ -66,7 +60,7 @@ fn exploration_menu_keeps_keys_off_the_source_and_manages_saved_sets() {
     workspace.handle(Input::Down); // The earlier, paused set.
     workspace.handle(Input::Control('r'));
     assert_eq!(
-        workspace.exploration_menu().unwrap().title(),
+        workspace.exploration_dialog().unwrap().title(),
         "Reset exploration"
     );
     workspace.handle(Input::Escape);
@@ -99,7 +93,7 @@ fn exploration_menu_keeps_keys_off_the_source_and_manages_saved_sets() {
     keys(&mut workspace, " xx");
     workspace.handle(Input::Control('d'));
     assert_eq!(
-        workspace.exploration_menu().unwrap().title(),
+        workspace.exploration_dialog().unwrap().title(),
         "Delete exploration"
     );
     workspace.handle(Input::Enter);
@@ -169,11 +163,21 @@ fn file_picker_sorts_by_coverage_lands_async_and_excludes_directories() {
         vec![a.clone(), b.clone()],
     );
     keys(&mut workspace, " xv xf");
-    let menu = workspace.exploration_menu().unwrap();
-    assert!(menu.row(0).unwrap().contains("0/2 · generated/b.txt"));
-    assert!(menu.row(1).unwrap().contains("3/3 · a.txt"));
-    let Some(Effect::Open(request)) = workspace.handle(Input::Enter) else {
+    let picker = workspace.picker().unwrap();
+    assert!(picker.label(0).unwrap().contains("0/2 · generated/b.txt"));
+    assert!(picker.label(1).unwrap().contains("3/3 · a.txt"));
+    let Some(Effect::Open(canceled)) = workspace.handle(Input::Enter) else {
         panic!("expected an async open of the least-explored file");
+    };
+    assert!(workspace.picker_opening());
+    keys(&mut workspace, "dd");
+    assert_eq!(workspace.document.snapshot().to_string(), "one\ntwo\nthree");
+    workspace.handle(Input::Escape);
+    workspace.finish_open(canceled.read(None));
+    assert_eq!(workspace.document.path(), Some(a.as_path()));
+    assert_eq!(workspace.picker().unwrap().selection(), 0);
+    let Some(Effect::Open(request)) = workspace.handle(Input::Enter) else {
+        panic!("expected a second open of the least-explored file");
     };
     assert_eq!(workspace.document.path(), Some(a.as_path()));
     workspace.finish_open(request.read(None));
@@ -183,7 +187,7 @@ fn file_picker_sorts_by_coverage_lands_async_and_excludes_directories() {
     select(&mut workspace, "directory");
     assert!(workspace.active_coverage().unwrap().excluded.contains(&dir));
     keys(&mut workspace, " xf");
-    assert_eq!(workspace.exploration_menu().unwrap().count(), 1);
+    assert_eq!(workspace.picker().unwrap().len(), 1);
 }
 
 #[test]
@@ -211,11 +215,19 @@ fn revision_entry_distinguishes_fixed_commit_and_live_comparison() {
     select(&mut workspace, "single commit");
     keys(&mut workspace, "HEAD..main\n");
     assert_eq!(
-        workspace.exploration_menu().unwrap().detail(),
+        workspace.exploration_dialog().unwrap().detail(),
         Some("Use one commit hash or ref (e.g. HEAD)")
     );
     workspace.handle(Input::Control('u'));
-    keys(&mut workspace, "HEAD\n");
+    let input = workspace.focused_input();
+    assert_eq!((input.prompt_prefix, input.mode), (Some('>'), Mode::Insert));
+    keys(&mut workspace, "HEAD\x1b10001i\n");
+    assert!(workspace.active_coverage().is_none());
+    assert!(workspace.focused_input().insert_rejection.is_some());
+    workspace.handle(Input::Escape);
+    assert!(workspace.focused_input().insert_rejection.is_none());
+    assert!(workspace.exploration_dialog().is_some());
+    workspace.handle(Input::Enter);
     assert_eq!(
         workspace.active_coverage().unwrap().scope,
         Scope::Diff(ReviewSpec::Commit("HEAD".into()))
@@ -245,6 +257,71 @@ fn git(root: &Path, args: &[&str]) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[tokio::test]
+async fn unstaged_exploration_reuses_its_parked_pane_even_when_the_buffer_is_shared() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let path = root.join("source.txt");
+    git(&root, &["init", "-q"]);
+    fs::write(&path, "one\ntwo\nfour\nfive\nsix\n").unwrap();
+    git(&root, &["add", "source.txt"]);
+    fs::write(&path, "one\ntwo\nthree\nfour\nfive\nsix\n").unwrap();
+
+    let mut workspace = Workspace::open(&path).unwrap();
+    let source = workspace.active_pane();
+    let document = workspace.active_document_id();
+    keys(&mut workspace, " xx");
+    select(&mut workspace, "new · unstaged changes");
+    let now = std::time::Instant::now();
+    let scan = workspace.next_coverage_scan(now).0.unwrap();
+    workspace.finish_coverage_scan(scan.run().await, now);
+    let Some(Effect::GitDiff(open)) = workspace.next_coverage_open() else {
+        panic!("expected a new unstaged review: {}", workspace.message);
+    };
+    workspace.finish_git_diff(open.run().await);
+    let review = workspace.active_pane();
+    let exploration = workspace.active_coverage().unwrap().id;
+    assert_ne!(review, source);
+    assert_eq!(workspace.active_document_id(), document);
+
+    keys(&mut workspace, "5G:split\n6G");
+    let sibling = workspace.active_pane();
+    assert_ne!(sibling, review);
+    assert_eq!(workspace.active_document_id(), document);
+    assert!(workspace.diff_viewer(sibling).is_none());
+    keys(&mut workspace, "gt2G xp");
+    assert_eq!(workspace.active_pane(), source);
+    assert_eq!(workspace.cursor_line(), 1);
+    assert!(workspace.active_coverage().is_none());
+
+    keys(&mut workspace, " xx");
+    select(&mut workspace, "paused");
+    let resume = workspace.next_coverage_open();
+    assert_eq!(workspace.active_pane(), review);
+    assert!(resume.is_none(), "the existing review is already ready");
+    assert_eq!(workspace.active_coverage().unwrap().id, exploration);
+    assert_eq!(workspace.cursor_line(), 4);
+    assert_eq!(workspace.pane_count(), 2);
+
+    keys(&mut workspace, "gt");
+    assert_eq!(workspace.active_pane(), source);
+    assert_eq!(workspace.cursor_line(), 1);
+    let Some(Effect::GitDiff(jump)) = keys(&mut workspace, "]u") else {
+        panic!(
+            "expected a jump to the unexplored addition: {}",
+            workspace.message
+        );
+    };
+    workspace.finish_git_diff(jump.run().await);
+    assert_eq!(workspace.active_pane(), review);
+    assert_eq!(workspace.diff_coverage_position(), Some((path, 0)));
+    assert_eq!(workspace.tab_count(), 2);
+    workspace.handle(Input::Control('w'));
+    keys(&mut workspace, "p");
+    assert_eq!(workspace.active_pane(), sibling);
+    assert_eq!(workspace.cursor_line(), 5);
 }
 
 #[tokio::test]
@@ -295,10 +372,7 @@ async fn staged_diff_shares_the_exploration_dispatch_without_stealing_existing_c
         assert!(!workspace.coverage_menu_open());
     }
     keys(&mut workspace, " xx");
-    assert_eq!(
-        workspace.exploration_menu().unwrap().title(),
-        "Explorations"
-    );
+    assert_eq!(workspace.picker().unwrap().title(), "Explorations");
     keys(&mut workspace, "q");
     assert!(workspace.diff_tool_focus() && !workspace.should_quit);
     workspace.handle(Input::Control('c'));
@@ -306,9 +380,15 @@ async fn staged_diff_shares_the_exploration_dispatch_without_stealing_existing_c
     keys(&mut workspace, " xq"); // Unknown suffix must not quit.
     assert!(workspace.diff_tool_focus() && !workspace.should_quit);
     keys(&mut workspace, "]c");
-    assert_eq!(workspace.diff_viewer(pane).unwrap().hunk, 1);
+    assert_eq!(
+        workspace.diff_viewer(pane).unwrap().snapshot_position().0,
+        1
+    );
     keys(&mut workspace, "[c");
-    assert_eq!(workspace.diff_viewer(pane).unwrap().hunk, 0);
+    assert_eq!(
+        workspace.diff_viewer(pane).unwrap().snapshot_position().0,
+        0
+    );
     let Some(Effect::GitDiff(request)) = keys(&mut workspace, "]f") else {
         panic!("expected a changed-file jump");
     };
@@ -360,7 +440,10 @@ async fn staged_diff_shares_the_exploration_dispatch_without_stealing_existing_c
         "{}",
         workspace.message
     );
-    assert_eq!(workspace.diff_viewer(pane).unwrap().hunk, 1);
+    assert_eq!(
+        workspace.diff_viewer(pane).unwrap().snapshot_position().0,
+        1
+    );
     assert_eq!(workspace.coverage_target(false), Some((b.clone(), 0)));
     let Some(Effect::GitDiff(jump)) = keys(&mut workspace, "]u") else {
         panic!(
@@ -370,9 +453,12 @@ async fn staged_diff_shares_the_exploration_dispatch_without_stealing_existing_c
     };
     workspace.finish_git_diff(jump.run().await);
     assert_eq!(workspace.diff_coverage_position(), Some((b.clone(), 0)));
-    assert_eq!(workspace.diff_viewer(pane).unwrap().hunk, 0);
+    assert_eq!(
+        workspace.diff_viewer(pane).unwrap().snapshot_position().0,
+        0
+    );
     keys(&mut workspace, " xf");
-    assert_eq!(workspace.exploration_menu().unwrap().count(), 2);
+    assert_eq!(workspace.picker().unwrap().len(), 2);
     let Some(Effect::GitDiff(jump)) = select(&mut workspace, "a.txt") else {
         panic!("expected a diff target from the file picker");
     };

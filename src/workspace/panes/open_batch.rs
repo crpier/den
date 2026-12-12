@@ -93,6 +93,10 @@ impl Workspace {
                 self.message = "A selected location is no longer available".into();
                 return None;
             };
+            if matches!(buffer, BufferTarget::Existing(id) if self.diff_placeholder(id)) {
+                self.message = "Cannot batch-open a Git comparison; clear marks to focus it with Enter".into();
+                return None;
+            }
             if first.is_none() {
                 first = Some(if quickfix {
                     let OpenIntent::At(position) = intent else {
@@ -190,9 +194,15 @@ impl Workspace {
             | Target::Keybinding(..)
             | Target::Project(_)
             | Target::PiModel { .. }
+            | Target::PiThinking { .. }
             | Target::Nest { .. }
             | Target::PiSession { .. }
-            | Target::MarkdownHeading { .. } => return None,
+            | Target::PiChoice(_)
+            | Target::PiCommand { .. }
+            | Target::PiExchange(_)
+            | Target::MarkdownHeading { .. }
+            | Target::Register(_)
+            | Target::Exploration(_) => return None,
         })
     }
 }

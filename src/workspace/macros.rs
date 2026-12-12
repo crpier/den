@@ -1,5 +1,9 @@
 //! Workspace-local sequences of frontend-independent commands.
-use super::{Effect, SearchRequest, Workspace, search::RecordedSearch};
+use super::{
+    Effect, SearchRequest, Workspace,
+    modal_target::{EditSession, Editor, ModalTarget},
+    search::RecordedSearch,
+};
 use crate::editing::{Command, MAX_COUNT, Mode, Operator};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -38,10 +42,14 @@ struct Recording {
 }
 
 #[derive(Default)]
-pub(super) struct Macros {
+pub(super) struct MacroSlots {
     slots: BTreeMap<char, Arc<[Step]>>,
-    recording: Option<Recording>,
     last: Option<char>,
+}
+
+#[derive(Default)]
+pub(super) struct Macros {
+    recording: Option<Recording>,
     stack: Vec<Frame>,
     steps_left: usize,
     text_left: usize,
@@ -51,11 +59,6 @@ pub(super) struct Macros {
 }
 
 impl Macros {
-    pub(super) fn swap_slots(&mut self, other: &mut Self) {
-        std::mem::swap(&mut self.slots, &mut other.slots);
-        std::mem::swap(&mut self.last, &mut other.last);
-    }
-
     fn text_size(command: &Command) -> usize {
         match command {
             Command::Insert(text)
@@ -99,6 +102,7 @@ impl Macros {
             | Command::GitBlameFile
             | Command::GitReset
             | Command::GitResetAll
+            | Command::PickRegisters
             | Command::PickQuickfix
             | Command::QuickfixJump { .. }
             | Command::QuickfixEdge { .. }
@@ -112,6 +116,7 @@ impl Macros {
             | Command::PickTodos
             | Command::PickKeybindings
             | Command::TodoJump { .. }
+            | Command::PiJump { .. }
             | Command::HeadingJump { .. }
             | Command::PickMarkdownHeadings
             | Command::RenameSymbol
@@ -229,19 +234,19 @@ impl Macros {
     }
 }
 
-impl Workspace {
+impl Editor<'_> {
     pub(super) fn invalidate_macro_recording(&mut self) {
         self.stop_recording("unsupported action");
     }
 
     pub(super) fn stop_recording(&mut self, reason: &str) {
-        if !self.repeating
+        if !self.state.repeating
             && !self.replaying_macro()
-            && let Some(recording) = self.macros.recording.take()
+            && let Some(recording) = self.state.macros.recording.take()
         {
             self.modal.set_recording(false);
             let slot = recording.slot;
-            self.message = if self.macros.slots.contains_key(&slot) {
+            *self.message = if self.macro_slots.slots.contains_key(&slot) {
                 format!("Recording {slot} stopped: {reason}; previous {slot} kept")
             } else {
                 format!("Recording {slot} stopped: {reason}")
@@ -250,7 +255,7 @@ impl Workspace {
     }
 
     pub(super) fn capture_macro_command(&mut self, command: &Command) {
-        if self.macros.recording.is_none() || self.repeating || self.replaying_macro() {
+        if self.state.macros.recording.is_none() || self.state.repeating || self.replaying_macro() {
             return;
         }
         if !Macros::recordable(command) {
@@ -291,7 +296,7 @@ impl Workspace {
     }
 
     fn capture_step(&mut self, step: Step) {
-        let Some(recording) = &mut self.macros.recording else {
+        let Some(recording) = &mut self.state.macros.recording else {
             return;
         };
         recording.bytes = recording.bytes.saturating_add(step.bytes());
@@ -306,14 +311,14 @@ impl Workspace {
         if let Some(name) = name {
             if !name.is_ascii_alphabetic()
                 || self.modal.mode() != Mode::Normal
-                || self.macros.recording.is_some()
+                || self.state.macros.recording.is_some()
             {
-                self.message = "Start recording into a letter slot in normal mode".into();
+                *self.message = "Start recording into a letter slot in normal mode".into();
                 return;
             }
             let key = name.to_ascii_lowercase();
             let commands = if name.is_ascii_uppercase() {
-                self.macros
+                self.macro_slots
                     .slots
                     .get(&key)
                     .map_or_else(Vec::new, |old| old.to_vec())
@@ -321,83 +326,225 @@ impl Workspace {
                 Vec::new()
             };
             let bytes = commands.iter().map(Step::bytes).sum();
-            self.macros.recording = Some(Recording {
+            self.state.macros.recording = Some(Recording {
                 slot: key,
                 steps: commands,
                 bytes,
             });
             self.modal.set_recording(true);
-        } else if let Some(recording) = self.macros.recording.take() {
+        } else if let Some(recording) = self.state.macros.recording.take() {
             self.modal.set_recording(false);
-            self.macros
+            self.macro_slots
                 .slots
                 .insert(recording.slot, recording.steps.into());
         }
     }
 
-    pub(super) fn play_macro(&mut self, name: char, count: usize) -> Option<Effect> {
+    pub(super) fn push_macro(&mut self, name: char, count: usize) -> bool {
         if self.modal.mode() != Mode::Normal {
-            self.message = "Macro playback starts in normal mode".into();
-            return None;
+            *self.message = "Macro playback starts in normal mode".into();
+            return false;
         }
         let Some(key) = (if name == '@' {
-            self.macros.last
+            self.macro_slots.last
         } else {
             Some(name.to_ascii_lowercase())
         }) else {
-            self.message = "No macro played yet".into();
-            return None;
+            *self.message = "No macro played yet".into();
+            return false;
         };
         let Some(commands) = self
-            .macros
+            .macro_slots
             .slots
             .get(&key)
             .cloned()
             .filter(|slot| !slot.is_empty())
         else {
-            self.message = format!("Macro @{key} is empty");
-            return None;
+            *self.message = format!("Macro @{key} is empty");
+            return false;
         };
-        if self.macros.stack.iter().any(|frame| frame.slot == key) {
-            self.macros.stopped = true;
-            self.message = "Recursive macro playback stopped".into();
-            return None;
+        if self
+            .state
+            .macros
+            .stack
+            .iter()
+            .any(|frame| frame.slot == key)
+        {
+            self.state.macros.stopped = true;
+            *self.message = "Recursive macro playback stopped".into();
+            return false;
         }
-        if self.macros.stack.is_empty() {
-            self.macros.last = Some(key);
-            self.macros.steps_left = MAX_STEPS;
-            self.macros.text_left = MAX_TEXT;
-            self.macros.edit_bytes_left = MAX_EDIT_BYTES;
-            self.macros.edits_left = MAX_STEPS;
-            self.macros.stopped = false;
+        if self.state.macros.stack.is_empty() {
+            self.macro_slots.last = Some(key);
+            self.state.macros.steps_left = MAX_STEPS;
+            self.state.macros.text_left = MAX_TEXT;
+            self.state.macros.edit_bytes_left = MAX_EDIT_BYTES;
+            self.state.macros.edits_left = MAX_STEPS;
+            self.state.macros.stopped = false;
         }
         self.message.clear();
-        self.macros.stack.push(Frame {
+        self.state.macros.stack.push(Frame {
             slot: key,
             steps: commands,
             next: 0,
             remaining: count.clamp(1, MAX_COUNT),
         });
-        // Nested @ calls push a frame; only the outermost call drives the loop.
-        if self.macros.stack.len() > 1 {
-            return None;
+        // A nested @ pushes a frame; only the outer caller drives the loop.
+        self.state.macros.stack.len() == 1
+    }
+
+    pub(super) fn replaying_macro(&self) -> bool {
+        self.state.macros.is_playing()
+    }
+}
+
+impl Macros {
+    pub(super) fn is_playing(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    pub(super) fn recording_slot(&self) -> Option<char> {
+        self.recording.as_ref().map(|recording| recording.slot)
+    }
+}
+
+impl Workspace {
+    pub(super) fn invalidate_macro_recording(&mut self) {
+        self.stop_recording("unsupported action");
+    }
+
+    pub(super) fn stop_recording(&mut self, reason: &str) {
+        if self.recording_macro().is_some() {
+            self.editor().stop_recording(reason);
         }
-        self.run_macro().map(Effect::Search)
+    }
+
+    pub(super) fn capture_macro_command(&mut self, command: &Command) {
+        if self.recording_macro().is_some() {
+            self.editor().capture_macro_command(command);
+        }
+    }
+
+    pub(super) fn capture_macro_search(&mut self, search: RecordedSearch) {
+        self.editor().capture_macro_search(search);
+    }
+
+    pub(super) fn play_macro(&mut self, name: char, count: usize) -> Option<Effect> {
+        if self.editor().push_macro(name, count) {
+            Replay::Workspace(self).run_macro().map(Effect::Search)
+        } else {
+            None
+        }
     }
 
     pub(super) fn resume_macro(&mut self, stack: Vec<Frame>) -> Option<SearchRequest> {
-        self.macros.stack = stack;
-        let request = self.run_macro();
+        self.edit_state.macros.stack = stack;
+        let request = Replay::Workspace(self).run_macro();
         self.prepare_active_viewport();
         request
     }
 
+    pub(super) fn replaying_macro(&self) -> bool {
+        self.edit_state.macros.is_playing()
+    }
+
+    pub fn recording_macro(&self) -> Option<char> {
+        self.edit_state.macros.recording_slot()
+    }
+}
+
+impl ModalTarget {
+    pub(super) fn play_macro(&mut self, session: &mut EditSession<'_>, name: char, count: usize) {
+        if self.editor(session).push_macro(name, count) {
+            Replay::Local(self, session).run_macro();
+        }
+    }
+}
+
+// Playback drives one stack regardless of target. Only a workspace can
+// resume a suspended macro after an asynchronous search.
+enum Replay<'a, 'session> {
+    Workspace(&'a mut Workspace),
+    Local(&'a mut ModalTarget, &'a mut EditSession<'session>),
+}
+
+impl Replay<'_, '_> {
+    fn mode(&self) -> Mode {
+        match self {
+            Self::Workspace(workspace) => workspace.modal.mode(),
+            Self::Local(target, _) => target.modal.mode(),
+        }
+    }
+
+    fn macros(&mut self) -> &mut Macros {
+        match self {
+            Self::Workspace(workspace) => &mut workspace.edit_state.macros,
+            Self::Local(target, _) => &mut target.state.macros,
+        }
+    }
+
+    fn message(&mut self) -> &mut String {
+        match self {
+            Self::Workspace(workspace) => &mut workspace.message,
+            Self::Local(target, _) => &mut target.message,
+        }
+    }
+
+    fn execute_step(&mut self, command: Command) -> Option<Effect> {
+        match self {
+            Self::Workspace(workspace) => workspace.execute(command),
+            Self::Local(target, session) => target.execute(command, session),
+        }
+    }
+
+    fn charge_search(&mut self, bytes: usize) -> bool {
+        match self {
+            Self::Workspace(workspace) => {
+                workspace
+                    .edit_state
+                    .macros
+                    .charge_step(1, bytes, true, &mut workspace.message)
+            }
+            Self::Local(target, _) => {
+                target
+                    .state
+                    .macros
+                    .charge_step(1, bytes, true, &mut target.message)
+            }
+        }
+    }
+
+    fn replay_search(&mut self, search: RecordedSearch) -> Option<Effect> {
+        match self {
+            Self::Workspace(workspace) => workspace.replay_search(search),
+            Self::Local(target, session) => target.editor(session).replay_search(search),
+        }
+    }
+
+    fn cancel_search(&mut self) {
+        match self {
+            Self::Workspace(workspace) => workspace.cancel_search(),
+            Self::Local(target, _) => target.cancel_search(),
+        }
+    }
+
+    fn abort_macro_edit(&mut self) {
+        match self {
+            Self::Workspace(workspace) => workspace.editor().abort_macro_edit(),
+            Self::Local(target, session) => target.editor(session).abort_macro_edit(),
+        }
+    }
+
     fn run_macro(&mut self) -> Option<SearchRequest> {
-        while let Some(frame) = self.macros.stack.last_mut() {
+        loop {
+            let normal = self.mode() == Mode::Normal;
+            let Some(frame) = self.macros().stack.last_mut() else {
+                break;
+            };
             if frame.next == frame.steps.len() {
                 frame.remaining -= 1;
-                if frame.remaining == 0 || self.modal.mode() != Mode::Normal {
-                    self.macros.stack.pop();
+                if frame.remaining == 0 || !normal {
+                    self.macros().stack.pop();
                     continue;
                 }
                 frame.next = 0;
@@ -405,59 +552,46 @@ impl Workspace {
             let step = frame.steps[frame.next].clone();
             frame.next += 1;
             let effect = match step {
-                Step::Edit(mode, command) if mode == self.modal.mode() => self.execute(command),
+                Step::Edit(mode, command) if mode == self.mode() => self.execute_step(command),
                 Step::Edit(..) => {
-                    self.message = "Macro playback stopped (editing mode changed)".into();
+                    *self.message() = "Macro playback stopped (editing mode changed)".into();
                     break;
                 }
                 Step::Search(search) => {
-                    if !self
-                        .macros
-                        .charge_step(1, search.bytes(), true, &mut self.message)
-                    {
+                    if !self.charge_search(search.bytes()) {
                         break;
                     }
                     self.replay_search(search)
                 }
             };
-            if self.macros.stopped || !self.message.is_empty() {
+            if self.macros().stopped || !self.message().is_empty() {
                 break;
             }
             if let Some(effect) = effect {
                 if let Effect::Search(request) = effect
-                    && self.prompt_limit.is_none()
+                    && let Self::Workspace(workspace) = self
                 {
-                    self.view
+                    workspace
+                        .view
                         .search
-                        .suspend_macro(std::mem::take(&mut self.macros.stack));
+                        .suspend_macro(std::mem::take(&mut workspace.edit_state.macros.stack));
                     return Some(request);
                 }
                 self.cancel_search();
-                self.message = "Macro playback stopped (unsupported effect)".into();
+                *self.message() = "Macro playback stopped (unsupported effect)".into();
                 break;
             }
         }
-        if !self.macros.stack.is_empty() || self.modal.mode() != Mode::Normal {
-            self.macros.stack.clear();
-            let feedback = std::mem::take(&mut self.message);
+        if !self.macros().stack.is_empty() || self.mode() != Mode::Normal {
+            self.macros().stack.clear();
+            let feedback = std::mem::take(self.message());
             self.abort_macro_edit();
-            self.message = if feedback.is_empty() {
+            *self.message() = if feedback.is_empty() {
                 "Macro ended outside Normal mode".into()
             } else {
                 feedback
             };
         }
         None
-    }
-
-    pub(super) fn replaying_macro(&self) -> bool {
-        !self.macros.stack.is_empty()
-    }
-
-    pub fn recording_macro(&self) -> Option<char> {
-        self.macros
-            .recording
-            .as_ref()
-            .map(|recording| recording.slot)
     }
 }

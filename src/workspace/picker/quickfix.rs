@@ -96,9 +96,15 @@ impl Destination {
             | Target::Branch { .. }
             | Target::Project(_)
             | Target::PiModel { .. }
+            | Target::PiThinking { .. }
             | Target::Nest { .. }
             | Target::PiSession { .. }
-            | Target::MarkdownHeading { .. } => return None,
+            | Target::PiChoice(_)
+            | Target::PiCommand { .. }
+            | Target::PiExchange(_)
+            | Target::MarkdownHeading { .. }
+            | Target::Register(_)
+            | Target::Exploration(_) => return None,
         };
         let code = matches!(target, Target::Lookup(hit) if hit.symbol.is_none());
         Some(Self::File(Arc::new(FileLocation {

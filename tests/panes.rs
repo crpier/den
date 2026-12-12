@@ -666,6 +666,84 @@ fn asynchronous_saves_and_reloads_are_routed_to_the_originating_document() {
 }
 
 #[test]
+fn background_save_and_quit_keeps_newer_edits_and_both_tab_carets() {
+    for conflict in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared.txt");
+        let other = dir.path().join("other.txt");
+        fs::write(&shared, "alpha\nbravo\ncharlie\n").unwrap();
+        fs::write(&other, "stay\nput\n").unwrap();
+        let mut w = Workspace::open(&shared).unwrap();
+        let origin = w.active_pane();
+        let target = w.active_document_id();
+        let Some(Effect::Save {
+            request,
+            quit_after,
+        }) = keys(&mut w, "j2li!\x1b:wq\n")
+        else {
+            panic!("expected a save-and-quit request: {}", w.message);
+        };
+        open(&mut w, "tabnew", &shared);
+        assert!(keys(&mut w, "ggli?\x1b:w\n").is_none());
+        assert!(w.message.contains("already in progress"), "{}", w.message);
+        open(&mut w, "e", &other);
+        keys(&mut w, "jli#\x1b");
+
+        let expected_disk: &[u8] = if conflict {
+            let external = b"external\nbravo\ncharlie\n";
+            fs::write(&shared, external).unwrap();
+            external
+        } else {
+            b"alpha\nbr!avo\ncharlie\n"
+        };
+        let result = request.write();
+        assert_eq!(result.is_err(), conflict);
+        w.finish_pane_save(target, origin, result, quit_after);
+        assert!(!w.should_quit);
+        assert_eq!(w.tab_count(), 2);
+        assert_eq!(w.document.path(), Some(other.as_path()));
+        assert_eq!(text(&w), "stay\np#ut\n");
+        assert!(w.document.is_dirty());
+        assert_eq!((w.cursor_line(), w.cursor_column()), (1, 1));
+        assert_eq!(fs::read(&other).unwrap(), b"stay\nput\n");
+        assert_eq!(fs::read(&shared).unwrap(), expected_disk);
+
+        w.handle(Input::Control('6'));
+        assert_eq!(w.document.path(), Some(shared.as_path()));
+        assert_eq!((w.cursor_line(), w.cursor_column()), (0, 1));
+        assert_eq!(text(&w), "a?lpha\nbr!avo\ncharlie\n");
+        assert!(w.document.is_dirty());
+        keys(&mut w, "gT");
+        assert_eq!(w.active_pane(), origin);
+        assert_eq!((w.cursor_line(), w.cursor_column()), (1, 2));
+        assert_eq!(text(&w), "a?lpha\nbr!avo\ncharlie\n");
+        assert!(w.document.is_dirty());
+
+        if conflict {
+            let Some(Effect::Reload(compare)) = keys(&mut w, ":compare\n") else {
+                panic!("expected to be able to review the conflict: {}", w.message);
+            };
+            w.finish_reload(compare.read());
+            keys(&mut w, "m\n");
+        }
+        let Some(Effect::Save {
+            request,
+            quit_after,
+        }) = keys(&mut w, ":w\n")
+        else {
+            panic!("expected a retry for the originating buffer: {}", w.message);
+        };
+        w.finish_pane_save(target, origin, Ok(request.write().unwrap()), quit_after);
+        assert!(!w.should_quit);
+        assert_eq!(w.tab_count(), 2);
+        assert_eq!(w.active_pane(), origin);
+        assert!(!w.document.is_dirty());
+        assert_eq!(fs::read(&shared).unwrap(), b"a?lpha\nbr!avo\ncharlie\n");
+        assert_eq!(fs::read(&other).unwrap(), b"stay\nput\n");
+    }
+}
+
+#[test]
 fn search_clipboard_and_open_results_cannot_jump_into_another_pane() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("other");

@@ -8,7 +8,7 @@ pub const PROMPT_HISTORY_LIMIT: usize = 64;
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
-pub(super) struct History(VecDeque<String>);
+pub(in crate::workspace) struct History(VecDeque<String>);
 
 #[derive(Default)]
 pub(in crate::workspace) struct PromptHistories {
@@ -16,7 +16,6 @@ pub(in crate::workspace) struct PromptHistories {
     pub(super) submitted_commands: History,
     pub(super) last_ex: Option<LastEx>,
     pub(super) local: [History; SearchMode::COUNT],
-    pub(super) tree: History,
     pub(super) project: History,
 }
 
@@ -52,7 +51,7 @@ impl<'a> PromptSuggestions<'a> {
 }
 
 impl History {
-    pub(super) fn remember(&mut self, text: String) {
+    pub(in crate::workspace) fn remember(&mut self, text: String) {
         if text.is_empty() {
             return;
         }

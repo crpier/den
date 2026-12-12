@@ -6,7 +6,7 @@ use crate::{
 
 #[derive(Clone, Copy)]
 pub(in crate::workspace) enum Destination {
-    Pi,
+    Pi { generation: u64 },
     Nest { id: u64, fork: bool },
 }
 
@@ -53,7 +53,7 @@ impl Workspace {
                 unsaved,
             } => {
                 let mut rows = vec![match destination {
-                    Destination::Pi => "Pi quote won't fit",
+                    Destination::Pi { .. } => "Pi quote won't fit",
                     Destination::Nest { .. } => "Nest quote won't fit",
                 }];
                 if excerpt.is_some() {
@@ -119,7 +119,7 @@ impl Workspace {
             return None;
         }
         let limit = match destination {
-            Destination::Pi => pi::MAX_DRAFT_BYTES,
+            Destination::Pi { .. } => pi::MAX_DRAFT_BYTES,
             Destination::Nest { .. } => nest::MAX_DRAFT_BYTES,
         };
         let room = limit.saturating_sub(used + if used == 0 { 0 } else { 2 });
@@ -142,8 +142,7 @@ impl Workspace {
         }
         let text = self.document.slice(range.start..end);
         let quote = |text: &str, clipped| {
-            let fence =
-                "~".repeat(3.max(1 + text.split(|c| c != '~').map(str::len).max().unwrap_or(0)));
+            let fence = super::pi::annotations::tilde_fence(text);
             let newline = if text.ends_with('\n') { "" } else { "\n" };
             let note = if clipped { " (excerpt)" } else { "" };
             let mut quote =
@@ -202,8 +201,8 @@ impl Workspace {
 
     fn apply_annotation(&mut self, destination: Destination, quote: String) -> Option<Effect> {
         match destination {
-            Destination::Pi => {
-                self.append_pi_annotation(&quote);
+            Destination::Pi { generation } => {
+                self.append_pi_annotation(generation, &quote);
                 None
             }
             Destination::Nest { id, fork } => self.apply_nest_annotation(id, fork, quote),

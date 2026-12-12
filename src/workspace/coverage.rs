@@ -162,15 +162,15 @@ struct Location {
 #[derive(Clone, Eq, PartialEq)]
 enum Cursor {
     Source(usize),
-    Diff {
-        path: PathBuf,
-        hunk: usize,
-        row: usize,
-        column: usize,
-        working_cursor: Option<usize>,
-        preview_row: Option<usize>,
-        tree_focus: bool,
-    },
+    Diff { path: PathBuf, surface: DiffSurface },
+}
+
+#[derive(Clone, Eq, PartialEq)]
+enum DiffSurface {
+    Working(usize),
+    Snapshot(usize),
+    Hunk(usize),
+    Tree,
 }
 
 #[derive(Eq, PartialEq)]
@@ -189,6 +189,7 @@ struct BeforeStart {
 #[derive(Default)]
 pub(super) struct Explorations {
     sets: BTreeMap<u64, Coverage>,
+    show_coverage_shading: bool,
     active: Option<u64>,
     suspended: Option<u64>,
     previous: Option<u64>,
@@ -248,6 +249,10 @@ impl Workspace {
         self.explorations.sets.values()
     }
 
+    pub(crate) fn show_coverage_shading(&self) -> bool {
+        self.explorations.show_coverage_shading
+    }
+
     pub(super) fn coverage_command(&mut self, command: CoverageCommand) {
         match command {
             CoverageCommand::File | CoverageCommand::Quickfix => {
@@ -279,6 +284,14 @@ impl Workspace {
                     || "No exploration in progress".into(),
                     |set| format!("Exploration: {}", set.status()),
                 );
+            }
+            CoverageCommand::ToggleShading => {
+                if self.active_coverage().is_none() {
+                    self.message = "No active exploration; use Space xx".into();
+                } else {
+                    self.explorations.show_coverage_shading =
+                        !self.explorations.show_coverage_shading;
+                }
             }
             CoverageCommand::Stop => {
                 if let Some(id) = self.explorations.active {
@@ -566,17 +579,21 @@ impl Workspace {
         let cursor = self
             .diff_viewer(pane)
             .and_then(|viewer| {
+                let surface = if viewer.tree_focus {
+                    DiffSurface::Tree
+                } else if let Some(reader) = self
+                    .preview()
+                    .and_then(|preview| preview.comparison.as_ref())
+                {
+                    DiffSurface::Hunk(reader.buffer.view.search_origin_or_cursor())
+                } else if let Some(snapshot) = &viewer.snapshot {
+                    DiffSurface::Snapshot(snapshot.buffer.view.search_origin_or_cursor())
+                } else {
+                    DiffSurface::Working(self.view.cursor)
+                };
                 Some(Cursor::Diff {
                     path: viewer.data.selected.as_ref()?.path.clone(),
-                    hunk: viewer.hunk,
-                    row: viewer.offset,
-                    column: viewer.horizontal,
-                    working_cursor: viewer.editable.then_some(self.view.cursor),
-                    preview_row: self
-                        .preview()
-                        .filter(|preview| preview.cursor.focused)
-                        .map(|preview| preview.cursor.row()),
-                    tree_focus: viewer.tree_focus,
+                    surface,
                 })
             })
             .unwrap_or(Cursor::Source(self.view.cursor));
@@ -613,11 +630,19 @@ impl Workspace {
         async_jump: bool,
         apply: impl FnOnce(&mut Self) -> T,
     ) -> T {
+        // A live search may have moved the displayed caret already. Neither
+        // that preview nor restoring its origin on cancellation is a visit.
+        // Acceptance measures its own jump from the restored origin, even
+        // when Keymaps temporarily owns input over the search prompt.
         let before = self
             .explorations
             .active
+            .filter(|_| self.search_drafts.is_none())
             .map(|id| (id, self.coverage_location()));
-        let was_visual = matches!(self.modal.mode(), Mode::Visual(_));
+        let mode = self
+            .diff_text()
+            .map_or_else(|| self.modal.mode(), |target| target.modal.mode());
+        let was_visual = matches!(mode, Mode::Visual(_));
         let result = apply(self);
         if let Some((id, before)) = before
             && (async_jump || !was_visual)
@@ -641,31 +666,21 @@ impl Workspace {
 
     fn coverage_focused(&self) -> bool {
         self.modal.is_idle_normal()
-            && !self.coverage_menu_open()
-            && self.preview().is_none_or(|preview| {
-                preview.cursor.focused
-                    && matches!(preview.content, PreviewContent::ComparisonHunk { .. })
-            })
-            && self.prompt.is_none()
-            && self.prompt_limit.is_none()
-            && self.picker.is_none()
-            && !self.picker_opening()
-            && !self.command_opening()
-            && self.direct_search_feedback().is_none()
-            && !self.has_refactor_input()
-            && self.history_selection.is_none()
-            && !self.quickfix_focused()
-            && !self.terminal_input_mode()
-            && !self.reviewing_git_stage()
-            && self.explorer_review().is_none()
-            && !self.confirming_buffer_close()
-            && !self.reviewing_quit()
-            && self.disk_comparison().is_none()
-            && !self.comparison_pending()
-            && self.agent_choice.is_none()
-            && self.active_report().is_none()
-            && !self.reviewing_substitution()
-            && self.spell_menu().is_none()
+            && self
+                .diff_text()
+                .is_none_or(|target| target.modal.is_idle_normal())
+            && self.coverage_target_focused()
+    }
+
+    fn coverage_target_focused(&self) -> bool {
+        use super::InputOwner;
+        match self.input_owner() {
+            InputOwner::Editor | InputOwner::Diff => self.preview().is_none(),
+            InputOwner::Preview => self.preview().is_some_and(|preview| {
+                matches!(preview.content, PreviewContent::ComparisonHunk { .. })
+            }),
+            _ => false,
+        }
     }
 
     fn coverage_sample(&self) -> Option<Sample> {
@@ -819,8 +834,20 @@ impl Workspace {
             self.explorations.dirty.insert(id);
         }
         if visual {
-            self.take_selection();
-            self.clamp_cursor();
+            if let Some(target) = self.diff_text_mut() {
+                super::modal_target::take_selection(&mut target.view, &mut target.modal);
+                target.view.cursor = super::modal_target::clamped_cursor(
+                    &target.document,
+                    target.view.cursor,
+                    Mode::Normal,
+                    false,
+                    None,
+                );
+                target.prepare_viewport();
+            } else {
+                self.take_selection();
+                self.clamp_cursor();
+            }
         }
         self.message = if seen {
             "Marked visited".into()
@@ -855,7 +882,7 @@ impl Workspace {
         let file = set.files.get(self.source_coverage_path(pane)?)?;
         let id = self.pane_document_id(pane)?;
         let stamp = Stamp::new(id, self.document_by_id(id)?);
-        // Never paint stale marks before layout reconciles the revision.
+        // Never show stale visits before layout reconciles the revision.
         static UNSEEN: FileCoverage = FileCoverage::UNSEEN;
         Some(if file.stamp == Some(stamp) {
             file
@@ -918,6 +945,7 @@ impl Workspace {
         directional
             .or(wrap)
             .map(|(path, line)| (path.clone(), line))
+            .or_else(|| self.unseen_removed_in_working_hunk(backward))
     }
 }
 
@@ -926,16 +954,13 @@ fn same_view_kind(before: &Cursor, after: &Cursor) -> bool {
         (Cursor::Source(_), Cursor::Source(_)) => true,
         (
             Cursor::Diff {
-                tree_focus: false,
-                preview_row: before,
-                ..
+                surface: before, ..
             },
-            Cursor::Diff {
-                tree_focus: false,
-                preview_row: after,
-                ..
-            },
-        ) => before.is_some() == after.is_some(),
+            Cursor::Diff { surface: after, .. },
+        ) => {
+            !matches!(before, DiffSurface::Tree)
+                && std::mem::discriminant(before) == std::mem::discriminant(after)
+        }
         _ => false,
     }
 }

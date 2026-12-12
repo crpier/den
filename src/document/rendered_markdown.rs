@@ -1,6 +1,7 @@
 //! CommonMark projection for a read-only document. Byte ranges address the
 //! projected UTF-8 text, never the source file.
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs::File,
     io::{self, Read},
@@ -52,6 +53,9 @@ struct Projection {
     verbatim: Vec<Range<usize>>,
     fences: Vec<CodeFence>,
     pi_blocks: Vec<(usize, PiBlock)>,
+    pi_entries: Vec<PiEntry>,
+    pi_details: HashMap<u64, PiToolDetail>,
+    pi_tones: Vec<(Range<usize>, PiTone)>,
     pi_tool_layout: u64,
     links: Vec<(Range<usize>, String)>,
     tables: Vec<MarkdownTable>,
@@ -86,7 +90,10 @@ pub(crate) struct RenderedMarkdown {
     pub(crate) fences: Arc<[CodeFence]>,
     pub(crate) pi_folds: Vec<(usize, u64)>,
     pub(crate) pi_blocks: Vec<(usize, PiBlock)>,
+    pub(crate) pi_entries: Vec<PiEntry>,
+    pub(crate) pi_details: HashMap<u64, PiToolDetail>,
     pub(crate) pi_tool_layout: u64,
+    pi_tones: Vec<(Range<usize>, PiTone)>,
     spans: Vec<(Range<usize>, u8)>,
     verbatim: Vec<Range<usize>>,
     links: Vec<(Range<usize>, String)>,
@@ -99,10 +106,16 @@ pub(crate) struct RenderedMarkdown {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PiBlock {
     Message(u64),
+    Body(u64, usize),
     Metrics(u64),
-    Live,
+    Thinking(u64),
+    Compaction(u64),
+    Error(u64),
     Tool { key: u64, turn: u64, foldable: bool },
     Summary(u64),
+    HistoryHeading,
+    HistoryBoundary,
+    HistoryFooter,
 }
 
 impl PiBlock {
@@ -113,9 +126,115 @@ impl PiBlock {
                 foldable: true,
                 ..
             }
-            | Self::Summary(key) => Some(key),
+            | Self::Summary(key)
+            | Self::Thinking(key)
+            | Self::Compaction(key) => Some(key),
             _ => None,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PiEntryKind {
+    User,
+    Assistant,
+    Tool,
+    Error,
+    Compaction,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PiEntry {
+    pub(crate) offset: usize,
+    pub(crate) key: u64,
+    pub(crate) kind: PiEntryKind,
+    pub(crate) native_id: Option<Arc<str>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PiToolDetail {
+    pub(crate) path: Option<Arc<str>>,
+    pub(crate) result: Option<PiToolResult>,
+    pub(crate) diff: Option<PiToolDiff>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PiToolDiff {
+    pub(crate) text: Arc<str>,
+    pub(crate) partial: bool,
+    pub(crate) clipped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PiToolResult {
+    pub(crate) text: Arc<str>,
+    pub(crate) partial: bool,
+    pub(crate) error: bool,
+    pub(crate) den_clipped: bool,
+    pub(crate) pi_clipped: bool,
+    pub(crate) non_text: bool,
+}
+
+impl PiToolResult {
+    pub(crate) fn notices(&self) -> impl Iterator<Item = &'static str> {
+        [
+            self.partial.then_some("Partial output from Pi."),
+            self.pi_clipped
+                .then_some("Pi clipped this result before sending it to Den."),
+            self.den_clipped
+                .then_some("Result clipped by Den's size limit."),
+            self.non_text.then_some("Non-text result content omitted."),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PiTone {
+    #[default]
+    Plain,
+    Tool,
+    Path,
+    Field,
+    Live,
+    Notice,
+    Success,
+    Trouble,
+    Muted,
+    Thinking,
+    Compaction,
+    Addition,
+    Deletion,
+}
+
+impl PiTone {
+    pub(super) fn at(spans: &[(Range<usize>, Self)], offset: usize) -> Self {
+        spans
+            .get(spans.partition_point(|(range, _)| range.end <= offset))
+            .filter(|(range, _)| range.contains(&offset))
+            .map_or(Self::Plain, |(_, tone)| *tone)
+    }
+}
+
+pub(crate) enum PiFragment<'a> {
+    Markdown(&'a str),
+    Line(Vec<(Cow<'a, str>, PiTone)>),
+    Literal(Cow<'a, str>, Option<FenceLanguage>, PiTone),
+}
+
+#[derive(Default)]
+pub(crate) struct PiSection<'a> {
+    pub(crate) block: Option<PiBlock>,
+    pub(crate) entries: Vec<(u64, PiEntryKind, Option<Arc<str>>)>,
+    pub(crate) fragments: Vec<PiFragment<'a>>,
+    pub(crate) detail: Option<PiToolDetail>,
+}
+
+impl<'a> PiSection<'a> {
+    pub(crate) fn line(&mut self, text: impl Into<Cow<'a, str>>, tone: PiTone) {
+        self.fragments
+            .push(PiFragment::Line(vec![(text.into(), tone)]));
     }
 }
 
@@ -260,6 +379,10 @@ impl RenderedMarkdown {
             .is_some_and(|range| range.contains(&offset))
     }
 
+    pub(crate) fn pi_tone_at(&self, offset: usize) -> PiTone {
+        PiTone::at(&self.pi_tones, offset)
+    }
+
     pub(crate) fn marks_at(&self, offset: usize) -> u8 {
         self.spans
             .get(self.spans.partition_point(|(span, _)| span.end <= offset))
@@ -356,20 +479,28 @@ pub(crate) fn render_pi_sections<'a>(
     sections: impl IntoIterator<Item = (Option<PiBlock>, &'a str)>,
     tool_layout: u64,
 ) -> io::Result<Document> {
-    render_agent(sections, Source::Pi, tool_layout)
-}
-
-pub(crate) fn render_nest<'a>(sections: impl IntoIterator<Item = &'a str>) -> io::Result<Document> {
-    render_agent(
-        sections.into_iter().map(|text| (None, text)),
-        Source::Nest,
-        0,
+    render_pi_transcript(
+        sections.into_iter().map(|(block, text)| PiSection {
+            block,
+            fragments: vec![PiFragment::Markdown(text)],
+            ..PiSection::default()
+        }),
+        tool_layout,
     )
 }
 
-fn render_agent<'a>(
-    sections: impl IntoIterator<Item = (Option<PiBlock>, &'a str)>,
-    source: Source,
+pub(crate) fn render_nest<'a>(sections: impl IntoIterator<Item = &'a str>) -> io::Result<Document> {
+    let mut output = Projection::default();
+    let mut heading_counts = HashMap::new();
+    for section in sections {
+        output.break_at(true);
+        output.agent_markdown(section, &mut heading_counts)?;
+    }
+    Ok(render_projection(output.finish(), Source::Nest, None))
+}
+
+pub(crate) fn render_pi_transcript<'a>(
+    sections: impl IntoIterator<Item = PiSection<'a>>,
     pi_tool_layout: u64,
 ) -> io::Result<Document> {
     let mut output = Projection {
@@ -377,38 +508,66 @@ fn render_agent<'a>(
         ..Projection::default()
     };
     let mut heading_counts = HashMap::new();
-    for (block, section) in sections {
-        // Parse each message separately: an unfinished fence or HTML block
-        // must not change the rendering of the next message.
-        output.break_at(true);
+    let mut previous_compact = false;
+    for PiSection {
+        block,
+        entries,
+        fragments,
+        detail,
+    } in sections
+    {
+        let compact = fragments.len() == 1
+            && matches!(block, Some(PiBlock::Tool { .. } | PiBlock::Summary(_)));
+        output.break_at(!(previous_compact && compact));
+        previous_compact = compact;
         let start = output.text.len();
-        let first_heading = output.headings.len();
-        let first_span = output.spans.len();
-        project_section(section, &mut output, &mut heading_counts, false)?;
-        if let Some(block) = block
-            && output.text.len() > start
-        {
-            output.pi_blocks.push((start, block));
-        }
-        let mark = match section.lines().next() {
-            Some(PI_USER_HEADING) => Some(Mark::PiUser),
-            Some(PI_ASSISTANT_HEADING) => Some(Mark::PiAssistant),
-            _ => None,
-        };
-        if let Some(mark) = mark
-            && let Some((_, heading)) = output.headings.get(first_heading)
-        {
-            for (range, style) in &mut output.spans[first_span..] {
-                if range.start >= heading.range.end {
-                    break;
+        for fragment in fragments {
+            output.break_at(matches!(fragment, PiFragment::Markdown(_)));
+            match fragment {
+                PiFragment::Markdown(text) => output.agent_markdown(text, &mut heading_counts)?,
+                PiFragment::Line(parts) => {
+                    for (text, tone) in parts {
+                        output.pi_text(&text, tone);
+                    }
                 }
-                if heading.range.contains(&range.start) {
-                    *style |= mark as u8;
+                PiFragment::Literal(text, language, tone) => {
+                    let start = output.text.len();
+                    output.pi_text(&text, tone);
+                    let range = start..output.text.len();
+                    if !range.is_empty() {
+                        output.verbatim.push(range.clone());
+                        if let Some(language) = language
+                            && output.fences.len() < MAX_HIGHLIGHTED_FENCES
+                        {
+                            output.fences.push(CodeFence { range, language });
+                        }
+                    }
                 }
             }
+            if output.text.len() > MAX_RENDERED_BYTES {
+                return Err(io::Error::other(
+                    "Pi transcript exceeds the rendering limit",
+                ));
+            }
+        }
+        if output.text.len() > start {
+            if let Some(block) = block {
+                output.pi_blocks.push((start, block));
+                if let (PiBlock::Tool { key, .. }, Some(detail)) = (block, detail) {
+                    output.pi_details.insert(key, detail);
+                }
+            }
+            output
+                .pi_entries
+                .extend(entries.into_iter().map(|(key, kind, native_id)| PiEntry {
+                    offset: start,
+                    key,
+                    kind,
+                    native_id,
+                }));
         }
     }
-    Ok(render_projection(output.finish(), source, None))
+    Ok(render_projection(output.finish(), Source::Pi, None))
 }
 
 fn render_projection(
@@ -423,6 +582,9 @@ fn render_projection(
         verbatim,
         fences,
         pi_blocks,
+        pi_entries,
+        pi_details,
+        pi_tones,
         pi_tool_layout,
         links,
         tables,
@@ -476,6 +638,9 @@ fn render_projection(
             .filter_map(|&(at, block)| Some((at, block.fold()?)))
             .collect(),
         pi_blocks,
+        pi_entries,
+        pi_details,
+        pi_tones,
         pi_tool_layout,
         spans,
         verbatim,
@@ -489,6 +654,43 @@ fn render_projection(
 }
 
 impl Projection {
+    fn agent_markdown(
+        &mut self,
+        section: &str,
+        heading_counts: &mut HashMap<String, usize>,
+    ) -> io::Result<()> {
+        // An unfinished fence or HTML block cannot affect another message.
+        let first_heading = self.headings.len();
+        let first_span = self.spans.len();
+        project_section(section, self, heading_counts, false)?;
+        let mark = match section.lines().next() {
+            Some(PI_USER_HEADING) => Some(Mark::PiUser),
+            Some(PI_ASSISTANT_HEADING) => Some(Mark::PiAssistant),
+            _ => None,
+        };
+        if let Some(mark) = mark
+            && let Some((_, heading)) = self.headings.get(first_heading)
+        {
+            for (range, style) in &mut self.spans[first_span..] {
+                if range.start >= heading.range.end {
+                    break;
+                }
+                if heading.range.contains(&range.start) {
+                    *style |= mark as u8;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pi_text(&mut self, text: &str, tone: PiTone) {
+        let start = self.text.len();
+        self.write(text);
+        if start < self.text.len() && tone != PiTone::Plain {
+            self.pi_tones.push((start..self.text.len(), tone));
+        }
+    }
+
     fn source_snapshot(&self, source: &str) -> MarkdownSnapshot {
         fn newlines(text: &str) -> Vec<usize> {
             text.match_indices('\n').map(|(at, _)| at).collect()
@@ -600,6 +802,12 @@ impl Projection {
         }
         for (at, _) in &mut self.pi_blocks {
             *at = map(*at);
+        }
+        for entry in &mut self.pi_entries {
+            entry.offset = map(entry.offset);
+        }
+        for (range, _) in &mut self.pi_tones {
+            *range = map(range.start)..map(range.end);
         }
         for (range, _) in &mut self.spans {
             *range = map(range.start)..map(range.end);
@@ -1300,6 +1508,9 @@ And ordinary prose survives."#;
             fences: Arc::default(),
             pi_folds: Vec::new(),
             pi_blocks: Vec::new(),
+            pi_entries: Vec::new(),
+            pi_details: HashMap::new(),
+            pi_tones: Vec::new(),
             pi_tool_layout: 0,
             spans,
             verbatim: Vec::new(),

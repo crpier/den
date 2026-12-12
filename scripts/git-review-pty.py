@@ -30,8 +30,8 @@ class ReviewScreen(pyte.Screen):
         self.checkpoint(modes, kwargs)
 
     def checkpoint(self, modes, options):
-        # Ratatui has drawn the cells when it sets cursor visibility. Git
-        # inspection hides the cursor; other views can show and then move it.
+        # Ratatui has drawn the cells when it sets cursor visibility, even
+        # if a visible caret hasn't moved to its final position yet.
         if options.get("private") and 25 in modes:
             self.frames.append(self.display)
 
@@ -82,8 +82,23 @@ def git_review(binary, root):
         send("New · Unstaged changes\r".encode())
         # The binary sorts first, but the review must open the text patch and
         # count only its two changed rows. Merely opening it earns no visits.
-        status("Git diff  0% · 0/1 files · Seen 0/2 changed rows")
-        wait("first-a")
+        status("0% · 0/1 files · Seen 0/2 changed rows")
+        editor.wait_until(
+            lambda: not screen.cursor.hidden
+            and "first-a" in screen.display[screen.cursor.y],
+            "visible caret on the first working line",
+        )
+        send(b"0iEDITED-")
+        wait("EDITED-first-a")
+        assert first.read_text() == "first-a\nfirst-b\n", "Insert wrote to disk before save"
+        send(b"\x1b")
+        editor.wait_until(lambda: screen.display[-1].startswith(" NORMAL "), "Normal mode")
+        send(b"u")
+        editor.wait_until(lambda: not visible("EDITED-first-a"), "undo in the working buffer")
+        send(b":w\r")
+        wait("Written")
+        status("/2 changed rows")
+        assert first.read_text() == "first-a\nfirst-b\n", "save after undo changed the file"
         send(b"j")
         status("100% · 1/1 files · Seen 2/2 changed rows")
         wait(COMPLETE)
@@ -113,7 +128,13 @@ def git_review(binary, root):
         wait("Unstaged changes · Active · 0% · 0/0 files")
         wait("Staged changes · Paused · 100% · 2/2 files")
         send("New · Staged changes\r".encode())
-        status("0% · 0/2 files · Seen 0/4 changed rows")
+        # The loading view can already show the new exploration's totals.
+        editor.wait_until(
+            lambda: visible("Index (read-only)")
+            and not screen.cursor.hidden
+            and "0% · 0/2 files · Seen 0/4 changed rows" in screen.display[-1],
+            "staged comparison with a visible caret and 0/4 changed rows seen",
+        )
 
         send(b":qa\r")
         editor.finish()

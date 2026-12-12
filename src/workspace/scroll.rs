@@ -1,5 +1,5 @@
 //! Vertical cursor context and page navigation.
-use super::{Workspace, viewport};
+use super::{modal_target::Editor, viewport};
 use crate::editing::{MAX_COUNT, Mode, PageSize, ScrollPosition, motions::first_nonblank};
 
 // The reference Neovim configuration sets `scrolloff=4`.
@@ -63,7 +63,7 @@ pub(super) fn follow_search(top: usize, line: usize, height: usize, last: usize)
     )
 }
 
-impl Workspace {
+impl Editor<'_> {
     pub(super) fn screen_target(
         &self,
         position: ScrollPosition,
@@ -75,12 +75,12 @@ impl Workspace {
         let last = self.document.line_count() - 1;
         let wraps = self.active_wrap_width(area).is_some();
         let picture_rows =
-            viewport::picture_rows(&self.document, area, self.panes.picture_graphics);
-        let width = viewport::text_width(&self.document, area.width);
+            viewport::picture_rows(self.document, area, self.window.picture_graphics);
+        let width = viewport::text_width(self.document, area.width);
         if width > 0 && (wraps || picture_rows > 0) {
             let fallback;
             let layout = if let Some(layout) = self.view.prepared_rows(
-                &self.document,
+                self.document,
                 self.active_document_id(),
                 area,
                 wraps,
@@ -90,7 +90,7 @@ impl Workspace {
             } else {
                 fallback =
                     self.view
-                        .wrapped_rows(&self.document, width, height, picture_rows, wraps);
+                        .wrapped_rows(self.document, width, height, picture_rows, wraps);
                 &fallback
             };
             let bottom = layout.rows.len() - 1;
@@ -119,7 +119,7 @@ impl Workspace {
             let row = layout.rows[target];
             let start = self.document.line_start(row.start.line);
             if row.start.byte == 0 {
-                let nonblank = first_nonblank(&self.document, row.start.line);
+                let nonblank = first_nonblank(self.document, row.start.line);
                 if row.last || nonblank < start + row.end {
                     return nonblank;
                 }
@@ -135,7 +135,7 @@ impl Workspace {
             ScrollPosition::Bottom => bottom.saturating_sub(delta).max(top),
         };
         first_nonblank(
-            &self.document,
+            self.document,
             if context {
                 fit_context(target, top, height, last)
             } else {
@@ -153,8 +153,8 @@ impl Workspace {
         let height = usize::from(area.height).max(1);
         let wraps = self.active_wrap_width(area).is_some();
         let picture_rows =
-            viewport::picture_rows(&self.document, area, self.panes.picture_graphics);
-        let width = viewport::text_width(&self.document, area.width);
+            viewport::picture_rows(self.document, area, self.window.picture_graphics);
+        let width = viewport::text_width(self.document, area.width);
         if width > 0 && (wraps || picture_rows > 0) {
             let distance = match size {
                 PageSize::Half => self.half_page_distance(height, count),
@@ -169,7 +169,7 @@ impl Workspace {
                 .min(MAX_COUNT),
             };
             self.view.cursor = super::wrap::page_target(
-                &self.document,
+                self.document,
                 self.view.cursor,
                 width,
                 distance,

@@ -1,9 +1,9 @@
-//! Quoted relative paths, independent of language servers and the project root.
-use super::{Candidate, Kind};
+//! Explicit editor paths and command arguments, independent of language servers.
+use super::{Candidate, Kind, Workspace};
 use crate::{document::Document, lsp::CompletionResponse};
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -11,46 +11,150 @@ const MAX_CONTEXT: usize = 4096;
 const MAX_ENTRIES: usize = 4096;
 const MAX_RESULTS: usize = 64;
 
-pub(super) fn prefix(document: &Document, cursor: usize) -> Option<(usize, PathBuf, String)> {
-    let parent = document.path()?.parent()?;
+pub(super) struct Prefix {
+    pub(super) context: Context,
+    pub(super) start: usize,
+    pub(super) directory: PathBuf,
+    pub(super) query: String,
+}
+
+pub(super) fn token_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '`' | '"' | '\''
+        )
+}
+
+fn plain_char(ch: char) -> bool {
+    !token_boundary(ch) && !ch.is_control() && ch != '\\'
+}
+
+impl Workspace {
+    pub(in crate::workspace) fn editor_path_base(&self) -> Option<&Path> {
+        if self.document.is_pi_draft() {
+            return self.attached_pi_directory().map(|(_, directory)| directory);
+        }
+        self.document
+            .path()
+            .and_then(Path::parent)
+            .or(self.launch_directory.as_deref())
+    }
+}
+
+pub(super) fn prefix(document: &Document, cursor: usize, base: Option<&Path>) -> Option<Prefix> {
     let line = document.line_of(cursor);
     let start = document.line_start(line);
     if cursor - start > MAX_CONTEXT {
         return None;
     }
     let source = document.snapshot();
-    if cursor < document.line_end(line) && source.byte(cursor) != b'"' {
-        return None; // Never clobber or duplicate text to the right of the caret.
-    }
+    let end = document.line_end(line);
+    let after = if cursor < end {
+        source.byte_slice(cursor..end).chars().next()
+    } else {
+        None
+    };
     let before = document.slice(start..cursor);
-    let mut open = None;
-    let mut escaped = false;
-    for (i, ch) in before.char_indices() {
-        match ch {
-            '"' if !escaped => open = if open.is_none() { Some(i + 1) } else { None },
-            _ => {}
+    let (at, context) = if let Some(at) = open_double_quote(&before) {
+        if after.is_some_and(|ch| ch != '"') {
+            return None;
         }
-        escaped = ch == '\\' && !escaped;
-    }
-    let at = open?;
+        (at, Context::Quoted)
+    } else {
+        if after.is_some_and(|ch| !token_boundary(ch) || matches!(ch, '(' | '[' | '{' | '<')) {
+            return None; // Never duplicate the unfinished part of a path.
+        }
+        let field = before.split_whitespace().next_back().unwrap_or_default();
+        if field.contains("://") || field.starts_with("//") {
+            return None; // A URL may contain delimiters such as brackets in its query.
+        }
+        let at = before
+            .char_indices()
+            .rfind(|&(_, ch)| token_boundary(ch))
+            .map_or(0, |(i, ch)| i + ch.len_utf8());
+        (at, Context::Plain)
+    };
     let path = &before[at..];
-    if !(path.starts_with("./") || path.starts_with("../"))
-        || path.contains('\\')
-        || path.chars().any(char::is_control)
+    if path.starts_with("//")
+        || !(path.starts_with('/') || path.starts_with("./") || path.starts_with("../"))
+        || !context.accepts(path)
     {
         return None;
     }
     let last = path.rfind('/')? + 1;
     let segment = start + at + last;
-    source
-        .byte_slice(..)
-        .is_grapheme_boundary(segment)
-        .then(|| (segment, parent.join(&path[..last]), path[last..].into()))
+    if !source.is_grapheme_boundary(segment) {
+        return None;
+    }
+    let directory = Path::new(&path[..last]);
+    Some(Prefix {
+        context,
+        start: segment,
+        directory: if directory.is_absolute() {
+            directory.to_owned()
+        } else {
+            base?.join(directory)
+        },
+        query: path[last..].into(),
+    })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Context {
     Quoted,
+    Plain,
     Command { directories_only: bool },
+}
+
+impl Context {
+    fn accepts(self, path: &str) -> bool {
+        match self {
+            Self::Plain => path.chars().all(plain_char),
+            Self::Quoted => !path.contains(['"', '\\']) && !path.chars().any(char::is_control),
+            Self::Command { .. } => path.trim() == path && !path.chars().any(char::is_control),
+        }
+    }
+}
+
+pub(super) fn open_double_quote(text: &str) -> Option<usize> {
+    let mut open = None;
+    let mut escaped = false;
+    for (i, ch) in text.char_indices() {
+        if ch == '"' && !escaped {
+            open = if open.is_none() { Some(i + 1) } else { None };
+        }
+        escaped = ch == '\\' && !escaped;
+    }
+    open
+}
+
+pub(in crate::workspace) fn inserted_path(
+    path: &Path,
+    base: Option<&Path>,
+    document: &Document,
+    caret: usize,
+) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let text = if let Some(relative) = base.and_then(|base| path.strip_prefix(base).ok()) {
+        format!("./{}", relative.to_str()?)
+    } else {
+        path.to_str()?.to_owned()
+    };
+    let start = document.line_start(document.line_of(caret));
+    let in_quotes =
+        caret - start <= MAX_CONTEXT && open_double_quote(&document.slice(start..caret)).is_some();
+    if in_quotes {
+        Context::Quoted.accepts(&text).then_some(text)
+    } else if Context::Plain.accepts(&text) {
+        Some(text)
+    } else {
+        Context::Quoted
+            .accepts(&text)
+            .then(|| format!("\"{text}\""))
+    }
 }
 
 pub struct PathCompletionRequest {
@@ -99,15 +203,19 @@ impl PathCompletionRequest {
                 if !label.starts_with(&self.query)
                     || (label.starts_with('.') && !self.query.starts_with('.'))
                     || label.len() > 255
-                    || matches!(self.context, Context::Quoted) && label.contains(['"', '\\'])
-                    || matches!(self.context, Context::Command { .. }) && label.trim() != label
-                    || label.chars().any(char::is_control)
+                    || !self.context.accepts(&label)
                 {
                     continue;
                 }
-                let Ok(ty) = entry.file_type() else {
+                let Ok(mut ty) = entry.file_type() else {
                     continue;
                 };
+                if ty.is_symlink() && !matches!(self.context, Context::Command { .. }) {
+                    let Ok(metadata) = fs::metadata(entry.path()) else {
+                        continue;
+                    };
+                    ty = metadata.file_type();
+                }
                 let kind = if ty.is_dir() {
                     label.push('/');
                     Kind::Folder
@@ -160,6 +268,8 @@ mod tests {
         let src = root.path().join("src");
         fs::create_dir(&src).unwrap();
         fs::create_dir(root.path().join("assets")).unwrap();
+        std::os::unix::fs::symlink("assets", root.path().join("linked")).unwrap();
+        fs::write(root.path().join("a file.txt"), "").unwrap();
         fs::write(root.path().join("α.png"), "").unwrap();
         fs::write(root.path().join("a\"b"), "").unwrap();
         fs::write(root.path().join(".hidden"), "").unwrap();
@@ -168,14 +278,16 @@ mod tests {
         fs::write(&path, "include_bytes!(\"../\")").unwrap();
         let doc = Document::open(&path).unwrap();
         let cursor = doc.len() - 2;
-        let (start, directory, query) = prefix(&doc, cursor).unwrap();
-        assert_eq!(start, cursor);
+        let base = path.parent();
+        let prefix_at = |cursor| prefix(&doc, cursor, base);
+        let prefix = prefix_at(cursor).unwrap();
+        assert_eq!(prefix.start, cursor);
         let response = PathCompletionRequest {
-            context: Context::Quoted,
+            context: prefix.context,
             id: 1,
-            directory,
-            start,
-            query,
+            directory: prefix.directory,
+            start: prefix.start,
+            query: prefix.query,
         }
         .run();
         let labels: Vec<_> = response
@@ -183,8 +295,78 @@ mod tests {
             .iter()
             .map(|item| item.label.as_str())
             .collect();
-        assert_eq!(labels, ["assets/", "src/", "α.png"]);
-        assert!(prefix(&doc, cursor - 1).is_none());
-        assert!(prefix(&doc, cursor + 1).is_none());
+        assert_eq!(
+            labels,
+            ["a file.txt", "assets/", "linked/", "src/", "α.png"]
+        );
+        assert!(prefix_at(cursor - 1).is_none());
+        assert!(prefix_at(cursor + 1).is_none());
+    }
+
+    #[test]
+    fn tokens_must_be_explicit_and_end_at_the_caret() {
+        let base = Path::new("/repo/sub");
+        let at = |text: &str| {
+            let (before, after) = text.split_once('|').unwrap();
+            let doc = Document::from_text(&format!("{before}{after}"));
+            prefix(&doc, before.len(), Some(base))
+        };
+        for (text, directory, query) in [
+            ("Use `./assets/α|` next", "/repo/sub/./assets/", "α"),
+            ("open (../assets/|)", "/repo/sub/../assets/", ""),
+            ("/usr/bi|", "/usr/", "bi"),
+            ("/|", "/", ""),
+            ("include_str!(\"/two words/fi|\")", "/two words/", "fi"),
+        ] {
+            let result = at(text).unwrap_or_else(|| panic!("missing path for {text}"));
+            assert_eq!(result.directory, Path::new(directory), "{text}");
+            assert_eq!(result.query, query, "{text}");
+            assert_eq!(
+                result.start,
+                text.find('|').unwrap() - query.len(),
+                "{text}"
+            );
+        }
+        for text in [
+            "src/ma|",
+            "\"src/ma|\"",
+            "https://example.test/ma|",
+            "https://example.test/?q=[/usr/bi|]",
+            "//example.test/ma|",
+            "https://example.test/#./ma|",
+            "use ./ma|in.rs",
+            "\"./ma|in.rs\"",
+        ] {
+            assert!(at(text).is_none(), "{text}");
+        }
+        assert!(prefix(&Document::from_text("./a"), 3, None).is_none());
+        assert!(prefix(&Document::from_text("/a"), 2, None).is_some());
+    }
+
+    #[test]
+    fn insertion_uses_an_explicit_relative_path_or_an_exact_absolute_path() {
+        let plain = Document::from_text("");
+        let quote = Document::from_text("\"\"");
+        let base = Some(Path::new("/repo/sub"));
+        assert_eq!(
+            inserted_path(Path::new("/repo/sub/α.rs"), base, &plain, 0).as_deref(),
+            Some("./α.rs")
+        );
+        assert_eq!(
+            inserted_path(Path::new("/repo/sibling/main.rs"), base, &plain, 0).as_deref(),
+            Some("/repo/sibling/main.rs")
+        );
+        assert_eq!(
+            inserted_path(Path::new("/repo/sub/α β.rs"), base, &plain, 0).as_deref(),
+            Some("\"./α β.rs\"")
+        );
+        assert_eq!(
+            inserted_path(Path::new("/repo/sub/α β.rs"), base, &quote, 1).as_deref(),
+            Some("./α β.rs")
+        );
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let invalid = Path::new(OsStr::from_bytes(b"/repo/sub/bad\xFF"));
+        assert!(inserted_path(invalid, base, &plain, 0).is_none());
+        assert!(inserted_path(Path::new("/repo/sub/bad\nfile"), base, &plain, 0).is_none());
     }
 }

@@ -24,7 +24,7 @@ fn resume_restores_the_top_row_and_selection_after_a_successful_open() {
     }
     let picker = w.picker.as_mut().unwrap();
     picker.selected = 9;
-    assert_eq!(picker.first_visible_row(4), 6);
+    assert_eq!(picker.layout_results(4), 6..10);
     picker.selected = 7;
     let Some(Effect::Open(open)) = w.handle(Input::Enter) else {
         panic!("expected file open");
@@ -37,7 +37,7 @@ fn resume_restores_the_top_row_and_selection_after_a_successful_open() {
     }
     let picker = w.picker.as_mut().unwrap();
     assert_eq!(picker.label(picker.selection()), Some("f08"));
-    assert_eq!(picker.first_visible_row(4), 7);
+    assert_eq!(picker.layout_results(4), 7..11);
 }
 
 #[test]
@@ -75,6 +75,35 @@ fn diagnostics_picker_includes_hidden_buffers_and_lands_on_exact_current_issue()
     assert_eq!((w.cursor_line(), w.cursor_column()), (1, 2));
     assert!(w.traverse_jumps(true, 1).is_none());
     assert_eq!(w.active_document_id(), active);
+}
+
+#[test]
+fn queued_picker_enter_cannot_land_behind_a_prompt() {
+    let mut w = Workspace::new(crate::document::Document::from_text("line one\nwarning"));
+    w.document
+        .set_diagnostics(Arc::from([diagnostic(9..16, 1, "warning")]));
+    assert!(w.start_diagnostics_picker().is_none());
+    let Some(Effect::Picker(filter)) = w.handle(Input::Paste("war".into())) else {
+        panic!("expected a filter request");
+    };
+    assert!(w.handle(Input::Enter).is_none());
+    assert!(w.picker().unwrap().acceptance.is_some());
+    w.open_prompt(':', 1);
+    assert!(w.finish_picker(filter.run()).is_none());
+    assert!(w.picker().unwrap().acceptance.is_none());
+    assert_eq!(w.cursor_line(), 0);
+    assert_eq!(w.prompt().unwrap().prefix, ':');
+    // The filter is ready, but the terminal must not drain the prompt's keys.
+    for input in [Input::Enter, Input::Control('q')] {
+        assert!(!w.picker_accepts_synchronously(&input), "{input:?}");
+    }
+
+    w.handle(Input::Control('c'));
+    for input in [Input::Enter, Input::Control('q')] {
+        assert!(w.picker_accepts_synchronously(&input), "{input:?}");
+    }
+    assert!(w.handle(Input::Enter).is_none());
+    assert_eq!(w.cursor_line(), 1);
 }
 
 #[test]

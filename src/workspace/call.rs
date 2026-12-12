@@ -1,5 +1,5 @@
 //! Insert-mode navigation for an accepted callable completion.
-use super::{DocumentId, PaneId, Workspace};
+use super::{DocumentId, PaneId, Workspace, modal_target::Editor};
 use crate::editing::{CallTemplate, Mode};
 use std::ops::Range;
 
@@ -31,7 +31,7 @@ pub(super) struct CallSession {
 
 impl Workspace {
     fn current_call(&self) -> Option<&CallSession> {
-        self.call.as_ref().filter(|call| {
+        self.edit_state.call.as_ref().filter(|call| {
             self.modal.mode() == Mode::Insert
                 && call.pane == self.active_pane()
                 && call.document == self.active_document_id()
@@ -48,6 +48,29 @@ impl Workspace {
         call.selected.then(|| call.arguments[call.active].clone())
     }
 
+    pub(crate) fn call_tab_action(&self) -> Option<CallTab> {
+        let call = self.current_call()?;
+        Some(if call.active + 1 < call.arguments.len() {
+            CallTab::Next
+        } else {
+            CallTab::Exit
+        })
+    }
+}
+
+impl Editor<'_> {
+    fn current_call(&self) -> Option<&CallSession> {
+        self.state.call.as_ref().filter(|call| {
+            self.modal.mode() == Mode::Insert
+                && call.pane == self.active_pane()
+                && call.document == self.active_document_id()
+                && call.revision == self.document.revision()
+        })
+    }
+    pub(super) fn selected_argument(&self) -> Option<Range<usize>> {
+        let call = self.current_call()?;
+        call.selected.then(|| call.arguments[call.active].clone())
+    }
     pub(super) fn accept_call(&mut self, start: usize, call: CallTemplate) {
         let arguments: Vec<_> = call
             .arguments
@@ -66,7 +89,7 @@ impl Workspace {
         }
         self.view.cursor = arguments.first().map_or(exit, |range| range.end);
         if !arguments.is_empty() {
-            self.call = Some(CallSession {
+            self.state.call = Some(CallSession {
                 pane: self.active_pane(),
                 document: self.active_document_id(),
                 revision: self.document.revision(),
@@ -78,27 +101,17 @@ impl Workspace {
             });
         }
     }
-
-    pub(crate) fn call_tab_action(&self) -> Option<CallTab> {
-        let call = self.current_call()?;
-        Some(if call.active + 1 < call.arguments.len() {
-            CallTab::Next
-        } else {
-            CallTab::Exit
-        })
-    }
-
     pub(super) fn step_call(&mut self) {
-        if self.modal.mode() != Mode::Insert || self.block_insert.is_some() {
+        if self.modal.mode() != Mode::Insert || self.state.block_insert.is_some() {
             return;
         }
         if self.current_call().is_some() {
-            let mut call = self.call.take().unwrap();
+            let mut call = self.state.call.take().unwrap();
             call.active += 1;
             self.view.cursor = if let Some(argument) = call.arguments.get(call.active) {
                 let cursor = argument.end;
                 call.selected = true;
-                self.call = Some(call);
+                self.state.call = Some(call);
                 cursor
             } else {
                 call.exit
@@ -106,20 +119,23 @@ impl Workspace {
         }
         self.view.desired_column = None;
     }
-
     pub(super) fn remove_selected_argument(&mut self) -> bool {
         if let Some(range) = self.selected_argument() {
             let start = range.start;
-            self.call.as_mut().unwrap().selected = false;
+            self.state.call.as_mut().unwrap().selected = false;
             self.edit(range, String::new(), start);
             true
         } else {
             false
         }
     }
-
     pub(super) fn update_call_after_edit(&mut self, revision: u64) {
-        let Some(mut call) = self.call.take().filter(|call| call.revision == revision) else {
+        let Some(mut call) = self
+            .state
+            .call
+            .take()
+            .filter(|call| call.revision == revision)
+        else {
             return;
         };
         let Some(edits) = self.document.edits_since(revision) else {
@@ -150,6 +166,6 @@ impl Workspace {
             return;
         }
         call.revision = self.document.revision();
-        self.call = Some(call);
+        self.state.call = Some(call);
     }
 }

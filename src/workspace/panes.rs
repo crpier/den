@@ -1,6 +1,7 @@
 //! Pane layout and document routing for the terminal and future frontends.
 mod agent_draft;
 pub(super) use agent_draft::AgentChoice;
+pub(super) mod buffers;
 pub(super) mod explorer;
 mod file_reference;
 mod writes;
@@ -12,7 +13,10 @@ mod nest;
 pub(super) use nest::Nest;
 mod pi;
 pub(super) use pi::Pi;
+pub use pi::history::{PiHistoryReply, PiHistoryRequest};
+pub(crate) use pi::{PiQuestionView, PiQueueKind, PiQueuePanel, PiQueueRowLabel};
 mod open_batch;
+pub(super) mod open_item;
 mod quickfix;
 mod tabs;
 pub use tabs::ProjectWorkspace;
@@ -46,6 +50,7 @@ struct Position {
     top_line: usize,
     left_column: usize,
     wrap_top: Option<super::wrap::Start>,
+    pi_reading: bool,
 }
 
 impl From<&DocumentView> for Position {
@@ -55,6 +60,7 @@ impl From<&DocumentView> for Position {
             top_line: view.top_line,
             left_column: view.left_column,
             wrap_top: view.wrap_top,
+            pi_reading: view.pi_reading,
         }
     }
 }
@@ -66,6 +72,7 @@ impl From<Position> for DocumentView {
             top_line: position.top_line,
             left_column: position.left_column,
             wrap_top: position.wrap_top,
+            pi_reading: position.pi_reading,
             ..Default::default()
         }
     }
@@ -80,6 +87,7 @@ struct MarkdownPosition {
     wrapped: bool,
     picture_row: u8,
     left_column: usize,
+    pi_reading: bool,
 }
 
 impl MarkdownPosition {
@@ -93,6 +101,7 @@ impl MarkdownPosition {
             wrapped: wrap_top.is_some(),
             picture_row: wrap_top.map_or(0, |top| top.picture_row),
             left_column: position.left_column,
+            pi_reading: position.pi_reading,
         }
     }
 
@@ -104,6 +113,7 @@ impl MarkdownPosition {
             cursor: self.cursor,
             top_line: line,
             left_column: self.left_column,
+            pi_reading: self.pi_reading,
             wrap_top: self.wrapped.then(|| super::wrap::Start {
                 line,
                 byte: top - start,
@@ -150,9 +160,16 @@ enum OpenSource {
     RenderedMarkdown(PathBuf, crop::Rope),
 }
 
+enum LocalPath {
+    File {
+        path: PathBuf,
+        fallback: Option<PathBuf>,
+    },
+    Pi(pi::file_reference::WorkingPath),
+}
+
 struct LocalOpen {
-    path: PathBuf,
-    fallback: Option<PathBuf>,
+    target: LocalPath,
     known: Vec<(DocumentId, PathBuf, Option<crop::Rope>)>,
     existing_only: bool,
     render_markdown: bool,
@@ -242,15 +259,17 @@ impl OpenDocument {
 
 impl LocalOpen {
     fn read(self, history_dir: Option<&Path>) -> io::Result<OpenResult> {
+        let (path, fallback) = match self.target {
+            LocalPath::File { path, fallback } => (path, fallback),
+            LocalPath::Pi(target) => (target.resolve()?, None),
+        };
         let path = if self.existing_only {
-            self.path
-                .canonicalize()
-                .or_else(|error| match &self.fallback {
-                    Some(path) if error.kind() == io::ErrorKind::NotFound => path.canonicalize(),
-                    _ => Err(error),
-                })?
+            path.canonicalize().or_else(|error| match fallback {
+                Some(path) if error.kind() == io::ErrorKind::NotFound => path.canonicalize(),
+                _ => Err(error),
+            })?
         } else {
-            Document::resolve_path(&self.path)?
+            Document::resolve_path(&path)?
         };
         let known = self.known.into_iter().find(|(_, known, _)| *known == path);
         let result = if self.render_markdown && crate::document::rendered_markdown::supported(&path)
@@ -283,12 +302,14 @@ pub(super) enum OpenIntent {
     RenderedMarkdown,
     RenderedSource,
     Tab,
+    ComparisonFile,
     ExplorerFile(PaneId),
     Existing,
     RefreshWeb(super::lookups::Origin),
     FileReference {
         position: Option<(usize, usize)>,
         render: bool,
+        pi_generation: Option<u64>,
         origin: super::lookups::Origin,
     },
     At((usize, usize)),
@@ -315,6 +336,7 @@ impl OpenIntent {
             Self::Edit
             | Self::Existing
             | Self::Tab
+            | Self::ComparisonFile
             | Self::ExplorerFile(_)
             | Self::RenderedMarkdown
             | Self::RenderedSource
@@ -357,7 +379,7 @@ pub(super) struct Panes {
     views: BTreeMap<PaneId, ParkedPane>,
     documents: BTreeMap<DocumentId, ParkedDocument>,
     bounds: PaneArea,
-    layout_known: bool,
+    pub(super) layout_known: bool,
     pub(super) picture_graphics: bool,
     opening: Option<PendingOpen>,
     next_open: u64,
@@ -586,7 +608,14 @@ impl Workspace {
     }
 
     pub(super) fn record_jump(&mut self, origin: Location) {
-        if self.prompt_limit.is_none() && self.current_location() != origin {
+        // A comparison can retire its placeholder on departure. Neither a
+        // retired placeholder nor one still behind a viewer is a text landing.
+        if matches!(origin, Location::Loaded { document, .. }
+            if self.diff_placeholder(document) || self.document_by_id(document).is_none())
+        {
+            return;
+        }
+        if self.current_location() != origin {
             self.panes.jumps.record(self.panes.active, origin);
         }
     }
@@ -708,10 +737,6 @@ impl Workspace {
         usize::from(self.panes.bounds.height)
     }
 
-    pub(super) fn active_pane_height(&self) -> usize {
-        usize::from(self.active_pane_area().height)
-    }
-
     pub(super) fn active_pane_area(&self) -> PaneArea {
         self.panes
             .areas()
@@ -725,14 +750,44 @@ impl Workspace {
     }
 
     fn document_area(&self, pane: PaneId, mut area: PaneArea) -> PaneArea {
+        area.height -= self.pi_queue_panel_height(pane, area.height);
+        let thumbnails = self.pi_thumbnail_rows(pane, area);
+        area.y += thumbnails;
+        area.height -= thumbnails;
         if let Some(diff) = self.diff_viewer(pane).filter(|diff| diff.editable) {
             let (x, width) = diff.working_columns(area.width);
             area.x += x;
             area.width = width;
-            area.y += u16::from(area.height != 0);
-            area.height = area.height.saturating_sub(1);
+            let header = u16::from(area.height > 1);
+            area.y += header;
+            area.height -= header;
         }
         area
+    }
+
+    pub(crate) fn pi_thumbnail_rows(&self, pane: PaneId, area: PaneArea) -> u16 {
+        if !self.panes.picture_graphics
+            || area.width < 12
+            || area.height < 4
+            || pane == self.active_pane() && self.history_selection.is_some()
+        {
+            return 0;
+        }
+        if self
+            .pane_document_id(pane)
+            .and_then(|id| self.document_by_id(id))
+            .is_some_and(|doc| {
+                doc.is_pi_draft()
+                    && doc
+                        .rich_spans()
+                        .iter()
+                        .any(|span| matches!(span.part, crate::document::RichPart::Image(_)))
+            })
+        {
+            (area.height / 2).min(5)
+        } else {
+            0
+        }
     }
 
     pub(super) fn pane_wraps(&self, id: PaneId) -> bool {
@@ -750,6 +805,7 @@ impl Workspace {
                         document.rendered_markdown().is_some()
                             || document.is_nest_draft()
                             || document.is_pi_draft()
+                            || document.generated_label().is_some()
                             || super::wrap::enabled(document.source_path())
                     })
                 })
@@ -768,29 +824,6 @@ impl Workspace {
         .into();
     }
 
-    pub(super) fn active_wrap_width(&self, area: PaneArea) -> Option<usize> {
-        if !self.pane_wraps(self.active_pane()) {
-            return None;
-        }
-        let width = viewport::text_width(&self.document, area.width);
-        (width > 0 && area.height > 0).then_some(width)
-    }
-
-    pub(super) fn half_page_distance(&mut self, height: usize, count: Option<usize>) -> usize {
-        let id = self.panes.active;
-        if let Some(count) = count {
-            let distance = count.clamp(1, height);
-            self.panes.half_page.insert(id, (height, distance));
-            distance
-        } else {
-            self.panes
-                .half_page
-                .get(&id)
-                .filter(|(old_height, _)| *old_height == height)
-                .map_or((height / 2).max(1), |(_, distance)| *distance)
-        }
-    }
-
     pub fn pane_count(&self) -> usize {
         self.panes.tree.count()
     }
@@ -802,7 +835,6 @@ impl Workspace {
     /// Set the available editing area and prepare geometry for the visible windows.
     pub fn layout_panes(&mut self, width: u16, height: u16) -> Vec<(PaneId, PaneArea)> {
         self.sync_coverage();
-        let tree_was_visible = self.tree_search_prompt() && self.diff_tree_visible();
         self.panes.layout_known = true;
         self.panes.bounds = PaneArea {
             x: 0,
@@ -811,22 +843,19 @@ impl Workspace {
             height,
         };
         let areas = self.panes.areas();
+        self.sync_pi_queue_layout(&areas);
         for (id, area) in &areas {
+            let height = usize::from(self.document_area(*id, *area).height);
             if self
                 .panes
                 .half_page
                 .get(id)
-                .is_some_and(|(height, _)| *height != usize::from(area.height))
+                .is_some_and(|(cached_height, _)| *cached_height != height)
             {
                 self.panes.half_page.remove(id);
             }
-            if let Some(viewer) = self.panes.diffs.items.get_mut(id) {
-                viewer.reset_tree_scroll_on_resize(area.height);
-            }
+            self.prepare_diff_text(*id, *area);
             self.prepare_document_viewport(*id, *area, false);
-        }
-        if self.tree_search_prompt() && self.diff_tree_visible() != tree_was_visible {
-            self.update_tree_search(false);
         }
         areas
     }
@@ -837,11 +866,6 @@ impl Workspace {
         if self.panes.layout_known {
             self.prepare_document_viewport(self.active_pane(), self.active_pane_area(), false);
         }
-    }
-
-    pub(super) fn keep_visible_search_hit(&mut self) -> bool {
-        self.panes.layout_known
-            && self.prepare_document_viewport(self.active_pane(), self.active_pane_area(), true)
     }
 
     pub(crate) fn set_picture_graphics(&mut self, enabled: bool) {
@@ -891,14 +915,6 @@ impl Workspace {
             Some(self.panes.document)
         } else {
             self.panes.views.get(&id).map(|pane| pane.document)
-        }
-    }
-
-    pub(crate) fn document_by_id(&self, id: DocumentId) -> Option<&Document> {
-        if id == self.panes.document {
-            Some(&self.document)
-        } else {
-            self.panes.documents.get(&id).map(|entry| &entry.document)
         }
     }
 
@@ -1061,18 +1077,13 @@ impl Workspace {
 
     pub(crate) fn buffer_close_target(&self) -> Option<(DocumentId, String)> {
         let id = self.panes.confirm_close?;
-        self.document_by_id(id).map(|doc| {
-            (
-                id,
-                self.item_label(id).unwrap_or_else(|| buffer_label(id, doc)),
-            )
-        })
+        Some((id, self.open_item(id)?.label()))
     }
 
     pub(super) fn request_buffer_close(&mut self, force: bool) {
         if self.panes.tabs.open_elsewhere(self.panes.document) {
             self.unload_buffer();
-        } else if self.saving || self.is_reloading(self.panes.document) {
+        } else if self.active_buffer().is_busy() {
             self.message = "Cannot close buffer while a save or reload is in progress".into();
         } else if self.document.is_dirty() && !force {
             self.cancel_open();
@@ -1098,15 +1109,18 @@ impl Workspace {
             }
             Input::Char('s') if current && self.close_choices_visible() => {
                 let id = self.active_document_id();
-                if !self.is_writable_document(id) {
-                    self.panes.confirm_close = None;
-                    self.review_unsupported_close_save(id, ":bd");
-                    return None;
-                }
-                if self.document.path().is_none() {
-                    self.panes.confirm_close = None;
-                    self.ask_destination(SaveIntent::Unload);
-                    return None;
+                match self.open_item(id).and_then(|item| item.write_destination()) {
+                    None => {
+                        self.panes.confirm_close = None;
+                        self.review_unsupported_close_save(id, ":bd");
+                        return None;
+                    }
+                    Some(open_item::WriteDestination::Scratch) => {
+                        self.panes.confirm_close = None;
+                        self.ask_destination(SaveIntent::Unload);
+                        return None;
+                    }
+                    Some(open_item::WriteDestination::BackingFile) => {}
                 }
                 let effect = self.execute(Command::Save)?;
                 self.panes.confirm_close = None;
@@ -1180,7 +1194,11 @@ impl Workspace {
         if windows_showing_closed.is_empty() {
             return None;
         }
-        let existing = recent.iter().rev().copied().find(|&id| id != closed);
+        let existing = recent
+            .iter()
+            .rev()
+            .copied()
+            .find(|&id| id != closed && !self.diff_placeholder(id));
         let fallback = existing.unwrap_or_else(|| self.insert_scratch_buffer());
         // Rebind parked windows first, while the focused view still holds its own position.
         windows_showing_closed.sort_by_key(|&window| window == self.panes.active);
@@ -1190,7 +1208,7 @@ impl Workspace {
                 .alternate
                 .get(&window)
                 .copied()
-                .filter(|&id| recent.contains(&id))
+                .filter(|&id| recent.contains(&id) && !self.diff_placeholder(id))
                 .unwrap_or(fallback);
             if window == self.panes.active {
                 self.show_document(id, None);
@@ -1237,18 +1255,10 @@ impl Workspace {
             && !self.panes.tabs.open_elsewhere(id)
             && self.panes.recent.contains(&id)
             && !self.diff_keeps_buffer(id)
-            && self
-                .document_by_id(id)
-                .is_some_and(|doc| doc.is_empty() && !doc.is_dirty() && doc.path().is_none())
-            && if id == self.active_document_id() {
-                !self.saving
-            } else {
-                !self
-                    .panes
-                    .documents
-                    .get(&id)
-                    .is_some_and(|slot| slot.saving)
-            }
+            && self.buffer_by_id(id).is_some_and(|buffer| {
+                let doc = buffer.document;
+                !buffer.saving && doc.is_empty() && !doc.is_dirty() && doc.path().is_none()
+            })
     }
 
     fn drop_parked_buffer(&mut self, closed: DocumentId) {
@@ -1337,17 +1347,12 @@ impl Workspace {
     }
 
     pub(super) fn any_saving_buffers(&self) -> bool {
-        self.saving || self.panes.documents.values().any(|slot| slot.saving)
+        self.resident_buffers().any(|(_, buffer)| buffer.saving)
     }
 
     pub(super) fn has_unsaved_or_saving_buffers(&self) -> bool {
-        self.document.is_dirty()
-            || self.saving
-            || self
-                .panes
-                .documents
-                .values()
-                .any(|d| d.document.is_dirty() || d.saving)
+        self.resident_buffers()
+            .any(|(_, buffer)| buffer.document.is_dirty() || buffer.saving)
     }
 
     pub(super) fn quit_panes(&mut self, force: bool, all: bool) {
@@ -1369,7 +1374,7 @@ impl Workspace {
             self.message = "Wait for Git staging to finish".into();
             return;
         }
-        if self.saving || self.panes.documents.values().any(|d| d.saving) {
+        if self.any_saving_buffers() {
             self.message = "Wait for the save to finish".into();
             return;
         }
@@ -1387,8 +1392,9 @@ impl Workspace {
             return;
         }
         if !force
-            && (self.document.is_dirty()
-                || self.panes.documents.values().any(|d| d.document.is_dirty()))
+            && self
+                .open_documents()
+                .any(|(_, document)| document.is_dirty())
         {
             self.message = "Unsaved changes".into();
             self.review_session_close();
@@ -1440,7 +1446,10 @@ impl Workspace {
                 self.panes.rejected_navigation = true;
             }
             PaneCommand::Split(axis) => {
-                if let Some(tree) = self.panes.split_tree(axis) {
+                if self.diff_placeholder(self.active_document_id()) {
+                    self.message = "Comparison is read-only".into();
+                    self.panes.rejected_navigation = true;
+                } else if let Some(tree) = self.panes.split_tree(axis) {
                     self.split_pane(tree, self.panes.document, Position::from(&self.view).into());
                     self.panes.equalize();
                 } else {
@@ -1520,7 +1529,11 @@ impl Workspace {
             }
             PaneCommand::SwitchDocument { backward, count } => {
                 let active = self.active_document_id();
-                let ids: Vec<_> = self.open_buffers().map(|(id, _)| id).collect();
+                let ids: Vec<_> = self
+                    .open_buffers()
+                    .map(|(id, _)| id)
+                    .filter(|&id| id == active || !self.diff_placeholder(id))
+                    .collect();
                 let at = ids.partition_point(|&id| id < active);
                 let steps = count % ids.len();
                 let next = (if backward {
@@ -1610,6 +1623,15 @@ impl Workspace {
         split: Option<Axis>,
         intent: OpenIntent,
     ) -> Option<Effect> {
+        self.request_local_target(LocalPath::File { path, fallback }, split, intent)
+    }
+
+    fn request_local_target(
+        &mut self,
+        target: LocalPath,
+        split: Option<Axis>,
+        intent: OpenIntent,
+    ) -> Option<Effect> {
         let existing_only = !matches!(intent, OpenIntent::Edit | OpenIntent::Tab);
         let render_markdown = matches!(intent, OpenIntent::FileReference { render: true, .. });
         let id = self.begin_open(split, intent)?;
@@ -1629,8 +1651,7 @@ impl Workspace {
         Some(Effect::Open(OpenDocument {
             id,
             source: OpenSource::Local(LocalOpen {
-                path,
-                fallback,
+                target,
                 known,
                 existing_only,
                 render_markdown,
@@ -1738,6 +1759,7 @@ impl Workspace {
             intent,
             OpenIntent::Edit
                 | OpenIntent::Tab
+                | OpenIntent::ComparisonFile
                 | OpenIntent::RenderedMarkdown
                 | OpenIntent::RenderedSource
                 | OpenIntent::RefreshWeb(_)
@@ -1761,7 +1783,9 @@ impl Workspace {
             split,
             from_command: matches!(
                 intent,
-                OpenIntent::FileReference { .. } | OpenIntent::RefreshWeb(_)
+                OpenIntent::FileReference { .. }
+                    | OpenIntent::RefreshWeb(_)
+                    | OpenIntent::ComparisonFile
             ),
             intent,
             canceled: false,
@@ -1790,6 +1814,7 @@ impl Workspace {
                     open.intent,
                     OpenIntent::Edit
                         | OpenIntent::Tab
+                        | OpenIntent::ComparisonFile
                         | OpenIntent::RenderedMarkdown
                         | OpenIntent::RenderedSource
                         | OpenIntent::RefreshWeb(_)
@@ -1833,19 +1858,6 @@ impl Workspace {
             .collect();
         sources.extend(self.other_lsp_sources());
         sources
-    }
-
-    pub(super) fn open_documents(&self) -> impl Iterator<Item = (DocumentId, &Document)> {
-        fn entry<'a>((id, slot): (&DocumentId, &'a ParkedDocument)) -> (DocumentId, &'a Document) {
-            (*id, &slot.document)
-        }
-        let active = self.panes.document;
-        let parked = &self.panes.documents;
-        parked
-            .range(..active)
-            .map(entry)
-            .chain(std::iter::once((active, &self.document)))
-            .chain(parked.range(active..).map(entry))
     }
 
     pub(super) fn parked_documents_mut(&mut self) -> impl Iterator<Item = &mut Document> {
@@ -1910,13 +1922,12 @@ impl Workspace {
         self.buffer_memberships()
             .into_iter()
             .filter_map(|(id, tabs)| {
-                let doc = self.document_by_id(id)?;
+                let item = self.open_item(id)?;
                 let visible = tabs.iter().any(|&(_, shown)| shown);
                 Some(Candidate {
                     label: self
                         .terminal_picker_label(id, visible)
-                        .or_else(|| self.item_label(id))
-                        .unwrap_or_else(|| buffer_label(id, doc)),
+                        .unwrap_or_else(|| item.label()),
                     target: Target::Document {
                         id,
                         status: if id == self.panes.document {
@@ -1931,7 +1942,7 @@ impl Workspace {
                                 (false, false) => " h",
                             }
                         },
-                        dirty: doc.is_dirty(),
+                        dirty: item.document.is_dirty(),
                         tabs: if self.tab_count() > 1 {
                             tabs
                         } else {
@@ -1980,13 +1991,26 @@ impl Workspace {
                 None
             }
             // Pinned locations open through Quickfix so successful landing advances its list.
-            Target::Pinned(_) | Target::Keybinding(..) => None,
+            Target::Pinned(_)
+            | Target::Keybinding(..)
+            | Target::Register(_)
+            | Target::Exploration(_) => None,
             Target::Project(root) => self.select_project(root),
             Target::Nest { source, choice } => self.accept_nest_choice(*source, choice.value),
             Target::PiSession { path, .. } => self.resume_pi_session(path),
-            Target::PiModel {
-                model, generation, ..
-            } => self.select_pi_model(*generation, model),
+            Target::PiModel { model, epoch, .. } => self.select_pi_model(*epoch, model),
+            Target::PiThinking {
+                level,
+                model,
+                epoch,
+                ..
+            } => self.select_pi_thinking(*epoch, model, level),
+            Target::PiChoice(index) => self.accept_pi_choice(*index),
+            Target::PiCommand { epoch, label, .. } => self.select_pi_command(*epoch, label),
+            Target::PiExchange(passage) => {
+                self.accept_pi_exchange(passage);
+                None
+            }
             Target::Branch {
                 root,
                 name,
@@ -2017,7 +2041,17 @@ impl Workspace {
                     self.message = "This buffer is no longer open".into();
                     return None;
                 }
-                self.land_document(OpenResult::Existing(*id), split, OpenIntent::Existing);
+                if self.diff_placeholder(*id) {
+                    if split.is_some() {
+                        self.message = "Cannot split a Git comparison; press Enter to focus it".into();
+                    } else if self.focus_buffer_window(*id) {
+                        self.message.clear();
+                    } else {
+                        self.message = "Git comparison has no window; reopen with :gitdiff".into();
+                    }
+                } else {
+                    self.land_document(OpenResult::Existing(*id), split, OpenIntent::Existing);
+                }
                 None
             }
         }
@@ -2102,6 +2136,7 @@ impl Workspace {
         if self.panes.opening.as_ref().is_none_or(|open| open.id != id) {
             return;
         }
+        let owner = self.input_owner();
         let Some(PendingOpen {
             split,
             mut intent,
@@ -2116,7 +2151,15 @@ impl Workspace {
         if canceled && (from_picker || from_command) {
             return;
         }
-        if canceled || self.modal.mode() != Mode::Normal || self.history_selection.is_some() {
+        use super::InputOwner;
+        let owns_open = if from_picker {
+            owner == InputOwner::PickerOpen
+        } else if from_command {
+            owner == InputOwner::CommandOpen
+        } else {
+            owner.uses_window_modal() || owner == InputOwner::Quickfix
+        };
+        if canceled || self.modal.mode() != Mode::Normal || !owns_open {
             self.message = "Open canceled (pane or mode changed)".into();
             return;
         }
@@ -2138,11 +2181,25 @@ impl Workspace {
             }
             return;
         }
-        if let OpenIntent::FileReference { origin, .. } = intent
-            && origin != self.lookup_origin()
+        if let OpenIntent::FileReference {
+            origin,
+            pi_generation,
+            ..
+        } = intent
         {
-            self.message = "File jump canceled (source changed)".into();
-            return;
+            let current = self.lookup_origin();
+            let valid = if let Some(generation) = pi_generation {
+                origin.same_view(current)
+                    && self
+                        .attached_pi_directory()
+                        .is_some_and(|(active, _)| active == generation)
+            } else {
+                origin == current
+            };
+            if !valid {
+                self.message = "File jump canceled (source changed)".into();
+                return;
+            }
         }
         if let OpenIntent::Lookup {
             origin,
@@ -2340,14 +2397,18 @@ impl Workspace {
             .alternate
             .get(&self.active_pane())
             .copied()
-            .filter(|id| self.panes.recent.contains(id) && *id != self.active_document_id())
+            .filter(|&id| {
+                self.panes.recent.contains(&id)
+                    && id != self.active_document_id()
+                    && !self.diff_placeholder(id)
+            })
             .or_else(|| {
                 self.panes
                     .recent
                     .iter()
                     .rev()
                     .copied()
-                    .find(|&id| id != self.active_document_id())
+                    .find(|&id| id != self.active_document_id() && !self.diff_placeholder(id))
             })
             .unwrap_or_else(|| self.insert_scratch_buffer());
         self.show_document(alternate, None);
@@ -2540,6 +2601,10 @@ impl Workspace {
     }
 
     fn land_document(&mut self, document: OpenResult, split: Option<Axis>, intent: OpenIntent) {
+        if matches!(&document, OpenResult::Existing(id) if self.diff_placeholder(*id)) {
+            self.message = "Git comparison can only open in its own window".into();
+            return;
+        }
         if let OpenIntent::Quickfix {
             generation,
             destination,
@@ -2569,7 +2634,25 @@ impl Workspace {
             self.focus_pane(pane);
         }
         let origin = self.current_location();
-        if matches!(intent, OpenIntent::Tab) && !self.can_add_tab() {
+        let new_tab = matches!(intent, OpenIntent::Tab | OpenIntent::ComparisonFile);
+        let preserve_pi_reader = matches!(
+            intent,
+            OpenIntent::FileReference {
+                pi_generation: Some(_),
+                ..
+            }
+        );
+        if preserve_pi_reader
+            && let OpenResult::Existing(id) = &document
+            && self.focus_buffer_window(*id)
+        {
+            if let Some(offset) = intent.offset(&self.document) {
+                self.land_at(offset);
+            }
+            self.message.clear();
+            return;
+        }
+        if (new_tab || preserve_pi_reader) && !self.can_add_tab() {
             return;
         }
         let tree = if let Some(axis) = split {
@@ -2597,6 +2680,7 @@ impl Workspace {
                         | OpenIntent::Existing
                         | OpenIntent::RenderedSource
                         | OpenIntent::Tab
+                        | OpenIntent::ComparisonFile
                         | OpenIntent::ExplorerFile(_)
                         | OpenIntent::FileReference { position: None, .. }
                 );
@@ -2605,12 +2689,16 @@ impl Workspace {
                 id
             }
         };
-        if matches!(intent, OpenIntent::Tab) {
+        if new_tab {
             self.open_tab_for(id);
             return;
         }
         let split = tree.is_some();
-        self.show_document(id, tree);
+        if preserve_pi_reader {
+            self.open_tab_for(id);
+        } else {
+            self.show_document(id, tree);
+        }
         if split {
             self.panes.equalize();
         }
@@ -2630,6 +2718,9 @@ impl Workspace {
                     );
                 }
             }
+        }
+        if preserve_pi_reader {
+            return;
         }
         // A resolved target is not a visit until its window and caret are in place.
         if let OpenIntent::Travel(travel) = intent {
@@ -2715,6 +2806,11 @@ impl Workspace {
 
     fn switch_window_buffer(&mut self, id: DocumentId) {
         if id != self.active_document_id() {
+            if self.diff_placeholder(id) {
+                self.message = "Git comparison can only open in its own window".into();
+                self.panes.rejected_navigation = true;
+                return;
+            }
             let origin = self.current_location();
             self.show_document(id, None);
             self.record_jump(origin);
@@ -2828,10 +2924,6 @@ impl Workspace {
         self.retire_startup_scratch();
     }
 
-    pub(super) fn is_reloading(&self, id: DocumentId) -> bool {
-        self.reloading.is_some_and(|(target, _)| target == id)
-    }
-
     pub(super) fn start_reload(&mut self, discard_edits: bool) -> Option<Effect> {
         if let Some(url) = self.document.web_snapshot_url().cloned() {
             let render = self.document.rendered_markdown().is_some();
@@ -2842,7 +2934,7 @@ impl Workspace {
                 source: OpenSource::Web { url, render },
             }));
         }
-        if self.saving || self.reloading.is_some() {
+        if self.active_buffer().saving || self.reloading.is_some() {
             self.message = "A save or reload is already in progress".into();
             return None;
         }
@@ -2867,14 +2959,14 @@ impl Workspace {
             self.finish_disk_comparison(id, result);
             return;
         }
-        let reload = |document: &mut Document| {
-            result.and_then(|observation| document.reload_file(observation, true, discard_edits))
+        let Some(document) = self.document_by_id_mut(id) else {
+            return;
         };
+        let change =
+            result.and_then(|observation| document.reload_file(observation, true, discard_edits));
         if id == self.active_document_id() {
-            let change = reload(&mut self.document);
             self.finish_active_file_change(change, true);
-        } else if let Some(slot) = self.panes.documents.get_mut(&id) {
-            let change = reload(&mut slot.document);
+        } else {
             if matches!(change, Ok(ExternalChange::Reloaded)) {
                 self.normalize_parked_views(id);
             }
@@ -2888,53 +2980,41 @@ impl Workspace {
         }
         // At most one check per document per round; hidden dirty documents are
         // still protected and receive the same comparison when saved later.
-        let active = self.panes.document;
-        let ids = self
-            .panes
-            .documents
-            .keys()
-            .copied()
-            .chain(std::iter::once(active));
-        let mut ids: Vec<_> = ids.collect();
+        let mut ids: Vec<_> = self.resident_buffers().map(|(id, _)| id).collect();
         ids.sort_unstable_by_key(|id| (after.is_some_and(|after| *id <= after), *id));
-        for id in ids {
-            let request = if id == active {
-                self.prepare_file_check()
-            } else {
-                let slot = &self.panes.documents[&id];
-                if slot.saving || self.is_reloading(id) {
-                    None
-                } else {
-                    slot.document.prepare_file_check()
-                }
-            };
-            if let Some(request) = request {
-                return Some((id, request));
-            }
+        ids.into_iter()
+            .find_map(|id| Some((id, self.prepare_buffer_file_check(id)?)))
+    }
+
+    pub(super) fn prepare_buffer_file_check(&self, id: DocumentId) -> Option<FileCheck> {
+        let buffer = self.buffer_by_id(id)?;
+        if buffer.is_busy() || (id == self.active_document_id() && self.disk_comparison().is_some())
+        {
+            return None;
         }
-        None
+        buffer.document.prepare_file_check()
     }
 
     pub fn finish_pane_file_check(&mut self, id: DocumentId, result: io::Result<FileObservation>) {
-        if self.switching_branch || self.is_reloading(id) {
+        if self.switching_branch {
             return;
         }
-        if id == self.panes.document {
+        if id == self.active_document_id() {
             self.finish_file_check(result);
             return;
         }
-        let Some(slot) = self
-            .panes
-            .documents
-            .get_mut(&id)
-            .filter(|slot| !slot.saving)
-        else {
+        if !self
+            .buffer_by_id(id)
+            .is_some_and(|buffer| !buffer.is_busy())
+        {
             return;
-        };
-        if matches!(
-            result.and_then(|observation| slot.document.observe_file(observation)),
-            Ok(ExternalChange::Reloaded)
-        ) {
+        }
+        if let Some(document) = self.document_by_id_mut(id)
+            && matches!(
+                result.and_then(|observation| document.observe_file(observation)),
+                Ok(ExternalChange::Reloaded)
+            )
+        {
             self.normalize_parked_views(id);
         }
     }
@@ -3022,19 +3102,21 @@ impl Workspace {
             }
             self.finish_save(result, false);
             !self.document.is_dirty()
-        } else if let Some(slot) = self.panes.documents.get_mut(&document) {
-            slot.saving = false;
+        } else if let Some(result) = self.complete_buffer_save(document, result) {
             match result {
                 Ok(saved) => {
-                    slot.document.finish_save(saved);
-                    self.message = slot
+                    let clean = !saved.document.is_dirty();
+                    self.message = saved
                         .document
                         .take_history_warning()
                         .unwrap_or_else(|| "Saved another document".into());
+                    clean
                 }
-                Err(error) => self.message = format!("Save failed: {error}"),
+                Err(error) => {
+                    self.message = format!("Save failed: {error}");
+                    false
+                }
             }
-            !slot.document.is_dirty()
         } else {
             return;
         };
@@ -3078,6 +3160,9 @@ impl DocumentView {
     }
 
     pub(super) fn text_cursor_column(&self, document: &Document, line: usize) -> usize {
+        if document.annotation_on_line(line).is_some() {
+            return 0;
+        }
         display_width(&document.slice(document.line_start(line)..self.cursor), 0)
     }
 
@@ -3159,25 +3244,6 @@ fn position_after_render(mut position: Position, old: &Document, new: &Document)
     position
 }
 
-pub(super) fn buffer_label(id: DocumentId, document: &Document) -> String {
-    if document.is_nest_draft() {
-        return "Nest prompt".into();
-    }
-    if document.is_pi_draft() {
-        return "Pi prompt".into();
-    }
-    if let Some(url) = document.web_label() {
-        return url.into();
-    }
-    if let Some(label) = document.rendered_label() {
-        return label;
-    }
-    document.path().map_or_else(
-        || format!("[No Name {id}]"),
-        |path| path.display().to_string(),
-    )
-}
-
 pub(super) fn offset_at(document: &Document, line: usize, column: usize) -> usize {
     let line = line.min(document.line_count() - 1);
     normal_offset(
@@ -3211,10 +3277,29 @@ pub(super) fn translate(at: usize, start: usize, removed: usize, inserted: usize
 }
 
 fn grapheme_offset(document: &Document, offset: usize) -> usize {
+    if let Some(span) = document.annotation_at(offset) {
+        return span.range.start;
+    }
     let text = document.snapshot();
     let mut offset = offset.min(document.len());
     while !text.is_char_boundary(offset) || !text.is_grapheme_boundary(offset) {
         offset -= 1;
     }
     offset
+}
+
+impl Panes {
+    pub(super) fn half_page_distance(&mut self, height: usize, count: Option<usize>) -> usize {
+        let id = self.active;
+        if let Some(count) = count {
+            let distance = count.clamp(1, height);
+            self.half_page.insert(id, (height, distance));
+            distance
+        } else {
+            self.half_page
+                .get(&id)
+                .filter(|(old_height, _)| *old_height == height)
+                .map_or((height / 2).max(1), |(_, distance)| *distance)
+        }
+    }
 }

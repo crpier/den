@@ -6,8 +6,8 @@ use crate::{
     document::Document,
     editing::{Mode, panes::DiffStage},
     workspace::{
-        DiffHunk, DiffLine, DiffViewer, DocumentView, Effect, PreviewContent, Viewport, Workspace,
-        diff_visible_lines,
+        DiffHunk, DiffLine, DiffViewer, DocumentView, Effect, PatchText, PreviewContent, Viewport,
+        Workspace,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -173,7 +173,8 @@ pub(crate) fn locate(
 }
 
 /// The two change ordinals on a painted row. Offset zero is the hunk header.
-pub(crate) fn display_changes(
+#[cfg(test)]
+fn display_changes(
     hunk: &DiffHunk,
     first: usize,
     offset: usize,
@@ -198,12 +199,27 @@ pub(super) struct DiffSample {
     pub(super) lines: Vec<usize>,
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::workspace) enum Visit {
+    File { first_unseen: Option<usize> },
+    Row(usize),
+}
+
+impl Visit {
+    pub(in crate::workspace) fn ordinal(self) -> usize {
+        match self {
+            Self::File { first_unseen } => first_unseen.unwrap_or(0),
+            Self::Row(ordinal) => ordinal,
+        }
+    }
+}
+
 impl Workspace {
     pub(in crate::workspace) fn open_coverage_diff(
         &mut self,
         root: PathBuf,
         spec: ReviewSpec,
-        target: Option<(PathBuf, usize)>,
+        target: Option<(PathBuf, Visit)>,
     ) -> Option<Effect> {
         self.show_review_diff(root, spec, target)
     }
@@ -248,11 +264,7 @@ impl Workspace {
     fn focused_coverage_diff(&self) -> Option<&DiffViewer> {
         let viewer = self.diff_viewer(self.active_pane())?;
         if viewer.tree_focus
-            || self.quickfix_focused()
-            || self.prompt.is_some()
-            || self.picker.is_some()
-            || self.coverage_menu_open()
-            || self.history_selection.is_some()
+            || !self.coverage_target_focused()
             || (viewer.editable && viewer.compared_revision != Some(self.document.revision()))
         {
             return None;
@@ -262,7 +274,11 @@ impl Workspace {
     }
 
     pub(super) fn diff_coverage_sample(&self) -> Option<DiffSample> {
-        if !self.modal.is_idle_normal() {
+        if !self.modal.is_idle_normal()
+            || self
+                .diff_text()
+                .is_some_and(|target| !target.modal.is_idle_normal())
+        {
             return None;
         }
         let viewer = self.focused_coverage_diff()?;
@@ -273,34 +289,17 @@ impl Workspace {
         if width == 0 || area.height == 0 {
             return None;
         }
-        let height = usize::from(area.height.saturating_sub(1));
-        let (cursor, lines) = if let Some(preview) = self.preview() {
-            let PreviewContent::ComparisonHunk { index, hunk, .. } = &preview.content else {
-                return None;
-            };
-            let index = index.checked_sub(1)?;
-            let hunks = viewer.hunks();
-            if !preview.cursor.focused || !Arc::ptr_eq(hunks.get(index)?, hunk) {
-                return None;
-            }
-            let size = diff_visible_lines(hunk, false);
-            let row = preview.cursor.row().min(size.checked_sub(1)?);
-            let first = hunks[..index].iter().map(|h| change_count(h)).sum();
-            let height = usize::from(area.height) - usize::from(area.height > 1);
-            // The reader has its own scroll anchor. Take only the nearby
-            // rows visible at every valid scroll position for this caret.
-            let start = row
-                .saturating_sub(4)
-                .max(row.min(size.saturating_sub(height)));
-            let end = (row + 5).min(row.saturating_add(1).max(height)).min(size);
-            let lines = (start..end)
-                .filter_map(|row| {
-                    let (removed, added) = display_changes(hunk, first, row + 1, false);
-                    removed.or(added)
-                })
+        let height = usize::from(area.height.saturating_sub(u16::from(area.height > 1)));
+        let (cursor, lines) = if let Some((patch, first)) = self.shown_review_patch(viewer) {
+            let lines = patch_sample(patch, height)?
+                .into_iter()
+                .map(|ordinal| first + ordinal)
                 .collect();
-            ((usize::MAX, row), lines)
-        } else if viewer.editable {
+            (
+                (patch.buffer.cursor_line(), patch.buffer.view.cursor),
+                lines,
+            )
+        } else if viewer.editable && self.preview().is_none() {
             let (document, view, viewport) = self.pane_document_viewport(self.active_pane())?;
             let (_, base) = viewport.caret?;
             let rows = working_rows(
@@ -315,15 +314,7 @@ impl Workspace {
             let lines = working_sample(&rows, usize::from(base), !split || width >= 3)?;
             ((self.cursor_line(), self.view.cursor), lines)
         } else {
-            let (offset, lines) = snapshot_sample(
-                viewer.hunks(),
-                viewer.hunk,
-                viewer.offset,
-                split,
-                width,
-                height,
-            )?;
-            ((viewer.hunk, offset), lines)
+            return None;
         };
         Some(DiffSample {
             path,
@@ -332,15 +323,50 @@ impl Workspace {
         })
     }
 
-    pub(super) fn diff_coverage_selection(&self) -> Option<(PathBuf, Option<Range<usize>>)> {
-        let viewer = self.focused_coverage_diff()?;
-        if self.preview().is_some() {
+    /// A focused reader pins its hunk. After reload or refresh it is still
+    /// readable, but does not count towards a different live comparison.
+    fn shown_review_patch<'a>(&'a self, viewer: &'a DiffViewer) -> Option<(&'a PatchText, usize)> {
+        let Some(preview) = self.preview() else {
+            return Some((viewer.snapshot.as_ref()?, 0));
+        };
+        let PreviewContent::ComparisonHunk { index, hunk, .. } = &preview.content else {
+            return None;
+        };
+        let index = index.checked_sub(1)?;
+        let hunks = viewer.hunks();
+        if !Arc::ptr_eq(hunks.get(index)?, hunk) {
             return None;
         }
+        let first = hunks[..index].iter().map(|h| change_count(h)).sum();
+        Some((preview.comparison.as_ref()?, first))
+    }
+
+    pub(super) fn diff_coverage_selection(&self) -> Option<(PathBuf, Option<Range<usize>>)> {
+        let viewer = self.focused_coverage_diff()?;
         let path = viewer.data.selected.as_ref()?.path.clone();
+        if let Some((patch, first)) = self.shown_review_patch(viewer) {
+            let buffer = &patch.buffer;
+            return match buffer.modal.mode() {
+                Mode::Normal => Some((path, None)),
+                Mode::Visual(_) => {
+                    let a = buffer.document.line_of(buffer.view.selection?.anchor);
+                    let b = buffer.cursor_line();
+                    let mut ordinals = patch.rows[a.min(b)..=a.max(b)]
+                        .iter()
+                        .filter_map(|row| row.ordinal);
+                    let start = ordinals.next()?;
+                    let end = ordinals.next_back().unwrap_or(start) + 1;
+                    Some((path, Some(first + start..first + end)))
+                }
+                _ => None,
+            };
+        }
+        if self.preview().is_some() || !viewer.editable {
+            return None;
+        }
         match self.modal.mode() {
             Mode::Normal => Some((path, None)),
-            Mode::Visual(_) if viewer.editable => {
+            Mode::Visual(_) => {
                 let a = self.document.line_of(self.view.selection?.anchor);
                 let b = self.cursor_line();
                 let range = visual_range(viewer.hunks(), a.min(b)..a.max(b) + 1)?;
@@ -352,61 +378,72 @@ impl Workspace {
 
     pub(super) fn diff_coverage_position(&self) -> Option<(PathBuf, usize)> {
         let viewer = self.focused_coverage_diff()?;
-        let hunks = viewer.hunks();
-        let ordinal = if viewer.editable {
-            working_position(hunks, self.cursor_line())?
+        let ordinal = if let Some((patch, first)) = self.shown_review_patch(viewer) {
+            patch
+                .ordinal_at_or_before_cursor()
+                .map_or_else(|| first.checked_sub(1), |ordinal| Some(first + ordinal))?
+        } else if viewer.editable && self.preview().is_none() {
+            working_position(viewer.hunks(), self.cursor_line())?
         } else {
-            let hunk = hunks.get(viewer.hunk)?;
-            let (_, split) = viewer.layout(self.active_pane_area().width);
-            let first = hunks[..viewer.hunk].iter().map(|h| change_count(h)).sum();
-            let (removed, added) = display_changes(hunk, first, viewer.offset, split);
-            if let Some(ordinal) = removed.or(added) {
-                ordinal
-            } else if viewer.offset <= hunk.before.len() {
-                first.checked_sub(1)?
-            } else {
-                first + change_count(hunk).saturating_sub(1)
-            }
+            return None;
         };
         Some((viewer.data.selected.as_ref()?.path.clone(), ordinal))
     }
+
+    /// The caret can already be on an unseen addition in the only remaining
+    /// region, without being able to inspect its removed text inline.
+    pub(super) fn unseen_removed_in_working_hunk(
+        &self,
+        backward: bool,
+    ) -> Option<(PathBuf, usize)> {
+        let viewer = self
+            .focused_coverage_diff()
+            .filter(|viewer| viewer.editable)?;
+        if self.preview().is_some() {
+            return None;
+        }
+        let file = self.diff_coverage_file(viewer)?;
+        let current = self.cursor_line();
+        let mut first = 0;
+        for hunk in viewer.hunks() {
+            if (hunk.new_start..hunk.new_start + hunk.new.len()).contains(&current) {
+                let added = first + hunk.old.len() + current - hunk.new_start;
+                let unseen = file.unseen().find(|region| region.contains(&added))?;
+                let start = unseen.start.max(first);
+                let end = unseen.end.min(first + hunk.old.len());
+                return (start < end).then(|| {
+                    (
+                        viewer
+                            .data
+                            .selected
+                            .as_ref()
+                            .expect("focused comparison has a file")
+                            .path
+                            .clone(),
+                        if backward { end - 1 } else { start },
+                    )
+                });
+            }
+            first += change_count(hunk);
+        }
+        None
+    }
 }
 
-fn snapshot_sample(
-    hunks: &[Arc<DiffHunk>],
-    index: usize,
-    offset: usize,
-    split: bool,
-    width: u16,
-    height: usize,
-) -> Option<(usize, Vec<usize>)> {
-    let hunk = hunks.get(index)?;
-    let offset = offset.min(diff_visible_lines(hunk, split));
-    let mut first = hunks[..index].iter().map(|h| change_count(h)).sum();
-    let mut lines = Vec::new();
-    let (mut visible, mut logical) = (height, 5);
-    for (i, hunk) in hunks.iter().enumerate().skip(index) {
-        let start = if i == index { offset } else { 0 };
-        for row in start..=diff_visible_lines(hunk, split) {
-            if visible == 0 || logical == 0 {
-                return Some((offset, lines));
-            }
-            visible -= 1;
-            if row == 0 {
-                continue;
-            }
-            logical -= 1;
-            let (removed, added) = display_changes(hunk, first, row, split);
-            if !split || width >= 3 {
-                lines.extend(removed);
-            }
-            if !split || width >= 2 {
-                lines.extend(added);
-            }
-        }
-        first += change_count(hunk);
-    }
-    Some((offset, lines))
+fn patch_sample(patch: &PatchText, height: usize) -> Option<Vec<usize>> {
+    let (document, view) = (&patch.buffer.document, &patch.buffer.view);
+    view.viewport()?.caret?;
+    let row = document.line_of(view.cursor);
+    let start = row.saturating_sub(4).max(view.top_line);
+    let end = (row + 5).min(view.top_line + height).min(patch.rows.len());
+    Some(
+        patch
+            .rows
+            .get(start..end)?
+            .iter()
+            .filter_map(|row| row.ordinal)
+            .collect(),
+    )
 }
 
 fn working_position(hunks: &[Arc<DiffHunk>], line: usize) -> Option<usize> {
@@ -712,31 +749,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_sampling_is_clipped_to_the_visible_patch_rows() {
-        let hunks = [hunk(2, &["a", "b"], &["A"]), hunk(9, &[], &["B"])];
-        assert_eq!(
-            snapshot_sample(&hunks, 0, 0, false, 80, 2),
-            Some((0, vec![]))
-        );
-        assert_eq!(
-            snapshot_sample(&hunks, 0, 1, false, 80, 2),
-            Some((1, vec![0]))
-        );
-        assert_eq!(
-            snapshot_sample(&hunks, 0, 2, true, 120, 1),
-            Some((2, vec![0, 2]))
-        );
-        assert_eq!(
-            snapshot_sample(&hunks, 0, 2, true, 2, 1),
-            Some((2, vec![2]))
-        );
-        assert_eq!(
-            snapshot_sample(&hunks, 0, 5, false, 80, 4),
-            Some((5, vec![3]))
-        );
-    }
-
-    #[test]
     fn live_projection_samples_only_painted_change_rows() {
         let document = Document::from_text("zero\none\ntwo\nthree\nfour\nfive\nsix\n");
         let mut workspace = Workspace::new(document);
@@ -778,7 +790,11 @@ mod tests {
         );
     }
 
-    fn dots(terminal: &mut Terminal<TestBackend>, workspace: &mut Workspace) -> usize {
+    // Return the number of cells shaded explored and unexplored, respectively.
+    fn shaded_cells(
+        terminal: &mut Terminal<TestBackend>,
+        workspace: &mut Workspace,
+    ) -> (usize, usize) {
         let theme = Theme::default();
         terminal
             .draw(|frame| terminal_ui::render_with_theme(frame, workspace, &theme))
@@ -788,12 +804,210 @@ mod tests {
             .buffer()
             .content()
             .iter()
-            .filter(|cell| cell.symbol() == "·" && cell.fg == theme.line_number.into())
-            .count()
+            .fold((0, 0), |(explored, unexplored), cell| {
+                (
+                    explored + usize::from(cell.bg == theme.exploration.explored_background.into()),
+                    unexplored
+                        + usize::from(cell.bg == theme.exploration.unexplored_background.into()),
+                )
+            })
     }
 
     #[tokio::test]
-    async fn staged_exposure_and_markers_follow_only_the_matching_comparison() {
+    async fn diff_shading_matches_added_and_removed_ordinals_in_both_layouts() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        let path = root.join("sample.txt");
+        git(&root, &["init", "-q"]);
+        let tail = "context\n".repeat(10);
+        fs::write(
+            &path,
+            format!("keep before\nold seen\nold unseen\nkeep after\n{tail}"),
+        )
+        .unwrap();
+        git(&root, &["add", "--", "sample.txt"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Review Test",
+                "-c",
+                "user.email=review@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        fs::write(
+            &path,
+            format!(
+                "keep before\nnew unseen\nnew seen{}\nkeep after\n{tail}",
+                "a".repeat(34)
+            ),
+        )
+        .unwrap();
+
+        let theme = Theme::default();
+        let width = 72;
+        for (spec, command) in [
+            (ReviewSpec::Unstaged, "gitdiff"),
+            (ReviewSpec::Staged, "gitdiffall --staged"),
+        ] {
+            let live = spec == ReviewSpec::Unstaged;
+            if !live {
+                git(&root, &["add", "--", "sample.txt"]);
+            }
+            for (columns, split) in [("--unified", false), ("--side-by-side", true)] {
+                let mut workspace = Workspace::open(&path).unwrap();
+                let mut terminal = Terminal::new(TestBackend::new(width, 14)).unwrap();
+                workspace.start_coverage(root.clone(), Scope::Diff(spec.clone()), Vec::new());
+                let now = Instant::now();
+                let scan = workspace.next_coverage_scan(now).0.unwrap();
+                workspace.finish_coverage_scan(scan.run().await, now);
+                workspace.handle(Input::Char(':'));
+                workspace.handle(Input::Paste(format!("{command} --no-tree {columns}")));
+                let Some(Effect::GitDiff(open)) = workspace.handle(Input::Enter) else {
+                    panic!("expected a diff request: {}", workspace.message);
+                };
+                workspace.finish_git_diff(open.run().await);
+                if live {
+                    let refresh = workspace
+                        .git_refresh(workspace.git_snapshot().unwrap())
+                        .unwrap();
+                    workspace.finish_git_refresh(refresh.run().await);
+                    workspace.set_soft_wrap(Some(true));
+                }
+                let file = workspace
+                    .explorations
+                    .active_mut()
+                    .unwrap()
+                    .files
+                    .get_mut(&path)
+                    .unwrap();
+                assert_eq!(file.counts(), (0, 4));
+                assert!(file.mark_rows([0, 3]));
+                workspace.take_feedback();
+                assert_eq!(shaded_cells(&mut terminal, &mut workspace), (0, 0));
+                let before = terminal.backend().buffer().clone();
+
+                for key in " x".chars() {
+                    workspace.handle(Input::Char(key));
+                }
+                assert!(
+                    workspace
+                        .prefix_suggestions(workspace.prefix_deadline().unwrap())
+                        .iter()
+                        .any(|hint| hint.starts_with("Space xs "))
+                );
+                workspace.handle(Input::Char('s'));
+                assert!(workspace.take_feedback().is_empty());
+                let shaded = if live { 6 } else { 8 };
+                let continuation = if live && split { 2 } else { 0 };
+                assert_eq!(
+                    shaded_cells(&mut terminal, &mut workspace),
+                    (shaded + continuation, shaded)
+                );
+                let buffer = terminal.backend().buffer();
+                let body_width = usize::from(width);
+                let added_sign = if live { "┃" } else { "+" };
+                for (line, added, visited, sign) in [
+                    ("old seen", false, true, Some("-")),
+                    ("old unseen", false, false, Some("-")),
+                    ("new unseen", true, false, Some(added_sign)),
+                    ("new seen", true, true, Some(added_sign)),
+                    ("keep before", false, false, None),
+                    ("keep after", false, false, None),
+                ] {
+                    let side = if split && added {
+                        usize::from(width.div_ceil(2))
+                    } else {
+                        0
+                    };
+                    let number_width = if live && added { 2 } else { 4 };
+                    let (y, column) = buffer
+                        .content()
+                        .chunks(body_width)
+                        .enumerate()
+                        .find_map(|(y, row)| {
+                            let column = row[side..].windows(line.len()).position(|cells| {
+                                cells
+                                    .iter()
+                                    .zip(line.bytes())
+                                    .all(|(cell, byte)| cell.symbol().as_bytes() == [byte])
+                            })?;
+                            Some((y, side + column))
+                        })
+                        .unwrap_or_else(|| panic!("missing {line:?} for {spec:?} {columns}"));
+                    if continuation != 0 && line == "new seen" {
+                        let next = (y + 1) * body_width + side;
+                        let next_row = &buffer.content()[next..next + number_width + 2];
+                        assert!(next_row[..number_width].iter().all(|cell| {
+                            cell.symbol() == " "
+                                && cell.bg == theme.exploration.explored_background.into()
+                        }));
+                        assert_eq!(next_row[number_width].symbol(), "┃");
+                        assert_eq!(next_row[number_width].bg, theme.git.added_background.into());
+                        assert_eq!(next_row[number_width + 1].symbol(), "a");
+                    }
+                    let start = y * body_width + side;
+                    let text = y * body_width + column;
+                    let row = &buffer.content()[start..text + line.len()];
+                    let original = &before.content()[start..text + line.len()];
+                    if let Some(sign) = sign {
+                        assert!(
+                            row[number_width..text - start]
+                                .iter()
+                                .any(|cell| cell.symbol() == sign)
+                        );
+                    }
+                    let palette = theme.exploration;
+                    for (i, (actual, old)) in row.iter().zip(original).enumerate() {
+                        if sign.is_some() && i < number_width {
+                            let bg = if visited {
+                                palette.explored_background
+                            } else {
+                                palette.unexplored_background
+                            };
+                            assert_eq!(actual.bg, bg.into(), "{spec:?} {columns}: {line}");
+                            assert_eq!(actual.symbol(), old.symbol());
+                            assert_eq!(actual.modifier, old.modifier);
+                            assert!(
+                                actual.fg == palette.line_number.into()
+                                    || actual.fg == palette.current_line_number.into()
+                            );
+                        } else {
+                            assert_eq!(actual, old, "{spec:?} {columns}: {line}");
+                        }
+                    }
+                }
+                workspace.handle(Input::Char(':'));
+                workspace.handle(Input::Paste("coverage show".into()));
+                workspace.handle(Input::Enter);
+                assert!(workspace.take_feedback().is_empty());
+                assert_eq!(shaded_cells(&mut terminal, &mut workspace), (0, 0));
+                let hidden = terminal.backend().buffer();
+                let body_end = before.content().len() - body_width;
+                assert_eq!(&hidden.content()[..body_end], &before.content()[..body_end]);
+
+                if !live {
+                    // Seven cells of signed prefix are dropped entirely when the
+                    // snapshot has too little room for both numbers and text.
+                    let narrow = if split { 17 } else { 8 };
+                    let mut terminal = Terminal::new(TestBackend::new(narrow, 14)).unwrap();
+                    assert_eq!(shaded_cells(&mut terminal, &mut workspace), (0, 0));
+                    let before = terminal.backend().buffer().clone();
+                    workspace.coverage_command(super::super::CoverageCommand::ToggleShading);
+                    assert_eq!(shaded_cells(&mut terminal, &mut workspace), (0, 0));
+                    assert_eq!(terminal.backend().buffer(), &before);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_exposure_and_shading_follow_only_the_matching_comparison() {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path().canonicalize().unwrap();
         let file = root.join("sample.txt");
@@ -819,7 +1033,7 @@ mod tests {
 
         let mut workspace = Workspace::open(&file).unwrap();
         let mut terminal = Terminal::new(TestBackend::new(92, 14)).unwrap();
-        assert_eq!(dots(&mut terminal, &mut workspace), 0);
+        assert_eq!(shaded_cells(&mut terminal, &mut workspace), (0, 0));
         workspace.start_coverage(root.clone(), Scope::Diff(ReviewSpec::Staged), Vec::new());
         let now = Instant::now();
         let scan = workspace.next_coverage_scan(now).0.unwrap();
@@ -829,8 +1043,15 @@ mod tests {
             panic!("expected a staged comparison request");
         };
         workspace.finish_git_diff(request.run().await);
-        assert_eq!(dots(&mut terminal, &mut workspace), 2);
+        assert_eq!(shaded_cells(&mut terminal, &mut workspace), (0, 0));
         assert_eq!(workspace.diff_coverage_sample().unwrap().lines, [0, 1]);
+        workspace.coverage_command(super::super::CoverageCommand::ToggleShading);
+
+        workspace.show_messages();
+        assert!(workspace.diff_coverage_selection().is_none());
+        assert!(workspace.diff_coverage_sample().is_none());
+        workspace.handle(Input::Escape);
+        assert!(workspace.diff_coverage_selection().is_some());
 
         workspace.handle(Input::Control('h'));
         assert!(workspace.diff_coverage_sample().is_none());
@@ -849,7 +1070,7 @@ mod tests {
                 .preview()
                 .is_some_and(|preview| preview.cursor.focused)
         );
-        assert_eq!(dots(&mut terminal, &mut workspace), 2);
+        assert_eq!(shaded_cells(&mut terminal, &mut workspace), (0, 8));
         assert_eq!(
             workspace.tick_coverage(now),
             super::super::CoverageTick::Idle
@@ -865,13 +1086,13 @@ mod tests {
             workspace.tick_coverage(deadline),
             super::super::CoverageTick::Changed
         );
-        assert_eq!(dots(&mut terminal, &mut workspace), 0);
+        assert_eq!(shaded_cells(&mut terminal, &mut workspace), (8, 0));
         workspace.handle(Input::Escape);
 
         workspace.coverage_command(super::super::CoverageCommand::Mark(false));
-        assert_eq!(dots(&mut terminal, &mut workspace), 2);
+        assert_eq!(shaded_cells(&mut terminal, &mut workspace), (0, 8));
         workspace.coverage_command(super::super::CoverageCommand::Mark(true));
-        assert_eq!(dots(&mut terminal, &mut workspace), 0);
+        assert_eq!(shaded_cells(&mut terminal, &mut workspace), (8, 0));
 
         // The viewer may update before the scan. Even though the file path
         // and review specification still agree, its rows no longer match.
@@ -884,5 +1105,6 @@ mod tests {
         assert_eq!(viewer.hunks()[0].new[0].text, "newer");
         assert!(workspace.diff_coverage_file(viewer).is_none());
         assert!(workspace.diff_coverage_sample().is_none());
+        assert_eq!(shaded_cells(&mut terminal, &mut workspace), (0, 0));
     }
 }

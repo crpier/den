@@ -2,13 +2,18 @@
 use crop::Rope;
 use serde::{Deserialize, Serialize};
 
+mod annotation_rows;
 mod diagnostics;
+pub(crate) mod generated_text;
 mod history_preview;
 mod indentation;
 mod persistence;
+mod rich_text;
 mod virtual_text;
 pub(crate) use diagnostics::DiagnosticBatch;
 pub use diagnostics::{Diagnostic, Severity};
+pub(crate) use rich_text::PLAIN_DESTINATION;
+pub use rich_text::{ImageReference, RichPart, RichSpan, RichText};
 use std::{
     collections::VecDeque,
     fs,
@@ -91,6 +96,12 @@ struct Revision {
     cursor_before: usize,
     cursor_after: usize,
     timestamp: u64,
+    // Rich buffers are in-memory only. Undo and branch navigation restore the
+    // version stored on the target node without copying image payloads.
+    #[serde(skip)]
+    rich_spans: Arc<[RichSpan]>,
+    #[serde(skip)]
+    annotation_rows: Arc<[annotation_rows::Row]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +134,7 @@ pub struct Document {
     checkout_root: Option<PathBuf>,
     web_url: Option<url::Url>,
     web_fetched_at: Option<std::time::SystemTime>,
+    generated: Option<Box<generated_text::GeneratedStyle>>,
     nest_draft: bool,
     pi_draft: bool,
     rendered_markdown: Option<rendered_markdown::RenderedMarkdown>,
@@ -371,6 +383,7 @@ impl Document {
             checkout_root: None,
             web_url: None,
             web_fetched_at: None,
+            generated: None,
             nest_draft: false,
             pi_draft: false,
             rendered_markdown: None,
@@ -564,8 +577,37 @@ impl Document {
         self.rendered_markdown.as_ref()
     }
 
+    pub(crate) fn from_generated_text(
+        label: &'static str,
+        generated_text::GeneratedText { text, tones }: generated_text::GeneratedText,
+    ) -> Self {
+        let mut document = Self::from_text(&text);
+        document.generated = Some(Box::new(generated_text::GeneratedStyle { label, tones }));
+        document
+    }
+
+    pub(crate) fn generated_label(&self) -> Option<&'static str> {
+        self.generated.as_ref().map(|generated| generated.label)
+    }
+
+    pub(crate) fn same_generated_style(&self, other: &Self) -> bool {
+        self.generated == other.generated
+    }
+
+    pub(crate) fn pi_tone_at(&self, offset: usize) -> rendered_markdown::PiTone {
+        if let Some(rendered) = &self.rendered_markdown {
+            rendered.pi_tone_at(offset)
+        } else if let Some(generated) = &self.generated {
+            rendered_markdown::PiTone::at(&generated.tones, offset)
+        } else {
+            rendered_markdown::PiTone::Plain
+        }
+    }
+
     pub(crate) fn read_only_reason(&self) -> Option<&'static str> {
-        if self.is_nest() {
+        if self.generated.is_some() {
+            Some("Generated buffer is read-only")
+        } else if self.is_nest() {
             Some("Nest transcript is read-only")
         } else if self.is_pi() {
             Some("Pi transcript is read-only")
@@ -712,42 +754,62 @@ impl Document {
 
     /// An empty document has one editable line. EOF after a newline is also editable.
     pub fn line_count(&self) -> usize {
-        self.text.line_len()
-            + usize::from(self.is_empty() || self.text.byte(self.len() - 1) == b'\n')
+        let rows = self.annotation_rows();
+        if rows.is_empty() {
+            self.text.line_len()
+                + usize::from(self.is_empty() || self.text.byte(self.len() - 1) == b'\n')
+        } else {
+            rows.len()
+        }
     }
     pub fn line_start(&self, line: usize) -> usize {
-        if line >= self.text.line_len() {
+        if !self.annotation_rows().is_empty() {
+            self.annotation_rows()
+                .get(line)
+                .map_or(self.len(), |row| row.range.start)
+        } else if line >= self.text.line_len() {
             self.len()
         } else {
             self.text.byte_of_line(line)
         }
     }
     pub fn line(&self, line: usize) -> String {
-        if line >= self.text.line_len() {
-            String::new()
-        } else {
-            self.text.line(line).to_string()
-        }
+        self.line_slice(line).to_string()
     }
     pub(crate) fn line_bytes(&self, line: usize) -> impl Iterator<Item = u8> + '_ {
-        if line >= self.text.line_len() {
-            self.text.byte_slice(self.len()..).bytes()
+        self.line_slice(line).bytes()
+    }
+    fn line_slice(&self, line: usize) -> crop::RopeSlice<'_> {
+        if !self.annotation_rows().is_empty() {
+            self.text
+                .byte_slice(self.line_start(line)..self.line_end(line))
+        } else if line < self.text.line_len() {
+            self.text.line(line)
         } else {
-            self.text.line(line).bytes()
+            self.text.byte_slice(self.len()..)
         }
     }
     pub fn line_end(&self, line: usize) -> usize {
-        self.line_start(line)
-            + if line < self.text.line_len() {
-                self.text.line(line).byte_len()
-            } else {
-                0
-            }
+        if !self.annotation_rows().is_empty() {
+            self.annotation_rows()
+                .get(line)
+                .map_or(self.len(), |row| row.range.end)
+        } else if line < self.text.line_len() {
+            self.text.byte_of_line(line) + self.text.line(line).byte_len()
+        } else {
+            self.len()
+        }
     }
     pub fn line_of(&self, offset: usize) -> usize {
-        self.text
-            .line_of_byte(offset.min(self.len()))
-            .min(self.line_count() - 1)
+        let rows = self.annotation_rows();
+        if rows.is_empty() {
+            self.text
+                .line_of_byte(offset.min(self.len()))
+                .min(self.line_count() - 1)
+        } else {
+            rows.partition_point(|row| row.range.start <= offset)
+                .saturating_sub(1)
+        }
     }
     pub fn slice(&self, range: Range<usize>) -> String {
         self.text.byte_slice(range).to_string()
@@ -756,6 +818,9 @@ impl Document {
     pub fn previous_grapheme(&self, offset: usize) -> usize {
         if offset == 0 {
             return 0;
+        }
+        if let Some(span) = self.annotation_at(offset - 1) {
+            return span.range.start;
         }
         let line = self.line_of(offset);
         let start = if offset == self.line_start(line) && line > 0 {
@@ -776,6 +841,9 @@ impl Document {
     pub fn next_grapheme(&self, offset: usize) -> usize {
         if offset >= self.len() {
             return self.len();
+        }
+        if let Some(span) = self.annotation_at(offset) {
+            return span.range.end;
         }
         let line = self.line_of(offset);
         let end = if line + 1 < self.line_count() {
@@ -810,10 +878,39 @@ impl Document {
         self.apply_observing(transaction, before, after, |_, _, _, _| {})
     }
 
-    /// Report each committed change in the coordinate space where it was applied.
+    /// Replace a byte range with a rich snapshot in one undoable edit.
+    pub fn replace_rich(
+        &mut self,
+        range: Range<usize>,
+        content: RichText,
+        before: usize,
+        after: usize,
+    ) -> Result<(), &'static str> {
+        let (text, spans) = content.into_parts();
+        self.apply_with_rich_spans(
+            Transaction::replace(range, text),
+            &[spans],
+            before,
+            after,
+            |_, _, _, _| {},
+        )
+    }
+
+    /// Report each committed text splice in the coordinate space where it was applied.
     pub(crate) fn apply_observing(
         &mut self,
         transaction: Transaction,
+        before: usize,
+        after: usize,
+        changed: impl FnMut(usize, usize, usize, Option<usize>),
+    ) -> Result<(), &'static str> {
+        self.apply_with_rich_spans(transaction, &[], before, after, changed)
+    }
+
+    pub(crate) fn apply_with_rich_spans(
+        &mut self,
+        transaction: Transaction,
+        inserted_spans: &[Arc<[RichSpan]>],
         before: usize,
         after: usize,
         mut changed: impl FnMut(usize, usize, usize, Option<usize>),
@@ -824,9 +921,13 @@ impl Document {
         if before > self.len() || !self.text.is_char_boundary(before) {
             return Err("invalid original cursor");
         }
+        if !self.accepts_rich_text() && inserted_spans.iter().any(|spans| !spans.is_empty()) {
+            return Err(rich_text::PLAIN_DESTINATION);
+        }
         let mut next = self.text.clone();
+        let mut spans = self.history[self.current].rich_spans.clone();
         let mut changes = Vec::new();
-        for edit in transaction.edits {
+        for (index, edit) in transaction.edits.into_iter().enumerate() {
             let r = edit.range;
             if r.start > r.end
                 || r.end > next.byte_len()
@@ -836,14 +937,35 @@ impl Document {
                 return Err("edit range is not a valid UTF-8 boundary");
             }
             let removed = next.byte_slice(r.clone()).to_string();
-            if removed == edit.text {
+            let same_text = removed == edit.text;
+            let inserted = inserted_spans.get(index);
+            if same_text && inserted.is_none() {
                 continue;
             }
-            // In pre-splice coordinates: even an edit ending right at a
-            // line start can join that row to the preceding one.
-            let following = next.line_of_byte(r.end) + 1;
-            let following = (following < next.line_len()).then(|| next.byte_of_line(following));
-            next.replace(r.clone(), &edit.text);
+            if !spans.is_empty() || inserted.is_some_and(|spans| !spans.is_empty()) {
+                let remapped = rich_text::splice_spans(
+                    &spans,
+                    r.clone(),
+                    edit.text.len(),
+                    inserted.map_or(&[], AsRef::as_ref),
+                )?;
+                if same_text && remapped == spans {
+                    continue;
+                }
+                spans = remapped;
+            } else if same_text {
+                continue;
+            }
+            let following = if same_text {
+                None
+            } else {
+                // In pre-splice coordinates: ending right at a line start
+                // can still join that row to the preceding one.
+                let following = next.line_of_byte(r.end) + 1;
+                let following = (following < next.line_len()).then(|| next.byte_of_line(following));
+                next.replace(r.clone(), &edit.text);
+                following
+            };
             changes.push((
                 Change {
                     start: r.start,
@@ -881,6 +1003,9 @@ impl Document {
         };
         let first_change = self.history[id].changes.len();
         for (index, (change, following)) in changes.iter().enumerate() {
+            if change.removed == change.inserted {
+                continue;
+            }
             let (removed, inserted) = (change.removed.len(), change.inserted.len());
             self.diagnostic_display.splice(
                 (id, first_change + index),
@@ -899,6 +1024,8 @@ impl Document {
         node.changes
             .extend(changes.into_iter().map(|(change, _)| change));
         node.cursor_after = after;
+        node.annotation_rows = annotation_rows::project(&next, &spans).into();
+        node.rich_spans = spans;
         self.text = next;
         self.revision += 1;
         self.clear_revision_decorations();
@@ -961,6 +1088,9 @@ impl Document {
         }
         let node = &self.history[self.current];
         for (index, change) in node.changes.iter().enumerate().rev() {
+            if change.removed == change.inserted {
+                continue;
+            }
             let (removed, inserted) = (change.inserted.len(), change.removed.len());
             self.diagnostic_display.splice(
                 (self.current, index),
@@ -995,6 +1125,9 @@ impl Document {
         self.end_group(self.history[self.current].cursor_after);
         let id = self.history[self.current].preferred_child?;
         for (index, change) in self.history[id].changes.iter().enumerate() {
+            if change.removed == change.inserted {
+                continue;
+            }
             let (removed, inserted) = (change.removed.len(), change.inserted.len());
             self.diagnostic_display.splice(
                 (id, index),

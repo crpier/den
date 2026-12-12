@@ -1,5 +1,5 @@
 //! Manual formatting, using an immutable document snapshot and bounded subprocess I/O.
-use super::{DocumentId, Effect, Mode, PaneId, Workspace, subprocess};
+use super::{DocumentId, Effect, PaneId, Workspace, subprocess};
 use crop::Rope;
 use serde_json::Value;
 use std::{
@@ -282,12 +282,7 @@ impl Workspace {
     }
 
     pub fn finish_format(&mut self, response: FormatResponse) {
-        if self.formatting.take() != Some(self.format_origin())
-            || self.modal.mode() != Mode::Normal
-            || self.prompt.is_some()
-            || self.picker.is_some()
-            || self.history_selection.is_some()
-            || self.active_report().is_some()
+        if self.formatting.take() != Some(self.format_origin()) || !self.editor_navigation_focused()
         {
             self.message = "Formatting canceled (editing context changed)".into();
             return;

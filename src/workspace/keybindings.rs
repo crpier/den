@@ -14,11 +14,27 @@ pub enum Context {
     LiveGrep,
     Bookmarks,
     Quickfix,
+    Registers,
     QuickfixWindow,
+    PiQueue,
     Buffers,
     Branches,
     Projects,
     MarkdownHeadings,
+    Todos,
+    PiCommands,
+    PiModels,
+    PiThinking,
+    PiSessions,
+    PiDraft,
+    PiTranscript,
+    PiConversation,
+    NestSessions,
+    NestBranches,
+    NestFork,
+    Explorations,
+    ExplorationFiles,
+    ExplorationExclude,
 }
 
 impl Context {
@@ -36,11 +52,27 @@ impl Context {
             Self::LiveGrep => "Live grep",
             Self::Bookmarks => "Bookmarks",
             Self::Quickfix => "Quickfix",
+            Self::Registers => "Registers",
             Self::QuickfixWindow => "Quickfix window",
+            Self::PiQueue => "Pi queue",
             Self::Buffers => "Open buffers",
             Self::Branches => "Local branches",
             Self::Projects => "Projects",
             Self::MarkdownHeadings => "Markdown headings",
+            Self::Todos => "TODOs",
+            Self::PiCommands => "Pi commands",
+            Self::PiModels => "Pi models",
+            Self::PiThinking => "Pi thinking",
+            Self::PiSessions => "Pi sessions",
+            Self::PiDraft => "Pi draft",
+            Self::PiTranscript => "Pi transcript",
+            Self::PiConversation => "Pi conversation",
+            Self::NestSessions => "Nest sessions",
+            Self::NestBranches => "Nest branches",
+            Self::NestFork => "Fork Nest",
+            Self::Explorations => "Explorations",
+            Self::ExplorationFiles => "Exploration files",
+            Self::ExplorationExclude => "Exclude from exploration",
         }
     }
 }
@@ -51,7 +83,9 @@ pub(super) struct Scope {
     pub(super) shell_focus: bool,
     pub(super) file_references: bool,
     pub(super) markdown_outline: bool,
+    pub(super) saved_pi_history: bool,
     pub(super) language: Option<&'static str>,
+    picker: Option<super::picker::actions::Actions>,
 }
 
 impl Scope {
@@ -61,7 +95,16 @@ impl Scope {
             shell_focus: true,
             file_references: false,
             markdown_outline: false,
+            saved_pi_history: false,
             language: None,
+            picker: None,
+        }
+    }
+
+    pub(super) fn for_picker(actions: super::picker::actions::Actions) -> Self {
+        Self {
+            picker: Some(actions),
+            ..Self::new(actions.context())
         }
     }
 
@@ -79,39 +122,25 @@ impl Scope {
             return false;
         }
         match binding.context {
-            Picker
-                if matches!(
-                    context,
-                    Picker
-                        | Keymaps
-                        | SearchResults
-                        | LiveGrep
-                        | Bookmarks
-                        | Quickfix
-                        | Buffers
-                        | Branches
-                        | Projects
-                        | MarkdownHeadings
-                ) =>
+            PiTranscript if context == PiTranscript && self.saved_pi_history => {
+                !matches!(binding.mapping, "Space p/" | ":picommands")
+            }
+            File if context == PiTranscript
+                && (binding.mode == "i"
+                    || matches!(binding.mapping, "[t" | "]t" | "G" | "K" | "Enter")) =>
             {
-                match binding.mapping {
-                    "Enter" => context != Keymaps,
-                    "Ctrl-s" | "Ctrl-v" | "Tab" | "Ctrl-g" | "Ctrl-z" => {
-                        !matches!(context, Keymaps | Branches | Projects | MarkdownHeadings)
-                    }
-                    "Ctrl-q" => !matches!(
-                        context,
-                        Keymaps | Branches | Projects | Quickfix | MarkdownHeadings
-                    ),
-                    "Ctrl-t" => context != LiveGrep,
-                    "Ctrl-r" if binding.mode == "i" => context != LiveGrep,
-                    _ => true,
-                }
+                false
+            }
+            File if context == PiDraft
+                && (matches!(binding.mapping, "Ctrl-s" | "Ctrl-c" | ":w" | ":wq" | "ZZ")
+                    || binding.mapping == "Space pa" && binding.mode == "v") =>
+            {
+                false
             }
             File if binding.mode == "n"
                 && matches!(binding.mapping, "o" | "O" | ":w" | "Ctrl-s") =>
             {
-                context == File
+                matches!(context, File | PiDraft)
             }
             File if matches!(binding.mapping, "gf" | "gF") => self.file_references,
             File if matches!(binding.mapping, "sh" | "]]" | "[[" | "]{1–6}" | "[{1–6}") => {
@@ -120,9 +149,9 @@ impl Scope {
             File if matches!(binding.mapping, "j" | "k" | "Down Arrow" | "Up Arrow")
                 && binding.mode == "nv" =>
             {
-                context == File
+                matches!(context, File | PiDraft | PiTranscript)
             }
-            File => matches!(context, File | Explorer),
+            File => matches!(context, File | Explorer | PiDraft | PiTranscript),
             _ => binding.context == context,
         }
     }
@@ -139,6 +168,23 @@ pub struct Keymap {
 }
 
 impl Keymap {
+    pub(super) fn picker(
+        context: Context,
+        mode: &'static str,
+        mapping: &'static str,
+        alias: &'static str,
+        description: &'static str,
+    ) -> Self {
+        Self {
+            context,
+            mode,
+            mapping,
+            alias,
+            description,
+            language: None,
+        }
+    }
+
     pub(super) fn example(&self) -> String {
         let mode = match self.mode.as_bytes().first() {
             Some(b'i') => "Insert",
@@ -270,6 +316,9 @@ const GROUPS: &[Group] = &[
         "is": "Inner identifier part", "as": "An identifier part", "i_": "Inner line", "a_": "A line",
         "n": "Near end of line", "r": "Rest of paragraph",
     ),
+    group!([PiDraft, PiTranscript] "n";
+        "Space p/": "Browse Pi actions and resources",
+        ":picommands" => "Space p/": "Browse Pi actions and resources"),
     group!([File, Terminal] "n";
         "Esc": "Clear search highlight or cancel pending keys", "Ctrl-c" => "Esc": "Cancel pending keys",
         ":noh": "Hide search highlights", ":nohlsearch" => ":noh": "Hide search highlights",
@@ -277,6 +326,7 @@ const GROUPS: &[Group] = &[
         "sf": "Find Git files", "sF": "Find filesystem files", "stp": "Find Python files", "stP": "Find Python tests", "stl": "Find Lua files",
         "s Space": "Find open buffers", "so": "Find recent files", "sr": "Resume the last picker", "sp": "Find projects",
         "s/": "Search project for literal text", "s?": "Search project for whole literal words", "sw": "Search project for word under caret", "sl": "Live project regex search", "sW": "Live project whole-word regex search",
+        "s\"": "Find and put local registers", ":registers" => "s\"": "Find and put local registers", ":reg" => ":registers": "Find and put local registers",
         "sq": "Open the Quickfix picker", "[q": "Previous quickfix entry", "]q": "Next quickfix entry", "[Q": "First quickfix entry", "]Q": "Last quickfix entry",
         "sto": "Find project TODO tags, including modified buffers", "sgc": "Find changed files", "sgb": "Find local branches",
         "mm": "Add project bookmark", "ma": "Visit bookmark 1", "ms": "Visit bookmark 2", "md": "Visit bookmark 3",
@@ -312,23 +362,45 @@ const GROUPS: &[Group] = &[
         "Space nf" => ":nestfork": "Choose a boundary for a new Nest branch",
         ":nestforkcancel": "Cancel a pending Nest fork", ":nestforkretry": "Recover or retry a pending Nest fork",
         ":nestforkquote": "Recover an annotation from a canceled Nest fork",
+        // These first Pi chords also fit in the capped Space p prefix hint.
         "Space pp": "Start Pi or focus its prompt",
         "Space pi": "Start editing the Pi draft",
+        "Space pC": "Compact the Pi conversation after pending work",
+        "Space pB": "Read saved Pi history; repeat for an older page",
         "Space pt": "Cycle collapsed calls, turn summaries, and expanded Pi tools",
+        "Space pT": "Show or hide Pi thinking independently of effort and tools",
+        "Space pf": "Find an exchange in the current Pi transcript",
         "Space pm": "Choose the model for the attached Pi session",
+        "Space pM": "Cycle the Pi model",
+        "Space ph": "Choose a thinking level supported by the current Pi model",
+        "Space pH": "Cycle the Pi thinking level",
+        "Space pn": "Start a fresh Pi session without sending",
+        "Space pN": "Open :piname to name or rename the attached idle Pi session",
         "Space ps": "Find and resume a native Pi conversation",
+        "Space pS": "Read a snapshot of the attached Pi session and pending work",
+        "Space pq": "Answer Pi’s pending question",
+        "Space pu": "Focus pending Pi messages and compaction",
         "Space pa": "Abort the active Pi turn",
         "Space pc": "Close an idle Pi session",
+        ":pihistory" => "Space pB": "Read saved Pi history; use older, newer, or live to navigate",
         ":pi" => "Space pp": "Start Pi or focus its prompt; :pi ID or :pi FILE resumes a saved session",
         ":piprompt" => "Space pi": "Start editing the Pi draft",
+        ":piqueue" => "Space pu": "Focus pending Pi messages and compaction",
         ":pitools" => "Space pt": "Cycle Pi tool display (Enter toggles a fold)",
+        ":pithinkingview" => "Space pT": "Show or hide Pi thinking text",
+        ":pifind" => "Space pf": "Find an exchange in the current Pi transcript",
         ":pimodel" => "Space pm": "Choose the model for the attached Pi session",
+        ":pimodelnext" => "Space pM": "Cycle the Pi model",
+        ":pithinking" => "Space ph": "Choose a thinking level supported by the current Pi model",
+        ":pithinkingnext" => "Space pH": "Cycle the Pi thinking level",
+        ":pinew" => "Space pn": "Start a fresh Pi session without sending",
         ":coverage": "Start fresh for this file; :coverage quickfix uses pinned files; :coverage status reports progress",
         ":pisessions" => "Space ps": "Find and resume a native Pi conversation",
         ":pisession" => ":pisessions": "Find and resume a native Pi conversation",
         ":piname": "Name or rename the attached idle Pi session: :piname NAME",
         ":piabort" => "Space pa": "Abort the active Pi turn",
         ":piclose" => "Space pc": "Close an idle Pi session",
+        ":picompact" => "Space pC": "Compact after pending work; optional instructions follow the command",
         "Space e": "Open or focus explorer at the left edge of this tab", ":exploreleft" => "Space e": "Open or focus explorer on the left",
         "Space E": "Open explorer here, or beside a comparison", ":explore": "Open project explorer in this window",
         ":tabnew": "Open a new layout tab", ":tabedit" => ":tabnew": "Open a file in a new layout tab", ":tabclose": "Close the current tab",
@@ -380,6 +452,32 @@ const GROUPS: &[Group] = &[
         "gd": "Go to definition", "grr": "Find references", "gri": "Find implementations if supported", "grs": "Find document symbols",
         "K": "Show symbol help", "gq": "Format JavaScript or TypeScript with Prettier",
     ),
+    group!([PiDraft] "n";
+        ":w" => "Ctrl-s": "Keep the Pi draft in memory without sending",
+        "Enter": "Start editing the Pi draft",
+        "Space pz": "Stash the whole draft in a free named register; s\" to recover",
+        ":pistash" => "Space pz": "Stash the whole draft in a free named register",
+        "Space pv": "Paste a PNG or JPEG from the system clipboard into this draft",
+        "Space po": "Open :piattach to complete a local PNG or JPEG path",
+        ":pipaste" => "Space pv": "Attach a clipboard image without sending",
+        ":piattach" => "Space po": "Attach a PNG or JPEG; use :piattach PATH or complete a local path",
+        "]i": "Next image attachment", "[i": "Previous image attachment",
+        "K": "Preview the image or peek at the quotation; K again edits the quote"),
+    group!([PiDraft] "niv";
+        "Ctrl-s": "Keep the Pi draft in memory without sending",
+        "Ctrl-y": "Send if idle, or queue a follow-up",
+        "Ctrl-Enter" => "Ctrl-y": "Send or queue a follow-up in supporting terminals",
+        "Ctrl-g": "Steer the active Pi turn",
+        "Ctrl-c": "Return to the transcript without sending"),
+    group!([PiTranscript] "n";
+        "[p": "Previous user prompt or older history page", "]p": "Next user prompt or newer history page",
+        "[a": "Previous assistant reply", "]a": "Next assistant reply",
+        "[t": "Previous visible tool call", "]t": "Next visible tool call",
+        "[e": "Previous visible error", "]e": "Next visible error",
+        "G": "Return to live activity and follow it; count goes to a line",
+        "Enter": "Toggle a fold under the caret or start editing the draft",
+        "K": "Inspect available tool output or preview a link destination",
+    ),
     group!([File] "n" @ "rendered-markdown";
         "]i": "Next image in rendered Markdown", "[i": "Previous image in rendered Markdown",
         "]v": "Next video in rendered Markdown", "[v": "Previous video in rendered Markdown",
@@ -416,6 +514,8 @@ const GROUPS: &[Group] = &[
     ),
     group!([File, GitDiff] "n";
         "Space xx": "Create, resume, reset, or delete an exploration",
+        "Space xs": "Toggle exploration shading behind line numbers",
+        ":coverage show" => "Space xs": "Toggle exploration shading behind line numbers",
         "Space xf": "Browse exploration files, least explored first",
         "Space xp": "Pause or resume exploration",
         "Space xe": "Exclude a file or directory from the active exploration",
@@ -458,29 +558,8 @@ const GROUPS: &[Group] = &[
         "Ctrl-\\ Ctrl-q": "Quit Den (refuse if files have unsaved changes)",
         "Ctrl-h": "Focus left window", "Ctrl-j": "Focus lower window", "Ctrl-k": "Focus upper window", "Ctrl-l": "Focus right window",
     ),
-    group!([Picker] "niv";
-        "Ctrl-k": "Select previous result", "Up Arrow" => "Ctrl-k": "Select previous result",
-        "Ctrl-j": "Select next result", "Down Arrow" => "Ctrl-j": "Select next result",
-        "Tab": "Toggle result mark and advance",
-        "Ctrl-g": "Review marked results or return to the filter", "Ctrl-z": "Clear all marks",
-        "Enter": "Open marked buffers or accept the current result", "Ctrl-s": "Open in a split below",
-        "Ctrl-q": "Pin marked or filtered file locations and open Quickfix",
-        "Ctrl-t": "Cycle Fuzzy, Regex, and Exact", "Ctrl-c": "Close picker",
-    ),
-    group!([SearchResults, LiveGrep] "niv";
-        "Ctrl-y": "Cycle project search case: sensitive, insensitive, smart",
-        "Ctrl-d": "Toggle disk only or include modified buffers",
-    ),
-    group!([SearchResults] "niv"; "Ctrl-o": "Edit submitted project search"),
-    group!([Picker] "i"; "Ctrl-v": "Open result in a split right", "Ctrl-r" => "Ctrl-t": "Cycle Fuzzy, Regex, and Exact", "Ctrl-e" => "End": "End of query"),
-    group!([Picker] "n"; "Q": "Close picker", "Esc" => "Q": "Close picker"),
-    group!([Keymaps] "niv"; "Ctrl-g": "Toggle originating context or all contexts",
-        "Enter": "Toggle an example and return instructions"),
-    group!([Bookmarks] "n"; "dd": "Remove bookmark", "J": "Move bookmark down", "K": "Move bookmark up"),
-    group!([Buffers] "niv"; "Ctrl-o": "Focus an existing window for this buffer; Enter shows it here"),
     group!([File, Terminal, QuickfixWindow] "n"; ":qswap": "Swap this tab's current and previous Quickfix lists",
         ":qolder": "Revisit an older Quickfix list", ":qnewer": "Return to a newer Quickfix list"),
-    group!([Quickfix] "n"; "dd": "Remove quickfix entry"),
     group!([QuickfixWindow] "n";
         "j": "Select next entry", "Down Arrow" => "j": "Select next entry",
         "k": "Select previous entry", "Up Arrow" => "k": "Select previous entry",
@@ -495,6 +574,17 @@ const GROUPS: &[Group] = &[
     ),
     group!([File, Terminal, QuickfixWindow] "n"; "@:": "Re-run the last submitted colon command"),
     group!([QuickfixWindow] "v"; "y": "Yank the selection"),
+    group!([PiQueue] "n";
+        "h": "Move left", "l": "Move right", "j": "Next line", "k": "Previous line",
+        "gg": "Go to the start of the queue", "G": "Go to the end of the queue",
+        "/": "Search pending messages", "?": "Search backward", "n": "Repeat search", "N": "Repeat search in reverse",
+        "v": "Select text", "V": "Select lines", "Ctrl-v": "Select a block", "yy": "Yank the current line",
+        "dd": "Retract or recover a Den-held message into a delete register; cancel pending compaction",
+        "Esc": "Return to the draft", "Ctrl-c" => "Esc": "Return to the draft",
+        "q" => "Esc": "Return to the draft", "Ctrl-j" => "Esc": "Return to the draft",
+        "Space pu" => "Esc": "Return to the draft", ":piqueue" => "Space pu": "Return to the draft",
+        ":": "Open command prompt", "sk": "Show Pi queue keymaps"),
+    group!([PiQueue] "v"; "y": "Yank the selection"),
     group!([Search, Prompt] "niv"; "Enter": "Accept prompt", "Ctrl-c": "Cancel prompt"),
     group!([Search, Prompt] "n"; "Esc": "Cancel prompt"),
     group!([Search, Prompt] "i"; "Ctrl-e" => "End": "End of query"),
@@ -529,6 +619,28 @@ fn catalog(scope: Option<Scope>) -> impl Iterator<Item = Keymap> {
             })
         })
         .filter(move |row| scope.is_none_or(|scope| scope.includes(row)))
+        .map(move |mut row| {
+            if scope.is_some_and(|scope| scope.saved_pi_history)
+                && row.context == Context::PiTranscript
+                && row.mapping == "Enter"
+            {
+                row.description = "Toggle a fold under the caret";
+            }
+            row
+        })
+        .chain(
+            scope
+                .and_then(|scope| scope.picker)
+                .into_iter()
+                .flat_map(|actions| actions.keymaps()),
+        )
+        .chain(
+            scope
+                .is_none()
+                .then(super::picker::actions::catalog)
+                .into_iter()
+                .flatten(),
+        )
 }
 
 pub(super) fn continuations(scope: Scope, mode: super::Mode, keys: &str) -> Vec<String> {
@@ -598,6 +710,97 @@ pub(super) fn bindings(scope: Option<Scope>) -> Vec<Keymap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_display_toggle_is_discoverable_in_file_and_diff_keymaps() {
+        for context in [Context::File, Context::GitDiff] {
+            let rows = bindings(Some(Scope::new(context)));
+            assert!(rows.iter().any(|row| row.mode == "n"
+                && row.mapping == "Space xs"
+                && row.description == "Toggle exploration shading behind line numbers"));
+            assert!(rows.iter().any(|row| row.mode == "n"
+                && row.mapping == ":coverage show"
+                && row.alias == "Space xs"));
+        }
+    }
+
+    #[test]
+    fn pi_keymaps_describe_the_focused_buffer_without_collisions() {
+        let file = bindings(Some(Scope::new(Context::File)));
+        assert!(!file.iter().any(|row| matches!(
+            row.mapping,
+            "Space p/" | "Space po" | "Space pv" | "Space pz"
+        )));
+        let draft = bindings(Some(Scope::new(Context::PiDraft)));
+        for (mode, key, description) in [
+            ('n', "Enter", "Start editing the Pi draft"),
+            ('i', "Enter", "Insert newline"),
+            ('i', "Ctrl-s", "Keep the Pi draft in memory without sending"),
+            ('n', "Ctrl-s", "Keep the Pi draft in memory without sending"),
+            ('i', "Ctrl-g", "Steer the active Pi turn"),
+            ('n', "]i", "Next image attachment"),
+        ] {
+            let rows: Vec<_> = draft
+                .iter()
+                .filter(|row| row.mode.contains(mode) && row.mapping == key)
+                .collect();
+            assert_eq!(rows.len(), 1, "{key} in {mode}");
+            assert_eq!(rows[0].description, description);
+        }
+        assert!(
+            draft
+                .iter()
+                .any(|row| row.mapping == "K" && row.description.contains("quote"))
+        );
+        assert!(
+            !draft
+                .iter()
+                .any(|row| row.mapping == "Space pa" && row.mode.contains('v'))
+        );
+        for (command, key) in [
+            (":piattach", "Space po"),
+            (":pipaste", "Space pv"),
+            (":pistash", "Space pz"),
+        ] {
+            assert!(
+                draft
+                    .iter()
+                    .any(|row| row.mapping == command && row.alias == key)
+            );
+            assert!(draft.iter().any(|row| row.mapping == key));
+        }
+
+        let mut transcript = Scope::new(Context::PiTranscript);
+        transcript.language = Some("rendered-markdown");
+        let live = bindings(Some(transcript));
+        transcript.saved_pi_history = true;
+        let saved = bindings(Some(transcript));
+        for (bindings, enter_description) in [
+            (
+                &live,
+                "Toggle a fold under the caret or start editing the draft",
+            ),
+            (&saved, "Toggle a fold under the caret"),
+        ] {
+            for key in ["Enter", "K", "G", "]t"] {
+                let rows: Vec<_> = bindings
+                    .iter()
+                    .filter(|row| row.mode.contains('n') && row.mapping == key)
+                    .collect();
+                assert_eq!(rows.len(), 1, "{key}");
+                assert_eq!(rows[0].context, Context::PiTranscript);
+                if key == "Enter" {
+                    assert_eq!(rows[0].description, enter_description);
+                }
+            }
+        }
+        assert!(
+            !saved
+                .iter()
+                .any(|row| matches!(row.mapping, "Space p/" | ":picommands"))
+        );
+        assert!(saved.iter().any(|row| row.mapping == "Space pB"));
+    }
 
     #[test]
     fn delete_through_find_is_discoverable_in_file_keymaps_and_on_the_prefix() {

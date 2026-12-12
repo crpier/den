@@ -188,6 +188,7 @@ impl Workspace {
             }
         } else if old.rendered_markdown() == document.rendered_markdown()
             && old.web_fetched_at() == document.web_fetched_at()
+            && old.same_generated_style(&document)
         {
             return;
         }

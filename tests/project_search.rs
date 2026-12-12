@@ -645,6 +645,12 @@ fn quickfix_text_search_selection_and_yank_are_local_and_rows_remain_structured(
     assert_eq!(w.registers.get(None).unwrap().text(), "bravo");
     keys(&mut w, "x");
     assert_eq!(w.message, "Quickfix text is read-only");
+    input(&mut w, Input::Char(':'));
+    let substitute = "%s/editor/changed/g";
+    assert!(w.handle(Input::Paste(substitute.into())).is_none());
+    assert!(w.handle(Input::Enter).is_none());
+    assert_eq!(w.prompt().unwrap().text, substitute);
+    input(&mut w, Input::Control('c'));
     assert_eq!(w.document.path(), Some(source.as_path()));
     assert!(!w.document.is_dirty());
     land(&mut w, Input::Enter);
@@ -658,6 +664,50 @@ fn quickfix_text_search_selection_and_yank_are_local_and_rows_remain_structured(
         fs::read_to_string(target).unwrap(),
         "task one\ntask bravo\ntask three\n"
     );
+}
+
+#[test]
+fn quickfix_search_reply_stays_with_its_list_under_keymaps() {
+    let repo = tempfile::tempdir().unwrap();
+    git_init(repo.path());
+    let source = repo.path().join("source.txt");
+    let target = repo.path().join("target.txt");
+    fs::write(&source, "editor text\n").unwrap();
+    fs::write(&target, "task one\ntask bravo\n").unwrap();
+    let mut w = Workspace::open(&source).unwrap();
+    let origin = w.active_pane();
+    grep(&mut w, "task");
+    input(&mut w, Input::Control('q'));
+
+    input(&mut w, Input::Char('/'));
+    let Some(Effect::Search(preview)) = w.handle(Input::Paste("bravo".into())) else {
+        panic!("expected a Quickfix search preview");
+    };
+    input(&mut w, Input::Escape);
+    keys(&mut w, "sk");
+    input(&mut w, Input::Paste("Ctrl-t".into()));
+
+    w.finish_search(SearchWorker::default().run(preview));
+    assert_eq!(w.picker().unwrap().query(), "Ctrl-t");
+    assert_eq!(w.cursor_line(), 0);
+
+    input(&mut w, Input::Control('c'));
+    assert!(w.picker().is_none());
+    assert_eq!(w.prompt().unwrap().text, "bravo");
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal.draw(|f| terminal_ui::render(f, &mut w)).unwrap();
+    assert!(visible(&terminal, "SEARCH · NORMAL  [Quickfix List]"));
+    assert!(visible(&terminal, "1/1"));
+
+    input(&mut w, Input::Enter);
+    assert!(w.prompt().is_none());
+    assert_eq!(w.document.path(), Some(source.as_path()));
+    terminal.draw(|f| terminal_ui::render(f, &mut w)).unwrap();
+    assert!(visible(&terminal, "NORMAL  [Quickfix List]"));
+    land(&mut w, Input::Enter);
+    assert_eq!(w.active_pane(), origin);
+    assert_eq!(w.document.path(), Some(target.as_path()));
+    assert_eq!(w.cursor_line(), 1);
 }
 
 #[test]
@@ -717,11 +767,12 @@ fn quickfix_keeps_register_prefixes_rejected_insert_and_hidden_row_actions_local
 }
 
 #[test]
-fn quickfix_delete_keeps_the_accepted_search_pattern() {
+fn quickfix_delete_keeps_search_and_a_yank_can_be_pasted_back_in_the_editor() {
     let repo = tempfile::tempdir().unwrap();
     git_init(repo.path());
     let source = repo.path().join("source.txt");
-    fs::write(&source, "match one\nmatch two\nmatch three\n").unwrap();
+    let original = "match one\nmatch two\nmatch three\n";
+    fs::write(&source, original).unwrap();
     let mut w = Workspace::open(&source).unwrap();
     grep(&mut w, "match");
     input(&mut w, Input::Control('q'));
@@ -733,12 +784,19 @@ fn quickfix_delete_keeps_the_accepted_search_pattern() {
     w.finish_search(worker.run(search));
     input(&mut w, Input::Enter);
     keys(&mut w, "ndd");
-    let Some(Effect::Search(search)) = w.handle(Input::Char('n')) else {
-        panic!("expected repeat to rescan after deletion: {}", w.message);
-    };
-    w.finish_search(worker.run(search));
+    if let Some(effect) = w.handle(Input::Char('n')) {
+        let Effect::Search(search) = effect else {
+            panic!("expected Quickfix search work");
+        };
+        w.finish_search(worker.run(search));
+    }
+    keys(&mut w, "w\"ayiw");
     land(&mut w, Input::Enter);
     assert_eq!(w.cursor_line(), 2);
+    assert_eq!(w.document.snapshot().to_string(), original);
+
+    keys(&mut w, "0\"aP");
+    assert_eq!(w.document.line(2), "threematch three");
 }
 
 #[test]

@@ -399,6 +399,9 @@ fn scan_bracket(text: &crop::Rope, start: usize, bounds: std::ops::Range<usize>)
 }
 
 pub(crate) fn last_nonblank(document: &Document, line: usize) -> usize {
+    if document.annotation_on_line(line).is_some() {
+        return document.line_start(line);
+    }
     let text = document.line(line);
     document.line_start(line)
         + text
@@ -408,6 +411,9 @@ pub(crate) fn last_nonblank(document: &Document, line: usize) -> usize {
 }
 
 pub fn first_nonblank(document: &Document, line: usize) -> usize {
+    if document.annotation_on_line(line).is_some() {
+        return document.line_start(line);
+    }
     let text = document.line(line);
     let leading = text.len() - text.trim_start_matches([' ', '\t']).len();
     // A leading space with combining marks is one grapheme.
@@ -468,6 +474,9 @@ pub fn find_target(document: &Document, at: usize, motion: Motion, count: usize)
         return None;
     };
     let line = document.line_of(at);
+    if document.annotation_on_line(line).is_some() {
+        return None;
+    }
     let start = document.line_start(line);
     let text = document.line(line);
     let index = at - start;

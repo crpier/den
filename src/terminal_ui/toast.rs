@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 pub(super) enum Kind {
     Coaching,
     Feedback,
+    PiQuestion { generation: u64, sequence: u64 },
 }
 
 pub(super) struct Toast {
@@ -31,6 +32,16 @@ impl Toast {
     pub(super) fn text_at(&self, now: Instant) -> Option<&str> {
         (now < self.deadline).then_some(&self.text)
     }
+}
+
+pub(super) fn command_feedback(feedback: String, tip: Option<&str>, now: Instant) -> Option<Toast> {
+    let (text, kind) = match (feedback.is_empty(), tip) {
+        (true, Some(tip)) => (tip.to_owned(), Kind::Coaching),
+        (true, None) => return None,
+        (false, Some(tip)) => (format!("{feedback} · {tip}"), Kind::Feedback),
+        (false, None) => (feedback, Kind::Feedback),
+    };
+    Some(Toast::new(text, kind, now, Duration::from_secs(4)))
 }
 
 pub(super) fn area(
@@ -96,6 +107,22 @@ pub(super) fn paint(frame: &mut Frame, rect: Rect, text: &str, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_command_feedback_and_its_shortcut_share_one_toast() {
+        let now = Instant::now();
+        let toast = command_feedback(
+            "Pi will compact after pending work".into(),
+            Some("Tip: Space pC requests compaction"),
+            now,
+        )
+        .unwrap();
+        assert!(toast.kind == Kind::Feedback);
+        assert_eq!(
+            toast.text_at(now),
+            Some("Pi will compact after pending work · Tip: Space pC requests compaction")
+        );
+    }
 
     #[test]
     fn toast_expires_at_its_deadline() {

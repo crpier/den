@@ -9,7 +9,7 @@ use ratatui::{
     backend::TestBackend,
     style::{Color, Modifier},
 };
-use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path, process::Command};
+use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path, process::Command, time::Instant};
 
 fn keys(w: &mut Workspace, text: &str) -> Option<Effect> {
     for c in text.chars() {
@@ -313,6 +313,224 @@ fn picker_refuses_blind_acceptance_after_shrinking_and_keeps_keymap_details_read
     input(&mut w, Input::Enter);
     assert!(w.picker().is_some());
     assert_eq!(w.message, "Resize to view results");
+}
+
+fn frame(terminal: &mut Terminal<TestBackend>, w: &mut Workspace) -> String {
+    terminal
+        .draw(|frame| terminal_ui::render(frame, w))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn picker_keys(w: &mut Workspace, sequence: &str) {
+    for key in sequence.chars() {
+        input(w, Input::Char(key));
+    }
+}
+
+fn picker_project(root: &Path) -> Workspace {
+    git(root, &["init", "-q"]);
+    fs::write(root.join("origin.txt"), "first line\nsecond line\n").unwrap();
+    fs::write(root.join("target.txt"), "target contents\n").unwrap();
+    git(root, &["add", "--", "origin.txt", "target.txt"]);
+    Workspace::open(&root.join("origin.txt")).unwrap()
+}
+
+async fn start_project_exploration(w: &mut Workspace) {
+    picker_keys(w, " xx");
+    input(w, Input::Paste("New · Project".into()));
+    input(w, Input::Enter);
+    let scan = w.next_coverage_scan(Instant::now()).0.unwrap();
+    w.finish_coverage_scan(scan.run().await, Instant::now());
+}
+
+#[tokio::test]
+async fn file_and_exploration_pickers_only_accept_visible_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = picker_project(dir.path());
+    start_project_exploration(&mut w).await;
+    let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+    let origin = w.active_document_id();
+    for (picker, title) in [
+        ("sf", "Git files"),
+        (" xe", "Exclude from exploration"),
+        (" xf", "Exploration files"),
+    ] {
+        picker_keys(&mut w, picker);
+        let wide = frame(&mut terminal, &mut w);
+        assert!(wide.contains("target.txt"), "{picker:?}: {wide}");
+
+        terminal.backend_mut().resize(40, 2);
+        frame(&mut terminal, &mut w);
+        input(&mut w, Input::Paste("target".into()));
+        let narrow = frame(&mut terminal, &mut w);
+        assert!(
+            narrow.contains("target") && !narrow.contains("target.txt"),
+            "{picker:?}: {narrow}"
+        );
+        assert!(!w.picker_accepts_synchronously(&Input::Enter));
+        assert!(w.handle(Input::Enter).is_none(), "{picker:?}");
+
+        terminal.backend_mut().resize(100, 25);
+        let restored = frame(&mut terminal, &mut w);
+        assert!(
+            restored.to_lowercase().contains(&title.to_lowercase())
+                && restored.contains("target.txt"),
+            "{picker:?}: {restored}"
+        );
+        assert_eq!(w.active_document_id(), origin);
+        input(&mut w, Input::Control('c'));
+    }
+}
+
+#[tokio::test]
+async fn exploration_acceptance_requests_an_input_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = picker_project(dir.path());
+    start_project_exploration(&mut w).await;
+    let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+
+    // A visit can fence Enter before dispatch or guard the open until the
+    // frontend can drain the burst on completion.
+    picker_keys(&mut w, " xf");
+    input(&mut w, Input::Paste("target".into()));
+    frame(&mut terminal, &mut w);
+    let fenced = w.picker_accepts_synchronously(&Input::Enter);
+    let Some(Effect::Open(open)) = w.handle(Input::Enter) else {
+        panic!("expected a visit to the visible target");
+    };
+    if !fenced {
+        assert!(w.picker_opening() || w.command_opening());
+        picker_keys(&mut w, "dd");
+        assert_eq!(
+            w.document.snapshot().to_string(),
+            "first line\nsecond line\n"
+        );
+    }
+    w.finish_open(open.read(None));
+    assert_eq!(
+        w.document.path(),
+        Some(dir.path().join("target.txt").as_path())
+    );
+
+    for picker in [" xf", " xe"] {
+        picker_keys(&mut w, picker);
+        input(&mut w, Input::Paste("target".into()));
+        frame(&mut terminal, &mut w);
+        assert!(
+            w.picker_accepts_synchronously(&Input::Enter),
+            "{picker:?} must fence trailing input before returning to the editor"
+        );
+        input(&mut w, Input::Enter);
+    }
+    picker_keys(&mut w, " xf");
+    input(&mut w, Input::Paste("target".into()));
+    let remaining = frame(&mut terminal, &mut w);
+    assert!(remaining.contains("No matches"), "{remaining}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("target.txt")).unwrap(),
+        "target contents\n"
+    );
+}
+
+#[test]
+fn normal_q_closes_explorations_but_insert_q_edits_its_filter() {
+    let mut w = Workspace::new(Document::from_text("first line\nsecond line\n"));
+    let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+    picker_keys(&mut w, "j xxzzQQ");
+    let typing = frame(&mut terminal, &mut w);
+    assert!(
+        typing.contains("Explorations") && typing.contains("zzQQ"),
+        "{typing}"
+    );
+    input(&mut w, Input::Escape);
+    input(&mut w, Input::Char('Q'));
+    assert!(!frame(&mut terminal, &mut w).contains("Explorations"));
+    assert!(!w.should_quit);
+    assert_eq!(w.cursor_line(), 1);
+    assert_eq!(
+        w.document.snapshot().to_string(),
+        "first line\nsecond line\n"
+    );
+}
+
+#[test]
+fn exploration_keymaps_return_to_the_normal_list_without_replacing_picker_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = picker_project(dir.path());
+    let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+    picker_keys(&mut w, "sf");
+    input(&mut w, Input::Paste("target".into()));
+    input(&mut w, Input::Control('c'));
+    picker_keys(&mut w, "j xx");
+    input(&mut w, Input::Paste("current file".into()));
+    input(&mut w, Input::Escape);
+    picker_keys(&mut w, "sk");
+    let help = frame(&mut terminal, &mut w);
+    assert!(
+        help.contains("Keymaps:"),
+        "sk did not open contextual help: {help}"
+    );
+    assert!(!w.picker().unwrap().shows_all_keymaps());
+    assert!(keymap_rows(&w).any(|row| row.1.contains('n') && row.2 == "Q"));
+    assert!(keymap_rows(&w).any(|row| row.2 == "Enter"));
+    assert!(!keymap_rows(&w).any(|row| row.2 == "sf"));
+
+    input(&mut w, Input::Control('c'));
+    let restored = frame(&mut terminal, &mut w);
+    assert!(
+        restored.contains("Explorations") && restored.contains("current file"),
+        "{restored}"
+    );
+    input(&mut w, Input::Char('Q'));
+    assert!(!frame(&mut terminal, &mut w).contains("Explorations"));
+    assert_eq!(w.cursor_line(), 1);
+    assert_eq!(
+        w.document.snapshot().to_string(),
+        "first line\nsecond line\n"
+    );
+    assert!(!w.should_quit);
+
+    picker_keys(&mut w, "sr");
+    assert_eq!(w.picker().unwrap().query(), "target");
+    assert_eq!(labels(&w), ["target.txt"]);
+}
+
+#[test]
+fn contextual_help_offers_only_actions_supported_while_results_are_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = picker_project(dir.path());
+    for (command, title, offers_file_actions) in [
+        (":pisessions", "Pi sessions", false),
+        (":files", "Git files", true),
+    ] {
+        // Don't run discovery: support must not depend on result readiness,
+        // and we don't need to read any native Pi session storage.
+        let _pending = request(keys(&mut w, command));
+        assert!(w.picker().unwrap().title().contains(title));
+        assert!(w.picker().unwrap().is_empty());
+        input(&mut w, Input::Escape);
+        open_keymaps(&mut w);
+        assert!(keymap_rows(&w).any(|row| row.2 == "Enter"));
+        for mapping in ["Ctrl-q", "Tab", "Ctrl-s", "Ctrl-v"] {
+            assert_eq!(
+                keymap_rows(&w).any(|row| row.1.contains('i') && row.2 == mapping),
+                offers_file_actions,
+                "{command}: {mapping}"
+            );
+        }
+        input(&mut w, Input::Control('c'));
+        assert!(w.picker().unwrap().title().contains(title));
+        input(&mut w, Input::Control('c'));
+    }
 }
 
 #[test]
@@ -886,27 +1104,13 @@ fn keymap_headers_show_context_only_in_all_view_and_fit_tiny_frames() {
     let mut w = Workspace::new(Document::from_text("first"));
     open_keymaps(&mut w);
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-    let draw = |terminal: &mut Terminal<TestBackend>, w: &mut Workspace| {
-        terminal
-            .draw(|frame| terminal_ui::render(frame, w))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let local = draw(&mut terminal, &mut w);
+    let local = frame(&mut terminal, &mut w);
     input(&mut w, Input::Enter);
-    let example = draw(&mut terminal, &mut w);
+    let example = frame(&mut terminal, &mut w);
     assert!(example.contains("Example: Normal"));
     assert!(example.contains("Ctrl-c: return to File buffer"));
     input(&mut w, Input::Enter);
-    assert!(!draw(&mut terminal, &mut w).contains("Example:"));
+    assert!(!frame(&mut terminal, &mut w).contains("Example:"));
     let title = local
         .lines()
         .find(|line| line.contains("Keymaps:"))
@@ -922,7 +1126,7 @@ fn keymap_headers_show_context_only_in_all_view_and_fit_tiny_frames() {
     assert!(headers.find("Mapping").unwrap() < headers.find("Alias for").unwrap());
     assert!(headers.find("Alias for").unwrap() < headers.find("Description").unwrap());
     input(&mut w, Input::Control('g'));
-    let all = draw(&mut terminal, &mut w);
+    let all = frame(&mut terminal, &mut w);
     let title = all.lines().find(|line| line.contains("Keymaps:")).unwrap();
     assert!(title.contains("Keymaps: All contexts"));
     assert!(!title.contains("Ctrl-g"));
@@ -931,7 +1135,7 @@ fn keymap_headers_show_context_only_in_all_view_and_fit_tiny_frames() {
             .any(|line| line.contains("Alias for") && line.contains("Context"))
     );
     terminal.backend_mut().resize(12, 4);
-    draw(&mut terminal, &mut w);
+    frame(&mut terminal, &mut w);
 }
 
 fn git(root: &Path, args: &[&str]) {

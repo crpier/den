@@ -194,82 +194,28 @@ impl Workspace {
         self.replace_explorer_listing(next, doc, target);
     }
 
-    pub(in crate::workspace) fn new_explorer_entry(&mut self, directory: bool) {
-        let id = self.active_document_id();
-        let explorer = &self.panes.explorers.items[&id];
-        let index = self.cursor_line();
-        let (parent, depth, at) = match explorer.rows.get(index) {
-            Some(row) => match row.kind {
-                Kind::Directory { .. } => (row.path.clone(), row.depth + 1, index + 1),
-                Kind::File(_) => (row.path.with_file_name(""), row.depth, index + 1),
-                Kind::New(_) => (row.path.clone(), row.depth, index + 1),
-            },
-            None => (explorer.root.clone(), 0, 0),
-        };
-        if depth > MAX_DEPTH
-            || explorer.rows.len() >= MAX_ROWS
-            || explorer
-                .rows
-                .iter()
-                .filter(|entry| matches!(entry.kind, Kind::New(_)))
-                .count()
-                >= MAX_CHANGES
-        {
-            self.message = "Explorer limit reached · :w review · u undo".into();
-            self.modal.reject_insert_body();
-            return;
-        }
-        let kind = if directory {
-            Creation::Directory
-        } else {
-            Creation::File
-        };
-        let entry = Entry {
-            path: parent,
-            name: String::new(),
-            depth,
-            kind: Kind::New(kind),
-        };
-        let (range, text, cursor) =
-            insertion(&self.document, at, entry.prefix(), entry.prefix_len());
-        self.begin_insert();
-        let explorer = self
-            .panes
-            .explorers
-            .items
-            .get_mut(&id)
-            .expect("active explorer");
-        explorer.followed = None;
-        explorer.rows.insert(at, entry);
-        self.panes.explorers.marking = true;
-        if !self.apply_edits(Transaction::replace(range, text), cursor) {
-            self.panes
-                .explorers
-                .items
-                .get_mut(&id)
-                .expect("active explorer")
-                .rows
-                .remove(at);
-        }
-        self.panes.explorers.marking = false;
-    }
-
     // Only the structural insertion above can introduce these protected
     // markers. Undo, redo and branch visits can remove or restore whole rows.
     pub(in crate::workspace) fn sync_explorer_history(&mut self) {
-        let id = self.active_document_id();
-        let Some(explorer) = self.panes.explorers.items.get_mut(&id) else {
+        self.panes.sync_explorer_history(&self.document);
+    }
+}
+
+impl super::super::Panes {
+    pub(in crate::workspace) fn sync_explorer_history(&mut self, document: &Document) {
+        let id = self.document;
+        let Some(explorer) = self.explorers.items.get_mut(&id) else {
             return;
         };
         explorer.followed = None;
         explorer
             .rows
             .retain(|entry| !matches!(entry.kind, Kind::New(_)));
-        if self.document.is_empty() || explorer.rows.len() == self.document.line_count() {
+        if document.is_empty() || explorer.rows.len() == document.line_count() {
             return;
         }
-        for index in 0..self.document.line_count() {
-            let line = self.document.line(index);
+        for index in 0..document.line_count() {
+            let line = document.line(index);
             let trimmed = line.trim_start_matches(' ');
             let kind = match trimmed.chars().next() {
                 Some('+') => Creation::File,
@@ -293,5 +239,74 @@ impl Workspace {
                 },
             );
         }
+    }
+}
+
+impl crate::workspace::modal_target::Editor<'_> {
+    pub(in crate::workspace) fn new_explorer_entry(&mut self, directory: bool) {
+        let index = self.cursor_line();
+        let Some(panes) = self.panes.as_deref() else {
+            return;
+        };
+        let id = panes.document;
+        let Some(explorer) = panes.explorers.items.get(&id) else {
+            return;
+        };
+        let (parent, depth, at) = match explorer.rows.get(index) {
+            Some(row) => match row.kind {
+                Kind::Directory { .. } => (row.path.clone(), row.depth + 1, index + 1),
+                Kind::File(_) => (row.path.with_file_name(""), row.depth, index + 1),
+                Kind::New(_) => (row.path.clone(), row.depth, index + 1),
+            },
+            None => (explorer.root.clone(), 0, 0),
+        };
+        if depth > MAX_DEPTH
+            || explorer.rows.len() >= MAX_ROWS
+            || explorer
+                .rows
+                .iter()
+                .filter(|entry| matches!(entry.kind, Kind::New(_)))
+                .count()
+                >= MAX_CHANGES
+        {
+            *self.message = "Explorer limit reached · :w review · u undo".into();
+            self.modal.reject_insert_body();
+            return;
+        }
+        let kind = if directory {
+            Creation::Directory
+        } else {
+            Creation::File
+        };
+        let entry = Entry {
+            path: parent,
+            name: String::new(),
+            depth,
+            kind: Kind::New(kind),
+        };
+        let (range, text, cursor) =
+            insertion(self.document, at, entry.prefix(), entry.prefix_len());
+        self.begin_insert();
+        let panes = self.panes.as_deref_mut().expect("existing Explorer pane");
+        let explorer = panes
+            .explorers
+            .items
+            .get_mut(&id)
+            .expect("active Explorer listing");
+        explorer.followed = None;
+        explorer.rows.insert(at, entry);
+        panes.explorers.marking = true;
+        let changed = self.apply_edits(Transaction::replace(range, text), cursor);
+        let panes = self.panes.as_deref_mut().expect("existing Explorer pane");
+        if !changed {
+            panes
+                .explorers
+                .items
+                .get_mut(&id)
+                .expect("active Explorer listing")
+                .rows
+                .remove(at);
+        }
+        panes.explorers.marking = false;
     }
 }

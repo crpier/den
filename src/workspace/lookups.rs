@@ -1,4 +1,4 @@
-use super::{DocumentId, Effect, Mode, PaneId, PreviewContent, Workspace, picker::Picker};
+use super::{DocumentId, Effect, PaneId, PreviewContent, Workspace, picker::Picker};
 use crate::{
     editing::{Input, LookupKind},
     lsp::{Language, LookupRequest, LookupResponse, LookupResult, LookupTarget, Source},
@@ -49,22 +49,6 @@ impl Workspace {
             revision: self.document.revision(),
             cursor: self.view.cursor,
         }
-    }
-
-    pub(super) fn editor_navigation_focused(&self) -> bool {
-        self.modal.mode() == Mode::Normal
-            && self.prompt_limit.is_none()
-            && self.prompt.is_none()
-            && self.preview().is_none()
-            && self.picker.is_none()
-            && !self.picker_opening()
-            && self.direct_search_feedback().is_none()
-            && !self.command_opening()
-            && !self.has_refactor_input()
-            && self.history_selection.is_none()
-            && !self.quickfix_focused()
-            && !self.diff_tool_focus()
-            && !self.terminal_input_mode()
     }
 
     pub fn occurrence_lookup_pending(&self, id: u64) -> bool {
@@ -159,6 +143,11 @@ impl Workspace {
     }
 
     pub(super) fn request_lookup(&mut self, kind: LookupKind) -> Option<Effect> {
+        if kind == LookupKind::Hover
+            && (self.open_rich_image_preview() || self.peek_pi_annotation())
+        {
+            return None;
+        }
         if let LookupKind::Occurrences { backward, count } = kind {
             if !self.editor_navigation_focused() {
                 return None;
@@ -181,6 +170,9 @@ impl Workspace {
                 self.jump_occurrence(backward, count);
                 return None;
             }
+        }
+        if kind == LookupKind::Hover && self.open_pi_tool_result() {
+            return None;
         }
         if kind == LookupKind::Hover
             && let Some(reader) = self.document.rendered_markdown()
@@ -251,13 +243,11 @@ impl Workspace {
         if id != response.id {
             return None;
         }
-        let owned = !kind.is_occurrence() || self.occurrence_lookup_pending(id);
         self.lookups.pending = None;
-        if !owned {
-            return None;
-        }
-        if origin != self.lookup_origin() || self.modal.mode() != Mode::Normal {
-            self.message = lookup_canceled(kind);
+        if origin != self.lookup_origin() || !self.editor_navigation_focused() {
+            if !kind.is_occurrence() {
+                self.message = lookup_canceled(kind);
+            }
             return None;
         }
         let title = kind.picker_title();
@@ -341,5 +331,39 @@ fn lookup_canceled(kind: LookupKind) -> String {
         "Definition lookup canceled (document changed)".into()
     } else {
         format!("{} lookup canceled (document changed)", kind.picker_title())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exploration_picker_keeps_input_when_a_lookup_replies_at_the_same_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.rs");
+        std::fs::write(&path, "fn example() {}\n").unwrap();
+        let mut workspace = Workspace::open(&path).unwrap();
+        let Some(Effect::Lookup(request)) = workspace.request_lookup(LookupKind::Hover) else {
+            panic!("expected a lookup request");
+        };
+        let origin = workspace.lookup_origin();
+        // Install the picker without a new key: the request's serial,
+        // document, revision and caret are all still current.
+        workspace.open_exploration_menu();
+        assert!(workspace.lookup_origin() == origin);
+        assert!(workspace.coverage_menu_open());
+        assert!(
+            workspace
+                .finish_lookup(LookupResponse {
+                    id: request.id,
+                    result: Ok(LookupResult::Hover("late symbol help".into())),
+                })
+                .is_none()
+        );
+        assert!(workspace.preview().is_none());
+        assert!(workspace.lookup_origin() == origin);
+        workspace.handle(Input::Char('x'));
+        assert_eq!(workspace.picker().unwrap().query(), "x");
     }
 }

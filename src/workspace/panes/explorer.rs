@@ -3,7 +3,7 @@
 use super::{Document, DocumentId, DocumentView, Effect, OpenIntent, PaneId, Workspace};
 use crate::{
     document::{Edit, Transaction},
-    editing::{Command, Input, Operator, Target},
+    editing::{Command, Input},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -88,7 +88,7 @@ impl Entry {
 }
 
 pub(super) struct Explorer {
-    root: PathBuf,
+    pub(super) root: PathBuf,
     expanded: BTreeSet<PathBuf>,
     rows: Vec<Entry>,
     git: git::GitSnapshot,
@@ -215,27 +215,6 @@ impl ExplorerRequest {
 }
 
 impl Workspace {
-    pub(crate) fn item_label(&self, id: DocumentId) -> Option<String> {
-        self.terminal_label(id).or_else(|| {
-            if self.document_by_id(id).is_some_and(Document::is_nest_draft) {
-                return Some("Nest prompt".into());
-            }
-            if self.document_by_id(id).is_some_and(Document::is_pi_draft) {
-                return Some("Pi prompt".into());
-            }
-            if self.diff_placeholder(id) {
-                return Some("Git diff".into());
-            }
-            let root = &self.panes.explorers.items.get(&id)?.root;
-            Some(format!(
-                "Explorer: {}",
-                root.file_name()
-                    .unwrap_or(root.as_os_str())
-                    .to_string_lossy()
-            ))
-        })
-    }
-
     pub(crate) fn is_explorer(&self, id: DocumentId) -> bool {
         self.panes.explorers.items.contains_key(&id)
     }
@@ -252,14 +231,7 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn explorer_name_start(&self, line: usize) -> Option<usize> {
-        let row = self
-            .panes
-            .explorers
-            .items
-            .get(&self.active_document_id())?
-            .rows
-            .get(line)?;
-        Some(self.document.line_start(line) + row.prefix_len())
+        self.panes.explorer_name_start(&self.document, line)
     }
 
     pub(crate) fn explorer_row_status(
@@ -607,77 +579,11 @@ impl Workspace {
         }
     }
 
-    pub(in crate::workspace) fn explorer_accepts_edits(
-        &mut self,
-        transaction: &Transaction,
-    ) -> bool {
-        let Some(explorer) = self.panes.explorers.items.get(&self.active_document_id()) else {
-            return true;
-        };
-        if self.panes.explorers.marking {
-            return true;
-        }
-        for edit in &transaction.edits {
-            let start = self.document.line_of(edit.range.start);
-            let valid = explorer.rows.get(start).is_some_and(|row| {
-                matches!(row.kind, Kind::File(_) | Kind::New(_))
-                    && edit.range.start >= self.document.line_start(start) + row.prefix_len()
-                    && edit.range.end <= self.document.line_end(start)
-                    && !is_trashed(&self.document.line(start), row)
-                    && !edit.text.chars().any(forbidden)
-                    && self.document.line_end(start)
-                        - self.document.line_start(start)
-                        - row.prefix_len()
-                        - edit.range.len()
-                        + edit.text.len()
-                        <= 255
-            });
-            if !valid {
-                self.message = "Edit names only (max 255 bytes); dd queues a file for Trash".into();
-                return false;
-            }
-        }
-        true
-    }
-
-    fn mark_explorer_rows(&mut self, start: usize, count: usize) {
-        let explorer = &self.panes.explorers.items[&self.active_document_id()];
-        let mut edits = Vec::new();
-        for (line, row) in explorer.rows.iter().enumerate().skip(start).take(count) {
-            if matches!(row.kind, Kind::New(_)) {
-                self.message = "Not yet created · :w review · u undo".into();
-                return;
-            }
-            if !matches!(row.kind, Kind::File(_)) {
-                self.message = "Directory deletion is not supported by the explorer".into();
-                return;
-            }
-            if !is_trashed(&self.document.line(line), row) {
-                let at = self.document.line_start(line) + row.depth * 2;
-                edits.push(Edit {
-                    range: at..at + FILE.len_utf8(),
-                    text: TRASHED.to_string(),
-                });
-            }
-        }
-        if !edits.is_empty() {
-            self.panes.explorers.marking = true;
-            self.apply_edits(Transaction { edits }, self.view.cursor);
-            self.panes.explorers.marking = false;
-        }
-    }
-
     pub(in crate::workspace) fn explorer_command(&mut self, command: &Command) -> bool {
         if !self.is_explorer(self.active_document_id()) {
             return false;
         }
         match command {
-            Command::Operate {
-                operator: Operator::Delete,
-                target: Target::Lines,
-                count,
-                ..
-            } => self.mark_explorer_rows(self.cursor_line(), *count),
             Command::Save => self.review_explorer(),
             Command::SaveQuit => {
                 self.message = "Use :w to review explorer changes before closing".into()
@@ -760,21 +666,13 @@ impl Workspace {
                     return None;
                 }
                 for change in &review.changes {
-                    let affected = self.open_documents().any(|(id, doc)| {
-                        let Some(path) = doc.path() else {
+                    let affected = self.resident_buffers().any(|(_, buffer)| {
+                        let Some(path) = buffer.document.path() else {
                             return false;
                         };
                         let matches = path == change.source
                             || matches!(&change.action, Action::Rename(to, _) if path == to);
-                        let saving = if id == self.active_document_id() {
-                            self.saving
-                        } else {
-                            self.panes
-                                .documents
-                                .get(&id)
-                                .is_some_and(|slot| slot.saving)
-                        };
-                        matches && (doc.is_dirty() || saving || self.is_reloading(id))
+                        matches && (buffer.document.is_dirty() || buffer.is_busy())
                     });
                     if affected {
                         self.message = format!(
@@ -942,4 +840,83 @@ fn plan(explorer: &Explorer, doc: &Document) -> Result<Vec<Change>, String> {
         });
     }
     Ok(changes)
+}
+
+impl super::Panes {
+    pub(in crate::workspace) fn explorer_name_start(
+        &self,
+        document: &Document,
+        line: usize,
+    ) -> Option<usize> {
+        let row = self.explorers.items.get(&self.document)?.rows.get(line)?;
+        Some(document.line_start(line) + row.prefix_len())
+    }
+    pub(in crate::workspace) fn explorer_accepts_edits(
+        &self,
+        document: &Document,
+        transaction: &Transaction,
+    ) -> bool {
+        let Some(explorer) = self.explorers.items.get(&self.document) else {
+            return true;
+        };
+        if self.explorers.marking {
+            return true;
+        }
+        for edit in &transaction.edits {
+            let start = document.line_of(edit.range.start);
+            let valid = explorer.rows.get(start).is_some_and(|row| {
+                matches!(row.kind, Kind::File(_) | Kind::New(_))
+                    && edit.range.start >= document.line_start(start) + row.prefix_len()
+                    && edit.range.end <= document.line_end(start)
+                    && !is_trashed(&document.line(start), row)
+                    && !edit.text.chars().any(forbidden)
+                    && document.line_end(start)
+                        - document.line_start(start)
+                        - row.prefix_len()
+                        - edit.range.len()
+                        + edit.text.len()
+                        <= 255
+            });
+            if !valid {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl crate::workspace::modal_target::Editor<'_> {
+    pub(in crate::workspace) fn mark_explorer_rows(&mut self, start: usize, count: usize) {
+        let Some(panes) = self.panes.as_deref_mut() else {
+            return;
+        };
+        let Some(explorer) = panes.explorers.items.get(&panes.document) else {
+            return;
+        };
+        let mut edits = Vec::new();
+        for (line, row) in explorer.rows.iter().enumerate().skip(start).take(count) {
+            if matches!(row.kind, Kind::New(_)) {
+                *self.message = "Not yet created · :w review · u undo".into();
+                return;
+            }
+            if !matches!(row.kind, Kind::File(_)) {
+                *self.message = "Directory deletion is not supported by the explorer".into();
+                return;
+            }
+            if !is_trashed(&self.document.line(line), row) {
+                let at = self.document.line_start(line) + row.depth * 2;
+                edits.push(Edit {
+                    range: at..at + FILE.len_utf8(),
+                    text: TRASHED.to_string(),
+                });
+            }
+        }
+        if !edits.is_empty() {
+            panes.explorers.marking = true;
+            self.apply_edits(Transaction { edits }, self.view.cursor);
+            if let Some(panes) = self.panes.as_deref_mut() {
+                panes.explorers.marking = false;
+            }
+        }
+    }
 }

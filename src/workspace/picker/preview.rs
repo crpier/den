@@ -87,6 +87,7 @@ enum Input {
     GrepBuffer(super::grep::Hit, Rope),
     Buffer(Rope, Option<PathBuf>, Option<usize>),
     Directory(PathBuf),
+    Register(crate::editing::registers::RegisterValue),
     Diff(PathBuf, String),
     Rows(Vec<CodeRow>),
 }
@@ -112,15 +113,25 @@ pub(crate) enum RowKind<'a> {
     },
     Project,
     CurrentChoice(bool),
+    PiThinking(bool),
     PiSession {
-        named_title_bytes: Option<usize>,
+        title: &'a str,
+        directory: &'a str,
+        named: bool,
+        attached: bool,
+        outside_scope: bool,
         last_message_age: Option<&'a str>,
     },
     Nest(bool),
+    PiExchange {
+        reply: bool,
+    },
+    Register(char),
     Bookmark(&'a str),
     Changed(&'a str),
     Diagnostic(Severity, Option<&'a str>),
     Keymap,
+    PiCommand(super::super::pi::PiCommandKind, &'a str),
     Symbol {
         kind: u8,
         depth: usize,
@@ -143,14 +154,31 @@ impl Picker {
             },
             Target::Project(_) => RowKind::Project,
             Target::PiSession {
-                named_title_bytes,
+                title_bytes,
+                named,
+                attached,
+                outside_scope,
                 last_message_age,
                 ..
-            } => RowKind::PiSession {
-                named_title_bytes: *named_title_bytes,
-                last_message_age: last_message_age.as_deref(),
-            },
+            } => {
+                let (title, suffix) = self.label(row)?.split_at(*title_bytes);
+                RowKind::PiSession {
+                    title,
+                    directory: suffix.strip_prefix(super::pi_sessions::SEPARATOR)?,
+                    named: *named,
+                    attached: *attached,
+                    outside_scope: *outside_scope,
+                    last_message_age: last_message_age.as_deref(),
+                }
+            }
             Target::Nest { choice, .. } => RowKind::Nest(choice.current),
+            Target::Register(entry) => RowKind::Register(entry.letter),
+            Target::PiChoice(_) => RowKind::CurrentChoice(false),
+            Target::PiCommand { kind, detail, .. } => RowKind::PiCommand(*kind, detail),
+            Target::PiExchange(passage) => RowKind::PiExchange {
+                reply: passage.reply,
+            },
+            Target::PiThinking { current, .. } => RowKind::PiThinking(*current),
             Target::Branch { current, .. } | Target::PiModel { current, .. } => {
                 RowKind::CurrentChoice(*current)
             }
@@ -178,6 +206,15 @@ impl Picker {
             Some(Target::Pinned(location)) => Some(location.path.clone()),
             Some(Target::Lookup(hit)) => Some(hit.path.clone()),
             Some(Target::MarkdownHeading { .. }) => return "Markdown".into(),
+            Some(Target::PiExchange(_)) => return "Exchange".into(),
+            Some(Target::Register(entry)) => {
+                let rich = if entry.value.content().is_rich() {
+                    " · Rich"
+                } else {
+                    ""
+                };
+                return format!("Register [{}]{rich}", entry.letter);
+            }
             Some(Target::ChangedPath { status, .. }) if status != "??" => return String::new(),
             Some(Target::ChangedPath { path, .. }) => Some(path.clone()),
             _ => None,
@@ -211,6 +248,9 @@ impl Workspace {
     /// or row number (which can change while the filter is running).
     pub fn next_picker_preview(&mut self) -> Option<PickerPreviewRequest> {
         let picker = self.picker.as_ref()?;
+        if !picker.shows_preview() {
+            return None;
+        }
         let index = picker.matches.get(picker.selected).copied();
         if index == picker.preview.index {
             return None;
@@ -236,6 +276,10 @@ impl Workspace {
                 }
                 Target::ChangedPath { path, status } => Input::Diff(path.clone(), status.clone()),
                 Target::Project(path) => Input::Directory(path.clone()),
+                Target::Register(entry) => Input::Register(entry.value.clone()),
+                Target::PiExchange(passage) => {
+                    Input::Buffer(Rope::from(passage.preview()), None, None)
+                }
                 Target::Grep(hit) if hit.modified() => {
                     let path = hit.path();
                     let (_, doc) = self.open_documents().find(|(_, doc)| {
@@ -288,7 +332,11 @@ impl Workspace {
                 Target::Keybinding(..)
                 | Target::Branch { .. }
                 | Target::PiModel { .. }
-                | Target::PiSession { .. } => {
+                | Target::PiThinking { .. }
+                | Target::PiSession { .. }
+                | Target::PiChoice(_)
+                | Target::PiCommand { .. }
+                | Target::Exploration(_) => {
                     return None;
                 }
             })
@@ -308,7 +356,10 @@ impl Workspace {
 
     pub fn next_picker_rows(&mut self) -> Option<PickerPreviewRequest> {
         let picker = self.picker.as_mut()?;
-        if picker.row_syntax.pending.is_some() || picker.pending.is_some() {
+        if !picker.shows_preview()
+            || picker.row_syntax.pending.is_some()
+            || picker.pending.is_some()
+        {
             return None;
         }
         let rows: Vec<_> = picker
@@ -426,6 +477,7 @@ impl PickerPreviewRequest {
             }
             Input::Buffer(text, path, line) => Ok(text_preview(text, path.as_deref(), line)),
             Input::Directory(path) => directory(&path, &self.token).map(Preview::Directory),
+            Input::Register(value) => Ok(register_preview(value.text())),
             Input::Diff(path, status) => diff(&path, &status, &self.token).map(Preview::Diff),
             Input::Rows(rows) => {
                 return PickerPreviewResponse {
@@ -447,6 +499,16 @@ impl PickerPreviewRequest {
             token: self.token,
         }
     }
+}
+
+fn register_preview(text: &str) -> Preview {
+    let text = if text.len() <= MAX_BYTES {
+        Rope::from(text)
+    } else {
+        let prefix = String::from_utf8_lossy(&text.as_bytes()[..MAX_BYTES - 32]);
+        Rope::from(format!("{prefix}\n… Preview truncated"))
+    };
+    text_preview(text, None, None)
 }
 
 fn text_preview(text: Rope, path: Option<&Path>, line: Option<usize>) -> Preview {

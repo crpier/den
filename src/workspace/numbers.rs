@@ -1,12 +1,12 @@
 //! Normal and Visual number adjustment.
-use super::{Mode, Workspace};
+use super::{Mode, modal_target::Editor};
 use crate::{
     document::{Edit, Transaction},
     editing::selection::{SelectionKind, SelectionShape},
 };
 use std::ops::Range;
 
-impl Workspace {
+impl Editor<'_> {
     pub(super) fn adjust_number(
         &mut self,
         subtract: bool,
@@ -21,15 +21,15 @@ impl Workspace {
         if let Some(shape) = shape {
             let block = (shape.kind == SelectionKind::Blockwise).then(|| {
                 self.visual_block()
-                    .unwrap_or_else(|| shape.block(&self.document, cursor))
+                    .unwrap_or_else(|| shape.block(self.document, cursor))
             });
             let range = if block.is_some() {
                 0..0
             } else if let Some(selection) = selection {
-                selection.range(&self.document, cursor)
+                selection.range(self.document, cursor)
             } else {
-                let (selection, head) = shape.selection(&self.document, cursor);
-                selection.range(&self.document, head)
+                let (selection, head) = shape.selection(self.document, cursor);
+                selection.range(self.document, head)
             };
             let lines = block.as_ref().map_or_else(
                 || {
@@ -46,7 +46,7 @@ impl Workspace {
                         range.start.max(self.document.line_start(line))
                             ..range.end.min(self.document.line_end(line))
                     },
-                    |block| block.row(&self.document, line).0,
+                    |block| block.row(self.document, line).0,
                 );
                 if row.is_empty() {
                     continue;
@@ -56,7 +56,7 @@ impl Workspace {
                     Ok(Some(edit)) => edits.push(edit),
                     Ok(None) => {}
                     Err(error) => {
-                        self.message = error.into();
+                        *self.message = error.into();
                         return;
                     }
                 }
@@ -68,7 +68,7 @@ impl Workspace {
                 Ok(Some(edit)) => edits.push(edit),
                 Ok(None) => {}
                 Err(error) => {
-                    self.message = error.into();
+                    *self.message = error.into();
                     return;
                 }
             }
@@ -78,7 +78,7 @@ impl Workspace {
             self.clamp_cursor();
         }
         let Some(first) = edits.first() else {
-            self.message = "No number to change".into();
+            *self.message = "No number to change".into();
             return;
         };
         let after = if shape.is_some() {

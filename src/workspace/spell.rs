@@ -373,13 +373,14 @@ impl Workspace {
         })
     }
 
-    /// Run at input entry so even moving away and back cancels a pending menu.
-    pub(super) fn spell_input(&mut self, input: &Input) -> bool {
+    /// Even moving away and back cancels a pending menu.
+    pub(super) fn cancel_spell_input(&mut self) {
         self.spell.pending = None;
-        if self.spell_menu().is_none() {
-            self.spell.menu = None;
-            return false;
-        }
+        self.spell.menu = None;
+    }
+
+    pub(super) fn spell_input(&mut self, input: &Input) {
+        self.spell.pending = None;
         let menu = self.spell.menu.as_mut().expect("current spell menu");
         match input {
             Input::Up | Input::Char('k') | Input::Control('k') => {
@@ -401,7 +402,6 @@ impl Workspace {
             Input::Escape | Input::Control('c') | Input::Char('q') => self.spell.menu = None,
             _ => {}
         }
-        true
     }
 
     pub fn finish_spell(&mut self, response: SpellResponse) {
@@ -443,7 +443,7 @@ impl Workspace {
                     return;
                 }
                 self.spell.pending = None;
-                if !self.spell_location_current(&location) {
+                if !self.spell_location_current(&location) || !self.editor_navigation_focused() {
                     return;
                 }
                 match result {

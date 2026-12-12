@@ -301,6 +301,66 @@ fn failed_save_on_quit_visits_the_buffer_that_needs_recovery() {
 }
 
 #[test]
+fn tab_close_saves_a_hidden_buffer_without_releasing_an_unrelated_pending_save() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home.txt");
+    let hidden = root.path().join("hidden.txt");
+    fs::write(&home, "home\nkeep\n").unwrap();
+    fs::write(&hidden, "before\n").unwrap();
+    let mut w = Workspace::open(&home).unwrap();
+    let home_document = w.active_document_id();
+    let home_pane = w.active_pane();
+    let Some(Effect::Save {
+        request: home_save,
+        quit_after,
+    }) = keys(&mut w, "j2l:w\n")
+    else {
+        panic!("expected a save for home: {}", w.message);
+    };
+    let Some(Effect::Open(open)) = keys(&mut w, &format!(":tabnew {}\n", hidden.display())) else {
+        panic!("expected to open the second tab: {}", w.message);
+    };
+    w.finish_open(open.read(None));
+    keys(&mut w, "ccafter\x1b");
+    let Some(Effect::Open(open)) = keys(&mut w, &format!(":e {}\n", home.display())) else {
+        panic!("expected to open home in the second tab: {}", w.message);
+    };
+    w.finish_open(open.read(None));
+    keys(&mut w, "ggi!\x1b:tabclose\n");
+    assert!(screen(&mut w).contains("hidden.txt"));
+    let Some(Effect::SaveTabBuffer { document, request }) = keys(&mut w, "s") else {
+        panic!("expected a save for the hidden file: {}", w.message);
+    };
+    assert_eq!(w.document.path(), Some(home.as_path()));
+    w.finish_pane_save(
+        document,
+        w.active_pane(),
+        Ok(request.write().unwrap()),
+        false,
+    );
+    assert_eq!(w.tab_count(), 1);
+    assert!(!w.should_quit);
+    assert_eq!(w.active_pane(), home_pane);
+    assert_eq!((w.cursor_line(), w.cursor_column()), (1, 2));
+    assert_eq!(w.document.snapshot().to_string(), "!home\nkeep\n");
+    assert!(w.document.is_dirty());
+    assert_eq!(fs::read(&hidden).unwrap(), b"after\n");
+    assert_eq!(fs::read(&home).unwrap(), b"home\nkeep\n");
+    assert!(keys(&mut w, ":w\n").is_none());
+    assert!(w.message.contains("already in progress"), "{}", w.message);
+
+    w.finish_pane_save(
+        home_document,
+        home_pane,
+        Ok(home_save.write().unwrap()),
+        quit_after,
+    );
+    assert!(w.document.is_dirty());
+    assert_eq!(fs::read(&home).unwrap(), b"home\nkeep\n");
+    assert_eq!(fs::read(&hidden).unwrap(), b"after\n");
+}
+
+#[test]
 fn narrow_disk_review_shows_apply_cancel_and_scroll_without_clipping() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("shared.txt");
@@ -346,6 +406,13 @@ async fn save_all_and_buffer_close_leave_explorer_ops_for_explicit_review() {
     };
     w.finish_explorer(open.run().await);
     let explorer = w.active_document_id();
+    assert!(keys(&mut w, ":%s/source/other/g\n").is_none());
+    assert!(screen(&mut w).contains("Substitute needs an editable document"));
+    w.handle(Input::Control('c'));
+    let export = root.path().join("unexpected.txt");
+    assert!(keys(&mut w, &format!(":w {}\n", export.display())).is_none());
+    assert_eq!(w.message, "Focus a writable document to save");
+    assert!(!w.reviewing_explorer() && !export.exists());
     keys(&mut w, "opending.txt\x1bQ:qa\n");
     assert!(screen(&mut w).contains("Explorer:"));
     let Some(Effect::SaveTabBuffer { document, request }) = keys(&mut w, "a") else {

@@ -24,6 +24,24 @@ pub(super) struct Placement {
     pub(super) rect: Rect,
     png: Arc<[u8]>,
     motion: Option<(Arc<Animation>, bool)>,
+    background: Option<Color>,
+}
+
+/// Static images use the same placement and overlay lifetime as rendered media.
+pub(super) fn place_png(
+    target: &mut Vec<Placement>,
+    rect: Rect,
+    png: &Arc<[u8]>,
+    background: Option<Color>,
+) {
+    if !rect.is_empty() && target.len() < MAX_PLACEMENTS {
+        target.push(Placement {
+            rect,
+            png: png.clone(),
+            motion: None,
+            background,
+        });
+    }
 }
 
 #[derive(Default)]
@@ -162,6 +180,7 @@ pub(super) fn collect(
                 fitted_rows,
             ),
             png: Arc::clone(&picture.preview),
+            background: None,
             motion: picture
                 .animation
                 .as_ref()
@@ -170,8 +189,13 @@ pub(super) fn collect(
     }
 }
 
+pub(super) fn hide_under(placements: &mut Vec<Placement>, overlay: Rect) {
+    placements.retain(|placement| placement.rect.intersection(overlay).is_empty());
+}
+
 pub(super) fn hide_overlays(placements: &mut Vec<Placement>, buffer: &Buffer, background: Color) {
     placements.retain(|placement| {
+        let background = placement.background.unwrap_or(background);
         placement.rect.positions().all(|at| {
             buffer
                 .cell(at)

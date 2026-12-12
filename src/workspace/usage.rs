@@ -12,7 +12,7 @@ pub type UsageCounts = BTreeMap<String, u64>;
 #[derive(Default)]
 pub(super) struct Usage {
     baseline: UsageCounts,
-    delta: UsageCounts,
+    pub(super) delta: UsageCounts,
     report: Option<Report>,
     health_id: u64,
     messages: VecDeque<String>,
@@ -112,10 +112,7 @@ impl Workspace {
     /// from command feedback and never enter this session history.
     pub fn take_feedback(&mut self) -> String {
         let message = std::mem::take(&mut self.message);
-        if !message.is_empty()
-            && self.prompt_limit.is_none()
-            && self.search_prompt_feedback().is_none()
-        {
+        if !message.is_empty() && self.search_prompt_feedback().is_none() {
             self.usage.remember_feedback(&message);
         }
         message
@@ -179,22 +176,12 @@ impl Workspace {
     }
 
     pub(super) fn record_usage(&mut self, id: String) {
-        if available(&id) {
-            let count = self.usage.delta.entry(id).or_default();
-            *count = count.saturating_add(1);
-        }
+        record(&mut self.usage.delta, id);
     }
 
     pub(super) fn record_usage_key(&mut self, context: &str, input: &Input) {
         if let Some(key) = key_name(input) {
             self.record_usage(format!("{context} {key}"));
-        }
-    }
-
-    pub(super) fn absorb_usage(&mut self, counts: UsageCounts) {
-        for (id, amount) in counts {
-            let count = self.usage.delta.entry(id).or_default();
-            *count = count.saturating_add(amount);
         }
     }
 
@@ -270,6 +257,13 @@ impl Workspace {
     }
 }
 
+pub(super) fn record(counts: &mut UsageCounts, id: String) {
+    if available(&id) {
+        let count = counts.entry(id).or_default();
+        *count = count.saturating_add(1);
+    }
+}
+
 fn available(id: &str) -> bool {
     inventory().contains(id) || UI_KEYS.contains(&id)
 }
@@ -300,6 +294,7 @@ const UI_KEYS: &[&str] = &[
     "Picker <C-j>",
     "Picker <C-k>",
     "Picker <Enter>",
+    "Registers <C-d>",
     "Picker <C-s>",
     "Picker <C-v>",
     "Picker <Esc>",

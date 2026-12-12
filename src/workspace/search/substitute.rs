@@ -4,7 +4,7 @@ use super::{Effect, MAX_DOCUMENT_BYTES, SearchAnchor, SearchRequest, SearchTask,
 use crate::{
     document::{Document, Edit, Transaction},
     editing::{Input, MAX_PATTERN_BYTES},
-    workspace::{DocumentView, viewport::ViewportTarget},
+    workspace::{DocumentView, document_commands::DocumentCommandTarget, viewport::ViewportTarget},
 };
 use crop::Rope;
 use std::{
@@ -284,10 +284,7 @@ impl Workspace {
         text: String,
         submit: bool,
     ) -> Option<Effect> {
-        if self.prompt_limit.is_some()
-            || self.choosing_save_path()
-            || self.modal.prompt_prefix() != ':'
-        {
+        if self.choosing_save_path() || self.modal.prompt_prefix() != ':' {
             return None;
         }
         if self.substitution().is_some_and(|draft| draft.text == text) {
@@ -302,11 +299,22 @@ impl Workspace {
             }
             return None;
         };
+        let target = self.document_command_target();
+        // Preserve the comparison-specific error when Quickfix is opened over
+        // an already read-only comparison; it still cannot act on either text.
+        if target.is_comparison_text()
+            || target == DocumentCommandTarget::Quickfix && self.diff_tool_focus()
+        {
+            if submit {
+                self.message = "Comparison text is read-only".into();
+            }
+            return None;
+        }
         if self.substitution().is_none() {
             self.begin_search_preview(false, 1);
         }
         let (confirm, phase, effect) =
-            match Spec::fields(scope, rest).and_then(|spec| self.substitution_scan(spec)) {
+            match Spec::fields(scope, rest).and_then(|spec| self.substitution_scan(target, spec)) {
                 Ok((scan, confirm)) => {
                     let request = SearchRequest::for_task(
                         &mut self.view.search.snapshot,
@@ -329,13 +337,16 @@ impl Workspace {
         effect
     }
 
-    fn substitution_scan(&self, spec: Spec) -> Result<(Scan, bool), String> {
-        if self.quickfix_focused()
-            || !self.shares_document_search()
-            || self.document.read_only_reason().is_some()
-            || self.document.is_pi_draft()
-            || self.document.is_nest_draft()
-        {
+    fn substitution_scan(
+        &self,
+        target: DocumentCommandTarget,
+        spec: Spec,
+    ) -> Result<(Scan, bool), String> {
+        if !matches!(
+            target,
+            DocumentCommandTarget::Item(id)
+                if self.open_item(id).is_some_and(|item| item.allows_substitution())
+        ) {
             return Err("Substitute needs an editable document".into());
         }
         if self.document.len() > MAX_DOCUMENT_BYTES {
@@ -391,6 +402,7 @@ impl Workspace {
         if self.substitution().is_none() {
             return;
         }
+        let owns_prompt = self.input_owner() == crate::workspace::InputOwner::Prompt;
         let Some(draft) = self.substitution_mut() else {
             return;
         };
@@ -409,7 +421,7 @@ impl Workspace {
             Ok(plan) => Phase::Preview(plan),
             Err(error) => Phase::Error(error),
         };
-        if submitted {
+        if submitted && owns_prompt {
             self.submit_substitution();
         }
     }
@@ -459,7 +471,14 @@ impl Workspace {
     pub(in crate::workspace) fn repeat_substitution(&mut self, text: String) -> Option<Effect> {
         self.open_prompt(':', 1);
         let prompt = self.prompt.as_mut()?;
-        prompt.recall(text.clone());
+        prompt.recall(
+            text.clone(),
+            &mut crate::workspace::modal_target::EditSession::new(
+                &mut self.registers,
+                &mut self.macro_slots,
+                &mut self.usage.delta,
+            ),
+        );
         self.update_substitution(text, true)
     }
 

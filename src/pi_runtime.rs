@@ -77,11 +77,36 @@ impl PiRuntime {
                 });
                 return;
             }
+            PiRequest::Deliver(delivery) => PiAction::Deliver(delivery),
+            PiRequest::CompactCheck { id, since } => PiAction::CompactCheck { id, since },
+            PiRequest::Compact {
+                id,
+                instructions,
+                since,
+            } => PiAction::Compact {
+                id,
+                instructions,
+                since,
+            },
             PiRequest::Send(text) => PiAction::Send(text),
+            PiRequest::DiscoverCommands(request) => PiAction::DiscoverCommands(request),
+            PiRequest::Control(control) => PiAction::Control(control),
             PiRequest::ListModels => PiAction::ListModels,
             PiRequest::SetModel(model) => PiAction::SetModel(model),
             PiRequest::Name(name) => PiAction::Name(name),
+            PiRequest::HistoryLeaf { request, since } => PiAction::HistoryLeaf { request, since },
             PiRequest::Tools(key) => PiAction::Tools(key),
+            PiRequest::ToggleThinking => PiAction::ToggleThinking,
+            PiRequest::Reply(reply) => {
+                if !self
+                    .child
+                    .as_ref()
+                    .is_some_and(|child| child.generation == reply.generation)
+                {
+                    return;
+                }
+                PiAction::Reply(reply)
+            }
             PiRequest::Abort => PiAction::Abort,
             PiRequest::Close => PiAction::Close,
             PiRequest::Switch(target) => PiAction::Switch(target),
@@ -97,10 +122,12 @@ impl PiRuntime {
                 }
                 mpsc::error::TrySendError::Full(action) => PiEvent::DispatchFailed(action),
             };
-            let _ = workspace.finish_pi(PiUpdate {
+            if let Some(request) = workspace.finish_pi(PiUpdate {
                 generation: child.generation,
                 event: notice,
-            });
+            }) {
+                self.request(request, updates, workspace);
+            }
         }
     }
 }

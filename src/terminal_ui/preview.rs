@@ -132,56 +132,42 @@ pub(super) fn paint_comparison_hunk(
     pane: Rect,
     caret: Option<Position>,
     (index, total, hunk): (usize, usize, &DiffHunk),
-    stale: bool,
-    state: &mut PreviewCursor,
     theme: &Theme,
 ) -> Option<Rect> {
     let rows = hunk.before.len() + hunk.old.len() + hunk.new.len() + hunk.after.len();
-    let rect = if state.focused {
-        pane
-    } else {
-        let width = pane.width.min(80);
-        let height = (rows + 1).min(9) as u16;
-        if let Some(caret) = caret {
-            let below_start = caret.y.saturating_add(1).max(pane.y).min(pane.bottom());
-            let below = pane.bottom() - below_start;
-            let above = caret.y.min(pane.bottom()).saturating_sub(pane.y);
-            if below >= height || below >= above {
-                Rect::new(pane.x, below_start, width, below.min(height))
-            } else {
-                let height = above.min(height);
-                Rect::new(pane.x, pane.y + above - height, width, height)
-            }
+    let width = pane.width.min(80);
+    let height = (rows + 1).min(9) as u16;
+    let rect = if let Some(caret) = caret {
+        let below_start = caret.y.saturating_add(1).max(pane.y).min(pane.bottom());
+        let below = pane.bottom() - below_start;
+        let above = caret.y.min(pane.bottom()).saturating_sub(pane.y);
+        if below >= height || below >= above {
+            Rect::new(pane.x, below_start, width, below.min(height))
         } else {
-            Rect::new(pane.x, pane.y, width, height.min(pane.height))
+            let height = above.min(height);
+            Rect::new(pane.x, pane.y + above - height, width, height)
         }
+    } else {
+        Rect::new(pane.x, pane.y, width, height.min(pane.height))
     };
     if rect.is_empty() {
         return None;
     }
     clear_overlay(frame, rect, theme);
-    let header = rect.height > 1 || !state.focused;
-    let height = usize::from(rect.height) - usize::from(header);
-    let (top, cursor) = state.layout(rows, height);
-    if header {
-        let current = cursor.map_or(top, |(row, _)| top + row) + 1;
-        let snapshot = if stale { " snapshot" } else { "" };
-        let title = format!("Hunk {index}/{total} · read-only{snapshot} · row {current}/{rows}");
-        frame.buffer_mut().set_stringn(
-            rect.x,
-            rect.y,
-            title,
-            usize::from(rect.width),
-            Style::default()
-                .fg(theme.overlay_border.into())
-                .add_modifier(Modifier::BOLD),
-        );
-    }
-    for (row, index) in (top..rows).take(height).enumerate() {
-        let Some(line) = patch_row(hunk, index) else {
+    frame.buffer_mut().set_stringn(
+        rect.x,
+        rect.y,
+        format!("Hunk {index}/{total} · read-only · g/ focus"),
+        usize::from(rect.width),
+        Style::default()
+            .fg(theme.overlay_border.into())
+            .add_modifier(Modifier::BOLD),
+    );
+    for row in 0..usize::from(rect.height - 1) {
+        let Some(line) = patch_row(hunk, row) else {
             break;
         };
-        let y = rect.y + u16::from(header) + row as u16;
+        let y = rect.y + 1 + row as u16;
         let bg = match line.sign {
             '-' => theme.git.deleted_background,
             '+' => theme.git.added_background,
@@ -209,16 +195,7 @@ pub(super) fn paint_comparison_hunk(
         if line.no_newline {
             text.push_str(" [no newline]");
         }
-        if let Some((cursor_row, column)) = cursor
-            && cursor_row == row
-        {
-            let (visible, actual, cell) = reveal_column(&text, column, width, &mut state.left);
-            buffer.set_stringn(x, y, visible, width, style);
-            state.clamp_column(actual);
-            frame.set_cursor_position(Position::new(x + cell as u16, y));
-        } else {
-            buffer.set_stringn(x, y, text, width, style);
-        }
+        buffer.set_stringn(x, y, text, width, style);
     }
     Some(rect)
 }

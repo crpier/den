@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use super::Scope;
+use super::{Scope, diff::Visit};
 use crate::workspace::{Effect, Workspace, panes::OpenIntent};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9,6 +9,7 @@ pub enum CoverageCommand {
     Quickfix,
     Previous,
     Status,
+    ToggleShading,
     Stop,
     Pause,
     Refresh,
@@ -40,7 +41,7 @@ impl Workspace {
                     .into();
                     return None;
                 };
-                self.visit_exploration(path, line)
+                self.visit_exploration(path, Visit::Row(line))
             }
             command => {
                 self.coverage_command(command);
@@ -49,16 +50,17 @@ impl Workspace {
         }
     }
 
-    pub(super) fn visit_exploration(&mut self, path: PathBuf, line: usize) -> Option<Effect> {
+    pub(super) fn visit_exploration(&mut self, path: PathBuf, visit: Visit) -> Option<Effect> {
         if let Some(coverage) = self.active_coverage()
             && let Scope::Diff(spec) = &coverage.scope
         {
             return self.open_coverage_diff(
                 coverage.root.clone(),
                 spec.clone(),
-                Some((path, line)),
+                Some((path, visit)),
             );
         }
+        let line = visit.ordinal();
         if self.diff_viewer(self.active_pane()).is_none()
             && self.document.path() == Some(path.as_path())
         {

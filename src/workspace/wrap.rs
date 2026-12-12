@@ -175,6 +175,7 @@ fn projected_rows<'a>(
     picture_rows: u8,
     wrap_prose: bool,
 ) -> impl Iterator<Item = Row> + 'a {
+    let folded = document.annotation_on_line(line).is_some();
     let (picture, word_wrap, table) =
         document
             .rendered_markdown()
@@ -190,7 +191,7 @@ fn projected_rows<'a>(
     let table_layout = (wrap_prose && table)
         .then(|| table::WrappedLine::new(document, line, width))
         .flatten();
-    let count = picture.map_or(u8::from(!wrap_prose || table), |image| {
+    let count = picture.map_or(u8::from(!wrap_prose || table || folded), |image| {
         1 + if image.picture.is_some() {
             picture_rows
         } else {
@@ -547,6 +548,9 @@ pub(super) fn step(
 }
 
 pub(super) fn caret_cell(document: &Document, view: &DocumentView, row: Row) -> usize {
+    if document.annotation_on_line(row.start.line).is_some() {
+        return 0;
+    }
     if row.table_band.is_some() {
         return column_in_row(document, view.cursor, row);
     }
@@ -574,6 +578,12 @@ pub(super) struct BlockEndpoint {
 
 pub(super) fn at_cell(document: &Document, row: Row, cell: usize) -> Destination {
     let start = document.line_start(row.start.line);
+    if document.annotation_on_line(row.start.line).is_some() {
+        return Destination {
+            text: start,
+            block: None,
+        };
+    }
     if let Some(band) = row.table_band
         && let Some(table) = table::WrappedLine::new(document, row.start.line, row.width)
     {
@@ -621,6 +631,9 @@ fn column_in_row(document: &Document, cursor: usize, row: Row) -> usize {
         && let Some(table) = table::WrappedLine::new(document, row.start.line, row.width)
     {
         return table.position(document, cursor).1;
+    }
+    if document.annotation_on_line(row.start.line).is_some() {
+        return 0;
     }
     let start = document.line_start(row.start.line) + row.start.byte;
     crate::editing::columns::display_width(&document.slice(start..cursor), row.start.column)

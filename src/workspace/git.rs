@@ -210,6 +210,19 @@ struct IndexEntry {
     oid: String,
 }
 
+impl GitState {
+    pub(super) fn cached_changes(
+        &self,
+        id: DocumentId,
+        document: &Document,
+    ) -> Option<&Arc<GitChanges>> {
+        self.cached
+            .iter()
+            .find(|(snapshot, _)| snapshot.id == id && snapshot.matches(document))
+            .map(|(_, changes)| changes)
+    }
+}
+
 impl Workspace {
     pub fn git_snapshot(&self) -> Option<GitSnapshot> {
         let document = &self.document;
@@ -278,11 +291,7 @@ impl Workspace {
 
     fn git_display_changes(&self, id: DocumentId) -> Option<&Arc<GitChanges>> {
         let document = self.document_by_id(id)?;
-        self.git
-            .cached
-            .iter()
-            .find(|(snapshot, _)| snapshot.id == id && snapshot.matches(document))
-            .map(|(_, changes)| changes)
+        self.git.cached_changes(id, document)
     }
 
     pub(crate) fn git_pane_changes(&self, id: DocumentId) -> Option<Arc<GitChanges>> {
@@ -328,29 +337,6 @@ impl Workspace {
         Some((changes, changes.on_line(self.cursor_line())?))
     }
 
-    pub(super) fn git_hunk_object(&self, count: usize) -> Result<Range<usize>, &'static str> {
-        if count != 1 {
-            return Err("Select one Git hunk at a time");
-        }
-        let row = self.cursor_line();
-        let missing = "No added or modified Git hunk lines here";
-        let changes = self.git_changes(self.active_document_id()).ok_or(missing)?;
-        for hunk in &changes.hunks {
-            // The live patch has zero context. A deletion sign is only an
-            // anchor; it never stands for selectable buffer text.
-            let header = changes.patch[hunk.patch.clone()]
-                .split(|&b| b == b'\n')
-                .next();
-            let Some(rows) = header.and_then(added_rows) else {
-                continue;
-            };
-            if rows.contains(&row) {
-                return Ok(self.document.line_start(rows.start)..self.document.line_start(rows.end));
-            }
-        }
-        Err(missing)
-    }
-
     pub(super) fn stage_git_hunk(&mut self) -> Option<Effect> {
         self.stage_git(PatchScope::Hunk)
     }
@@ -360,7 +346,7 @@ impl Workspace {
     }
 
     fn stage_git(&mut self, scope: PatchScope) -> Option<Effect> {
-        if self.saving || self.git.staging.is_some() || self.switching_branch {
+        if self.active_buffer().saving || self.git.staging.is_some() || self.switching_branch {
             self.message = "Wait for the save or Git operation before staging".into();
             return None;
         }
@@ -1083,6 +1069,33 @@ fn push_hunk(bytes: &[u8], patch: Range<usize>, lines: usize, hunks: &mut Vec<Hu
             last_mark,
         });
     }
+}
+
+pub(super) fn git_hunk_object(
+    changes: Option<&GitChanges>,
+    document: &Document,
+    row: usize,
+    count: usize,
+) -> Result<Range<usize>, &'static str> {
+    if count != 1 {
+        return Err("Select one Git hunk at a time");
+    }
+    let missing = "No added or modified Git hunk lines here";
+    let changes = changes.ok_or(missing)?;
+    for hunk in &changes.hunks {
+        // The live patch has zero context. A deletion sign is only an
+        // anchor; it never stands for selectable buffer text.
+        let header = changes.patch[hunk.patch.clone()]
+            .split(|&b| b == b'\n')
+            .next();
+        let Some(rows) = header.and_then(added_rows) else {
+            continue;
+        };
+        if rows.contains(&row) {
+            return Ok(document.line_start(rows.start)..document.line_start(rows.end));
+        }
+    }
+    Err(missing)
 }
 
 #[cfg(test)]

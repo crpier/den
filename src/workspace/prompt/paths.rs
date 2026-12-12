@@ -20,7 +20,7 @@ pub(super) fn argument<'a>(text: &'a str, cwd: Option<&Path>) -> Option<Argument
     let directories_only = match name {
         "project" => true,
         "e" | "edit" | "w" | "write" | "split" | "sp" | "vsplit" | "vs" | "new" | "vnew"
-        | "tabnew" | "tabedit" | "copyfile" => false,
+        | "tabnew" | "tabedit" | "copyfile" | "piattach" => false,
         _ => return None,
     };
     let path = rest.trim_start();
@@ -46,7 +46,6 @@ impl Workspace {
     pub fn next_prompt_path_completion(&mut self) -> Option<PathCompletionRequest> {
         let prompt = self.prompt.as_mut()?;
         if self.modal.prompt_prefix() != ':'
-            || self.prompt_limit.is_some()
             || prompt.editor.modal.mode() != Mode::Insert
             || prompt.visual_origin.is_some()
             || prompt.paths.request.is_some()

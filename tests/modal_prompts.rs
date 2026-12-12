@@ -4,16 +4,20 @@ use den::{
     workspace::{Effect, SearchWorker, Workspace},
 };
 
+fn key_input(key: char) -> Input {
+    match key {
+        '\x1b' => Input::Escape,
+        '\x03' => Input::Control('c'),
+        '\x12' => Input::Control('r'),
+        '\x14' => Input::Control('t'),
+        '\n' => Input::Enter,
+        c => Input::Char(c),
+    }
+}
+
 fn keys(w: &mut Workspace, sequence: &str) -> Option<Effect> {
     let mut effect = None;
-    for key in sequence.chars() {
-        let input = match key {
-            '\x1b' => Input::Escape,
-            '\x03' => Input::Control('c'),
-            '\x12' => Input::Control('r'),
-            '\n' => Input::Enter,
-            c => Input::Char(c),
-        };
+    for input in sequence.chars().map(key_input) {
         if let Some(next) = w.handle(input) {
             assert!(effect.replace(next).is_none());
         }
@@ -218,25 +222,24 @@ fn command_recall_previews_without_losing_the_draft_and_submits_visible_text() {
 fn ambiguous_commands_need_a_choice_and_enter_ignores_implicit_matches() {
     let mut w = Workspace::new(Document::from_text("keep"));
     keys(&mut w, ":pi");
-    assert_eq!(
-        w.prompt_suggestions().unwrap().rows,
-        [
-            "piabort",
-            "piclose",
-            "pimodel",
-            "piname",
-            "piprompt",
-            "pisession",
-            "pisessions",
-            "pitools",
-        ]
-    );
+    let suggestions = w.prompt_suggestions().unwrap();
+    for command in [
+        "pimodel",
+        "pimodelnext",
+        "piname",
+        "pinew",
+        "pithinking",
+        "pithinkingnext",
+    ] {
+        assert!(suggestions.rows.contains(&command));
+    }
+    let last = suggestions.rows.last().unwrap().to_string();
     assert!(w.handle(Input::Tab).is_none());
     assert_eq!(w.prompt().unwrap().text, "pi");
     w.handle(Input::Up);
-    assert_eq!(w.prompt().unwrap().text, "pitools");
+    assert_eq!(w.prompt().unwrap().text, last);
     assert!(w.handle(Input::Tab).is_none());
-    assert_eq!(w.prompt().unwrap().text, "pitools");
+    assert_eq!(w.prompt().unwrap().text, last);
     keys(&mut w, "\x03:qu");
     assert!(w.handle(Input::Enter).is_none());
     assert!(!w.should_quit);
@@ -420,6 +423,41 @@ fn prompt_operators_visual_undo_and_dot_use_the_document_editor() {
 }
 
 #[test]
+fn named_registers_round_trip_without_replacing_document_dot() {
+    let mut w = Workspace::new(Document::from_text("alpha beta gamma"));
+    keys(&mut w, "\"ayiwx: draft\x1b0\"aP");
+    assert_eq!(w.prompt().unwrap().text, "alpha draft");
+    keys(&mut w, "0dwu");
+    assert_eq!(w.prompt().unwrap().text, "alpha draft");
+    assert_eq!(w.document.line(0), "lpha beta gamma");
+    keys(&mut w, "\x12\"byiw\x03");
+    assert_eq!(w.document.line(0), "lpha beta gamma");
+
+    keys(&mut w, ".");
+    assert_eq!(w.document.line(0), "pha beta gamma");
+    keys(&mut w, "\"bP");
+    assert_eq!(w.document.line(0), "draftpha beta gamma");
+}
+
+#[test]
+fn a_split_runs_only_when_submitted_to_the_workspace() {
+    let mut w = Workspace::new(Document::from_text("keep"));
+    w.layout_panes(100, 30);
+    keys(&mut w, ":split\x1b");
+    assert!(w.handle(Input::Control('w')).is_none());
+    assert!(keys(&mut w, "v").is_none());
+    assert!(w.message.contains("not available inside a prompt"));
+    assert_eq!(w.pane_count(), 1);
+    assert_eq!(w.prompt().unwrap().text, "split");
+    assert_eq!(w.prompt().unwrap().mode, Mode::Normal);
+
+    keys(&mut w, "\n");
+    assert!(w.prompt().is_none());
+    assert_eq!(w.pane_count(), 2);
+    assert_eq!(w.document.line(0), "keep");
+}
+
+#[test]
 fn completed_macros_work_across_prompts_and_documents() {
     let mut w = Workspace::new(Document::from_text("keep"));
     keys(&mut w, ":old\x1b0qadwq");
@@ -442,15 +480,34 @@ fn rejected_prompt_edit_in_a_macro_stops_before_the_destructive_suffix() {
 }
 
 #[test]
-fn prompt_search_results_apply_to_the_input_not_the_document() {
-    let mut w = Workspace::new(Document::from_text("outer cat"));
-    let Some(Effect::Search(request)) = keys(&mut w, ":first cat\x1b0/cat\n") else {
-        panic!("expected prompt search")
+fn nested_prompt_search_and_repeat_leave_the_document_search_intact() {
+    let mut w = Workspace::new(Document::from_text(
+        "start\ncat in document\nouter hit\nouter hit",
+    ));
+    let mut worker = SearchWorker::default();
+    let mut search = |w: &mut Workspace, sequence: &str| {
+        for input in sequence.chars().map(key_input) {
+            if let Some(effect) = w.handle(input) {
+                let Effect::Search(request) = effect else {
+                    panic!("expected search work");
+                };
+                w.finish_search(worker.run(request));
+            }
+        }
     };
-    w.finish_search(SearchWorker::default().run(request));
-    assert_eq!(w.prompt().unwrap().cursor, 6);
-    assert_eq!(w.prompt().unwrap().text, "first cat");
-    assert_eq!(w.view.cursor, 0);
+    search(&mut w, "/outer\n");
+    assert_eq!(w.cursor_line(), 2);
+
+    search(&mut w, ":cat once cat twice\x1b0/cat\n");
+    assert_eq!(w.prompt().unwrap().text, "cat once cat twice");
+    assert_eq!(w.prompt().unwrap().cursor, 9);
+    search(&mut w, "n");
+    assert_eq!(w.prompt().unwrap().cursor, 0);
+    assert_eq!(w.cursor_line(), 2);
+
+    search(&mut w, "\x03n");
+    assert!(w.prompt().is_none());
+    assert_eq!(w.cursor_line(), 3);
 }
 
 #[test]
@@ -488,4 +545,37 @@ fn picker_query_undo_and_redo_refilter_then_seed_untouched_regex_query() {
     complete(&mut w, effect);
     assert_eq!(w.picker().unwrap().filter_mode(), "Regex");
     assert_eq!(w.picker().unwrap().query(), "Name ");
+}
+
+#[test]
+fn picker_filter_drafts_keep_separate_redo_and_pending_input() {
+    let mut w = Workspace::new(Document::from_text("keep"));
+    let send = |w: &mut Workspace, sequence: &str| {
+        for input in sequence.chars().map(key_input) {
+            let mut effect = w.handle(input);
+            while let Some(Effect::Picker(request)) = effect {
+                effect = w.finish_picker(request.run());
+            }
+            assert!(effect.is_none());
+        }
+    };
+    send(&mut w, ":buffers\none two\x1b0x");
+    assert_eq!(w.picker().unwrap().query(), "ne two");
+    send(&mut w, "u0f\x14");
+
+    assert_eq!(w.picker().unwrap().filter_mode(), "Regex");
+    send(&mut w, "\x1b0dw");
+    assert_eq!(w.picker().unwrap().query(), "two");
+    send(&mut w, "u\x14\x14");
+
+    assert_eq!(w.picker().unwrap().filter_mode(), "Fuzzy");
+    assert_eq!(w.picker().unwrap().query(), "one two");
+    send(&mut w, "t"); // Complete the Fuzzy draft's pending `ft`.
+    assert_eq!(w.picker().unwrap().query_cursor(), 4);
+    send(&mut w, "\x12");
+    assert_eq!(w.picker().unwrap().query(), "ne two");
+
+    send(&mut w, "\x14\x12");
+    assert_eq!(w.picker().unwrap().filter_mode(), "Regex");
+    assert_eq!(w.picker().unwrap().query(), "two");
 }

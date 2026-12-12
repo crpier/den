@@ -22,13 +22,22 @@ fn theme_overrides_inherit_macchiato_and_reach_the_terminal_renderer() {
       "active_indent_guide": "#99AABB",
       "overlay_background": "#123456",
       "overlay_border": "#89ABCD",
-      "virtual_text": { "error_foreground": "#ABCDEF" }
+      "virtual_text": { "error_foreground": "#ABCDEF" },
+      "exploration": { "unexplored_background": "#445566" }
     }"##,
     )
     .unwrap();
     let theme = Theme::load(&path).unwrap();
     assert_eq!(theme.status_background, Theme::MACCHIATO.status_background);
     assert_eq!(theme.background, ThemeColor::Terminal);
+    assert_eq!(
+        theme.exploration.unexplored_background,
+        ThemeColor::Rgb(0x44, 0x55, 0x66)
+    );
+    assert_eq!(
+        theme.exploration.explored_background,
+        Theme::MACCHIATO.exploration.explored_background
+    );
 
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     let mut w = Workspace::new(Document::from_text("abc\n  def"));

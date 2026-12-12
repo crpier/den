@@ -1,7 +1,7 @@
 //! Terminal programs have buffer identities; input routing is window focus state.
 use super::{DocumentId, Effect, Workspace};
 use crate::editing::{
-    Command, Input, Operator, Placement,
+    Command, Input, Placement,
     panes::{Direction, PaneCommand},
 };
 use std::{
@@ -23,6 +23,16 @@ pub enum TerminalProgram {
     Shell,
     Project(PathBuf),
     LazyGit(PathBuf),
+}
+
+impl TerminalProgram {
+    pub(super) fn buffer_label(&self, id: DocumentId) -> String {
+        match self {
+            Self::Shell => format!("[Shell {id}]"),
+            Self::Project(root) => format!("[Shell {}]", root.display()),
+            Self::LazyGit(root) => format!("[LazyGit {}]", root.display()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -219,12 +229,7 @@ impl Workspace {
     }
 
     pub(crate) fn terminal_label(&self, id: DocumentId) -> Option<String> {
-        let name = match &self.terminals.buffers.get(&id)?.program {
-            TerminalProgram::Shell => format!("Shell {id}"),
-            TerminalProgram::Project(root) => format!("Shell {}", root.display()),
-            TerminalProgram::LazyGit(root) => format!("LazyGit {}", root.display()),
-        };
-        Some(format!("[{name}]"))
+        Some(self.terminals.buffers.get(&id)?.program.buffer_label(id))
     }
 
     pub(super) fn terminal_picker_label(&self, id: DocumentId, visible: bool) -> Option<String> {
@@ -467,120 +472,26 @@ impl Workspace {
         Some(Effect::Terminal { document, keys })
     }
 
-    pub(super) fn route_read_only_command(&mut self, command: &Command) -> bool {
-        let terminal = self.is_terminal_buffer(self.active_document_id());
-        let read_only = self.document.read_only_reason();
-        if !terminal && read_only.is_none() {
-            return true;
-        }
-        use Command::*;
-        match command {
+    pub(super) fn terminal_inspection_insert(&mut self, command: &Command) -> bool {
+        use Command::{CountedInsert, EnterInsert};
+        if matches!(
+            command,
             EnterInsert(
                 Placement::Here | Placement::After | Placement::LineStart | Placement::LineEnd,
-            )
-            | CountedInsert {
-                placement:
-                    Placement::Here | Placement::After | Placement::LineStart | Placement::LineEnd,
-                ..
-            } if terminal => {
-                if !self.replaying_macro() {
-                    self.enter_terminal_input();
-                }
-                false
-            }
-            Counted { command, .. } => self.route_read_only_command(command),
-            Reload {
-                discard_edits: false,
-            } if self.document.web_snapshot_url().is_some() => true,
-            SoftWrap(_) | TodoJump { .. } if !terminal => true,
-            GitJump { .. } => self.document.rendered_markdown().is_some_and(|reader| {
-                matches!(
-                    reader.source,
-                    crate::document::rendered_markdown::Source::Local(_)
-                )
-            }),
-            HeadingJump { .. }
-            | PickMarkdownHeadings
-            | MediaJump { .. }
-            | ToggleMarkdownVideo
-            | Lookup(crate::editing::LookupKind::Hover) => {
-                self.document.rendered_markdown().is_some()
-            }
-            Move(_)
-            | ScrollPage { .. }
-            | ScrollTo { .. }
-            | ToggleVisual(_)
-            | CancelSelection
-            | SwapSelectionEnds
-            | Reselect
-            | SelectObject { .. }
-            | OpenPrompt { .. }
-            | Search { .. }
-            | SearchSelection
-            | SearchWord { .. }
-            | RepeatSearch { .. }
-            | ClearSearchHighlight
-            | TraverseJumps { .. }
-            | NearbyBack
-            | Pane(_)
-            | Quit { .. }
-            | QuitAll { .. }
-            | CloseBuffer { .. }
-            | Message(_)
-            | ShowUsage
-            | ShowMessages
-            | ShowHealth(_)
-            | ShowCwd
-            | RecordMacro(_)
-            | PlayMacro { .. }
-            | RepeatEx
-            | CopyClipboard
-            | RetryCut
-            | ExportCopy(_)
-            | CopyLink
-            | PickDocuments
-            | PickGitFiles { .. }
-            | PickRecentFiles
-            | ResumePicker
-            | PickProjects
-            | PickBookmarks
-            | VisitBookmark(_)
-            | PickFilesystem
-            | PickChangedFiles
-            | PickBranches
-            | PickTodos
-            | PickKeybindings
-            | PickQuickfix
-            | QuickfixJump { .. }
-            | QuickfixEdge { .. }
-            | LiveGrep { .. }
-            | GrepWord
-            | OpenTerminal
-            | HideTerminal
-            | StopTerminal
-            | RestartTerminal
-            | ProjectTerminal
-            | ToggleBottomTerminal
-            | LazyGit
-            | ProjectRoot(_)
-            | AutoProjectRoot
-            | Operate {
-                operator: Operator::Yank | Operator::ClipboardYank,
+            ) | CountedInsert {
+                placement: Placement::Here
+                    | Placement::After
+                    | Placement::LineStart
+                    | Placement::LineEnd,
                 ..
             }
-            | ApplySelection {
-                operator: Operator::Yank | Operator::ClipboardYank,
-                ..
-            } => true,
-            _ => {
-                self.message = if terminal {
-                    "Terminal output is read-only"
-                } else {
-                    read_only.unwrap_or("Buffer is read-only")
-                }
-                .into();
-                false
+        ) {
+            if !self.replaying_macro() {
+                self.enter_terminal_input();
             }
+            true
+        } else {
+            false
         }
     }
 }

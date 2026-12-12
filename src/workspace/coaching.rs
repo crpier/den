@@ -1,8 +1,11 @@
 //! Local shortcut tips from interactive commands, not macro or dot replay.
 use super::{
-    Command, DocumentId, Effect, Input, Mode, Motion, Operator, PaneId, Target, Workspace,
+    Command, DocumentId, Effect, Input, Mode, Motion, Operator, PaneId, PiControl, PiQueueKind,
+    PiRequest, Target, Workspace,
 };
-use crate::editing::panes::{Axis, DiffColumns, GitDiffOptions, PaneCommand, PiCommand};
+use crate::editing::panes::{
+    Axis, DiffColumns, GitDiffOptions, PaneCommand, PiCommand, PiHistoryAction,
+};
 
 use std::time::{Duration, Instant};
 
@@ -37,14 +40,8 @@ impl Workspace {
     }
 
     pub(crate) fn prefix_deadline(&self) -> Option<Instant> {
-        if self.modal.pending_keys().is_empty()
-            || self.picker().is_some()
-            || self.prompt().is_some()
-            || self.history_selection.is_some()
-            || self.active_report().is_some()
-            || self.terminal_input_mode()
-            || self.quickfix_focused()
-        {
+        let input = self.focused_input();
+        if input.pending_keys.is_empty() || !input.owner.uses_window_modal() {
             return None;
         }
         Some(self.coaching.last_key? + PREFIX_PAUSE)
@@ -54,10 +51,11 @@ impl Workspace {
         if self.prefix_deadline().is_none_or(|at| now < at) {
             return Vec::new();
         }
+        let input = self.focused_input();
         super::keybindings::continuations(
             self.buffer_keymap_scope(),
-            self.modal.mode(),
-            self.modal.pending_keys(),
+            input.mode,
+            input.pending_keys,
         )
     }
 
@@ -66,8 +64,17 @@ impl Workspace {
     }
 
     pub(super) fn execute_ex_with_coaching(&mut self, command: Command) -> Option<Effect> {
-        let tip = if self.prompt_limit.is_none()
-            && self.modal.mode() == Mode::Normal
+        use Command::Pane;
+        use PaneCommand::Pi;
+
+        let keep_pi_draft = command == Command::Save && self.document.is_pi_draft();
+        let stash_revision =
+            matches!(command, Pane(Pi(PiCommand::Stash))).then(|| self.document.revision());
+        let compact_without_instructions = matches!(
+            &command,
+            Pane(Pi(PiCommand::Compact(instructions))) if instructions.is_empty()
+        );
+        let tip = if self.modal.mode() == Mode::Normal
             && !self.quickfix_focused()
             && !self.diff_tool_focus()
         {
@@ -78,13 +85,38 @@ impl Workspace {
                 {
                     Some("Tip: Space E opens Explorer here")
                 }
+                Command::Save if keep_pi_draft => {
+                    Some("Tip: Ctrl-s keeps the Pi draft without sending")
+                }
+                Pane(Pi(PiCommand::Queue)) if self.pi_queue_focused() => {
+                    Some("Tip: Space pu returns from the Pi queue to the draft")
+                }
                 command => ex_shortcut(command),
             }
         } else {
             None
         };
         let effect = self.execute(command);
-        if tip.is_some() && self.message.is_empty() && !self.should_quit {
+        // Some Pi commands report progress or confirm a local change. Coach
+        // those successes too, without mistaking a refusal for feedback.
+        if tip.is_some()
+            && !self.should_quit
+            && (self.message.is_empty()
+                || keep_pi_draft
+                || stash_revision.is_some_and(|revision| self.document.revision() != revision)
+                || compact_without_instructions
+                    && self
+                        .pi_queue_rows()
+                        .any(|row| row.kind == PiQueueKind::Compact)
+                || matches!(
+                    &effect,
+                    Some(
+                        Effect::AttachImage(_)
+                            | Effect::PiHistory(_)
+                            | Effect::Pi(PiRequest::Control(PiControl::New))
+                    )
+                ))
+        {
             self.coaching.pending_tip = tip;
         }
         effect
@@ -105,7 +137,7 @@ impl Workspace {
 
     pub(super) fn handle_editing_key(&mut self, input: Input) -> Option<Effect> {
         let left = self.coaching.left.take();
-        let observe = self.prompt_limit.is_none() && self.modal.mode() == Mode::Normal;
+        let observe = self.modal.mode() == Mode::Normal;
         let h = observe && input == Input::Char('h');
         let x = observe && input == Input::Char('x');
         let command = self.editing_command(input)?;
@@ -172,6 +204,7 @@ fn ex_shortcut(command: &Command) -> Option<&'static str> {
         Save => "Tip: Ctrl-s saves the file",
         PickGitFiles { query: "" } => "Tip: sf finds Git files",
         PickDocuments => "Tip: s then Space finds open buffers",
+        PickRegisters => "Tip: s then \" finds local registers",
         ClearSearchHighlight => "Tip: Esc clears search highlights",
         Quit { force: false } => "Tip: Ctrl-w q closes the window or quits",
         Quit { force: true } => "Tip: ZQ closes the window or quits without saving",
@@ -199,10 +232,27 @@ fn ex_shortcut(command: &Command) -> Option<&'static str> {
         })) => "Tip: Space gd opens repository changes",
         Pane(Pi(PiCommand::Open(None))) => "Tip: Space pp starts Pi or focuses its prompt",
         Pane(Pi(PiCommand::Prompt)) => "Tip: Space pi starts editing the Pi draft",
+        Pane(Pi(PiCommand::History(PiHistoryAction::Open))) => {
+            "Tip: Space pB reads saved Pi history"
+        }
+        Pane(Pi(PiCommand::Stash)) => "Tip: Space pz stashes the Pi draft",
+        Pane(Pi(PiCommand::PasteImage)) => "Tip: Space pv attaches a clipboard image",
+        Pane(Pi(PiCommand::ChooseImage)) => "Tip: Space po opens the image attachment prompt",
+        Pane(Pi(PiCommand::Queue)) => "Tip: Space pu focuses the Pi queue",
+        Pane(Pi(PiCommand::Commands)) => "Tip: Space p/ browses Pi actions and resources",
         Pane(Pi(PiCommand::Tools)) => "Tip: Space pt cycles Pi tool display",
+        Pane(Pi(PiCommand::ToggleThinking)) => "Tip: Space pT toggles visible Pi thinking",
+        Pane(Pi(PiCommand::Find)) => "Tip: Space pf finds an exchange in the Pi transcript",
         Pane(Pi(PiCommand::Model)) => "Tip: Space pm chooses the Pi model",
+        Pane(Pi(PiCommand::CycleModel)) => "Tip: Space pM cycles the Pi model",
+        Pane(Pi(PiCommand::Thinking)) => "Tip: Space ph chooses the Pi thinking level",
+        Pane(Pi(PiCommand::CycleThinking)) => "Tip: Space pH cycles the Pi thinking level",
+        Pane(Pi(PiCommand::New)) => "Tip: Space pn starts a fresh Pi session",
         Pane(Pi(PiCommand::Sessions)) => "Tip: Space ps finds saved Pi sessions",
         Pane(Pi(PiCommand::Abort)) => "Tip: Space pa in Normal mode aborts the Pi turn",
+        Pane(Pi(PiCommand::Compact(instructions))) if instructions.is_empty() => {
+            "Tip: Space pC requests compaction after pending work"
+        }
         Pane(Pi(PiCommand::Close)) => "Tip: Space pc closes the Pi session",
         _ => return None,
     })
@@ -211,7 +261,10 @@ fn ex_shortcut(command: &Command) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editing::Modal;
+    use crate::{
+        editing::Modal,
+        workspace::{PiEvent, PiUpdate},
+    };
 
     #[test]
     fn prefix_help_waits_for_a_pause_and_tracks_the_current_chord() {
@@ -234,6 +287,22 @@ mod tests {
         w.handle(Input::Escape);
         assert!(w.prefix_deadline().is_none());
 
+        for c in " p".chars() {
+            w.handle(Input::Char(c));
+        }
+        let rows = w.prefix_suggestions(w.prefix_deadline().unwrap());
+        for key in ["Space pB ", "Space pC "] {
+            assert!(rows.iter().any(|row| row.starts_with(key)), "{rows:?}");
+        }
+        assert!(w.handle(Input::Char('C')).is_none());
+        assert!(w.message.contains("before requesting compaction"));
+        assert!(w.take_shortcut_tip().is_none());
+        w.take_feedback();
+        press(&mut w, "v pC");
+        assert!(matches!(w.modal.mode(), Mode::Visual(_)));
+        assert!(w.message.is_empty());
+        w.handle(Input::Escape);
+
         for (prefix, expected) in [(" ", "Space "), ("2d3i", "diw "), ("gg", "")] {
             for c in prefix.chars() {
                 w.handle(Input::Char(c));
@@ -253,6 +322,140 @@ mod tests {
         w.handle(Input::Char('i'));
         w.handle(Input::Char('s'));
         assert!(w.prefix_deadline().is_none());
+    }
+
+    fn press(w: &mut Workspace, text: &str) -> Option<Effect> {
+        let mut effect = None;
+        for ch in text.chars() {
+            let input = match ch {
+                '\n' => Input::Enter,
+                '\x1b' => Input::Escape,
+                '\x03' => Input::Control('c'),
+                '\x13' => Input::Control('s'),
+                key => Input::Char(key),
+            };
+            if let Some(next) = w.handle(input) {
+                assert!(effect.replace(next).is_none());
+            }
+        }
+        effect
+    }
+
+    fn started_pi() -> (Workspace, u64) {
+        let mut w = Workspace::new(crate::document::Document::from_text("source"));
+        w.layout_panes(100, 30);
+        let Some(Effect::Pi(PiRequest::Open { generation, .. })) = press(&mut w, " pp") else {
+            panic!("expected a Pi open request: {}", w.message);
+        };
+        w.finish_pi(PiUpdate {
+            generation,
+            event: PiEvent::Ready,
+        });
+        (w, generation)
+    }
+
+    #[test]
+    fn pi_draft_colon_tips_preserve_action_feedback_and_skip_refusals() {
+        let (mut w, _) = started_pi();
+        press(&mut w, ":pistash\n");
+        assert!(w.message.contains("empty"));
+        assert_eq!(w.take_shortcut_tip(), None);
+
+        press(&mut w, "\nparked draft\x1b");
+        for (keys, tip) in [
+            ("\x13", None),
+            (
+                ":w\n",
+                Some("Tip: Ctrl-s keeps the Pi draft without sending"),
+            ),
+        ] {
+            assert!(press(&mut w, keys).is_none());
+            assert_eq!(w.take_shortcut_tip(), tip);
+            assert!(w.take_feedback().contains("kept in memory"));
+            assert_eq!(w.document.snapshot().to_string(), "parked draft");
+        }
+        assert!(press(&mut w, ":pistash\n").is_none());
+        assert_eq!(
+            w.take_shortcut_tip(),
+            Some("Tip: Space pz stashes the Pi draft")
+        );
+        assert!(w.take_feedback().contains("Stashed Pi draft"));
+        assert!(w.document.is_empty());
+
+        assert!(press(&mut w, ":piattach\n").is_none());
+        assert_eq!(w.prompt().unwrap().text, "piattach ");
+        assert_eq!(
+            w.take_shortcut_tip(),
+            Some("Tip: Space po opens the image attachment prompt")
+        );
+        press(&mut w, "\x03");
+        assert!(matches!(
+            press(&mut w, ":pipaste\n"),
+            Some(Effect::AttachImage(_))
+        ));
+        assert_eq!(
+            w.take_shortcut_tip(),
+            Some("Tip: Space pv attaches a clipboard image")
+        );
+        assert!(w.take_feedback().contains("Reading image"));
+        assert!(press(&mut w, ":pipaste\n").is_none());
+        assert_eq!(w.take_shortcut_tip(), None);
+        assert!(w.take_feedback().contains("still finishing"));
+    }
+
+    #[test]
+    fn pi_compaction_queue_and_history_are_discoverable_without_dispatching_a_prompt() {
+        let (mut w, generation) = started_pi();
+        w.finish_pi(PiUpdate {
+            generation,
+            event: PiEvent::Busy,
+        });
+        for (keys, tip) in [
+            (":picompact keep context\n", None),
+            (
+                ":picompact\n",
+                Some("Tip: Space pC requests compaction after pending work"),
+            ),
+            (" pC", None),
+        ] {
+            assert!(press(&mut w, keys).is_none());
+            assert_eq!(w.take_shortcut_tip(), tip);
+            assert!(w.take_feedback().contains("after pending work"));
+            assert_eq!(w.pi_queue_count(), 1);
+        }
+        assert!(press(&mut w, ":piqueue\n").is_none());
+        assert!(w.pi_queue_focused());
+        assert_eq!(
+            w.take_shortcut_tip(),
+            Some("Tip: Space pu focuses the Pi queue")
+        );
+        assert!(press(&mut w, ":piqueue\n").is_none());
+        assert!(!w.pi_queue_focused());
+        assert_eq!(
+            w.take_shortcut_tip(),
+            Some("Tip: Space pu returns from the Pi queue to the draft")
+        );
+
+        assert!(press(&mut w, ":pih").is_none());
+        let suggestions = w.prompt_suggestions().unwrap();
+        assert_eq!(suggestions.rows, ["pihistory"]);
+        assert!(suggestions.is_completion(0));
+        assert!(w.handle(Input::Tab).is_none());
+        assert!(w.handle(Input::Enter).is_none());
+        assert!(w.take_feedback().contains("No saved history"));
+        assert_eq!(w.take_shortcut_tip(), None);
+        w.finish_pi(PiUpdate {
+            generation,
+            event: PiEvent::SessionFile("fixture.jsonl".into()),
+        });
+        assert!(matches!(
+            press(&mut w, ":pihistory\n"),
+            Some(Effect::PiHistory(_))
+        ));
+        assert_eq!(
+            w.take_shortcut_tip(),
+            Some("Tip: Space pB reads saved Pi history")
+        );
     }
 
     #[test]
@@ -276,8 +479,23 @@ mod tests {
             ("gitdiffall", &[Char(' '), Char('g'), Char('d')]),
             ("pi", &[Char(' '), Char('p'), Char('p')]),
             ("piprompt", &[Char(' '), Char('p'), Char('i')]),
+            ("piqueue", &[Char(' '), Char('p'), Char('u')]),
+            ("picommands", &[Char(' '), Char('p'), Char('/')]),
             ("pitools", &[Char(' '), Char('p'), Char('t')]),
+            ("pithinkingview", &[Char(' '), Char('p'), Char('T')]),
+            ("pifind", &[Char(' '), Char('p'), Char('f')]),
             ("pimodel", &[Char(' '), Char('p'), Char('m')]),
+            ("pimodelnext", &[Char(' '), Char('p'), Char('M')]),
+            ("pithinking", &[Char(' '), Char('p'), Char('h')]),
+            ("pithinkingnext", &[Char(' '), Char('p'), Char('H')]),
+            ("pinew", &[Char(' '), Char('p'), Char('n')]),
+            ("pihistory", &[Char(' '), Char('p'), Char('B')]),
+            ("pistash", &[Char(' '), Char('p'), Char('z')]),
+            ("piattach", &[Char(' '), Char('p'), Char('o')]),
+            ("pipaste", &[Char(' '), Char('p'), Char('v')]),
+            ("picompact", &[Char(' '), Char('p'), Char('C')]),
+            ("registers", &[Char('s'), Char('"')]),
+            ("reg", &[Char('s'), Char('"')]),
             ("pisessions", &[Char(' '), Char('p'), Char('s')]),
             ("pisession", &[Char(' '), Char('p'), Char('s')]),
             ("piabort", &[Char(' '), Char('p'), Char('a')]),
@@ -288,6 +506,7 @@ mod tests {
             prompt.handle(Char(':'));
             let command = prompt.parse_prompt(text).unwrap();
             assert!(ex_shortcut(&command).is_some(), ":{text}");
+            assert!(crate::editing::usage::EX_NAMES.contains(text), ":{text}");
             let mut normal = Modal::default();
             let (last, prefix) = keys.split_last().unwrap();
             for key in prefix {
@@ -313,6 +532,11 @@ mod tests {
             "term",
             "pi abc123",
             "piname test session",
+            "piattach screenshot.png",
+            "pihistory older",
+            "pihistory newer",
+            "pihistory live",
+            "picompact preserve the tests",
         ] {
             assert_eq!(
                 ex_shortcut(&prompt.parse_prompt(text).unwrap()),

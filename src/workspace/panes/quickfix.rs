@@ -7,6 +7,9 @@ use crate::editing::{
     panes::{Direction, PaneCommand},
 };
 use crate::syntax::{Role, Span};
+use crate::workspace::modal_target::{
+    ClipboardEdit, EditSession, EditorState, ModalTarget, is_read_only_text_command,
+};
 use std::{fmt::Write, mem};
 
 const MAX_HEIGHT: u16 = 10;
@@ -17,11 +20,15 @@ pub(super) struct QuickfixView {
     last_editor: Option<PaneId>,
     focused: bool,
     resume_terminal: bool,
-    buffer: Option<Box<Workspace>>,
+    buffer: Option<Box<ModalTarget>>,
     highlights: Vec<Span>,
 }
 
 impl Panes {
+    pub(in crate::workspace) fn quickfix_target_mut(&mut self) -> Option<&mut ModalTarget> {
+        self.quickfix_view.buffer.as_deref_mut()
+    }
+
     pub(super) fn focused_quickfix_window(&self) -> Option<PaneId> {
         self.quickfix_view
             .window
@@ -59,12 +66,12 @@ impl Workspace {
         self.panes.quickfix.highlighted_row()
     }
 
-    pub(crate) fn quickfix_buffer(&self) -> Option<&Workspace> {
+    pub(crate) fn quickfix_buffer(&self) -> Option<&ModalTarget> {
         self.quickfix_focused().then_some(())?;
         self.panes.quickfix_view.buffer.as_deref()
     }
 
-    pub(crate) fn quickfix_buffer_mut(&mut self) -> Option<&mut Workspace> {
+    pub(crate) fn quickfix_buffer_mut(&mut self) -> Option<&mut ModalTarget> {
         self.panes.quickfix_view.buffer.as_deref_mut()
     }
 
@@ -72,7 +79,7 @@ impl Workspace {
         &mut self,
         width: u16,
         height: u16,
-    ) -> Option<(&Workspace, &[Span])> {
+    ) -> Option<(&ModalTarget, &[Span])> {
         let view = &mut self.panes.quickfix_view;
         let buffer = view.buffer.as_deref_mut()?;
         if let Some(hit) = buffer.view.search_preview_hit(buffer.document.revision())
@@ -90,7 +97,13 @@ impl Workspace {
                 .max(right.saturating_sub(width))
                 .min(left);
         }
-        buffer.layout_panes(width, height);
+        let area = PaneArea {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        buffer.resize(area);
         Some((buffer, &view.highlights))
     }
 
@@ -158,10 +171,7 @@ impl Workspace {
         self.panes.quickfix_view.focused = false;
         self.panes.quickfix_view.resume_terminal = false;
         if let Some(buffer) = self.quickfix_buffer_mut() {
-            buffer.dismiss_search_preview();
-            buffer.cancel_search();
-            buffer.prompt = None;
-            buffer.search_drafts = None;
+            buffer.dismiss_local_search();
             buffer.modal.leave_insert();
             buffer.view.selection = None;
         }
@@ -207,9 +217,9 @@ impl Workspace {
     }
 
     fn rebuild_quickfix_buffer(&mut self, row: usize, keep_search: bool) {
-        if self.panes.quickfix_view.window.is_none() {
+        let Some(window) = self.panes.quickfix_view.window else {
             return;
-        }
+        };
         let mut text = String::new();
         let view = &mut self.panes.quickfix_view;
         view.highlights.clear();
@@ -248,22 +258,23 @@ impl Workspace {
                 text.extend(trimmed[start..].chars().take(512).map(safe_character));
             }
         }
-        let slot = &mut view.buffer;
-        let buffer = slot.get_or_insert_with(|| Box::new(Workspace::new(Document::from_text(""))));
+        let buffer = view
+            .buffer
+            .get_or_insert_with(|| Box::new(ModalTarget::new("", None)));
         buffer.cancel_search();
         buffer.document = Document::from_text(&text);
         let mut old_view = mem::take(&mut buffer.view);
         if keep_search {
             buffer.view.keep_search_query_from(&mut old_view);
-        } else {
-            buffer.accepted_search = Default::default();
         }
         buffer.view.cursor = buffer
             .document
             .line_start(row.min(buffer.document.line_count() - 1));
         buffer.modal = Default::default();
+        buffer.state = EditorState::for_generated_text();
         buffer.prompt = None;
-        buffer.search_drafts = None;
+        buffer.window.pane = window;
+        buffer.window.document = buffer.window.document.wrapping_add(1);
     }
 
     pub(in crate::workspace) fn quickfix_entry_removed(&mut self, index: usize) {
@@ -271,7 +282,7 @@ impl Workspace {
             self.close_quickfix_window();
             return;
         }
-        if let Some(buffer) = self.panes.quickfix_view.buffer.as_ref() {
+        if let Some(buffer) = self.panes.quickfix_view.buffer.as_deref() {
             let row = buffer.cursor_line();
             self.rebuild_quickfix_buffer(row - usize::from(row > index), true);
         }
@@ -317,86 +328,41 @@ impl Workspace {
         if self.quickfix_buffer_mut().is_some_and(|buffer| {
             !pending_search
                 && buffer.prompt.as_mut().is_some_and(|prompt| {
-                    prompt.editor.prompt.is_none()
-                        && prompt.editor.modal.take_keymap_request(&input)
+                    prompt.input.editor.prompt.is_none()
+                        && prompt.input.editor.modal.take_keymap_request(&input)
                 })
         }) {
             use crate::workspace::keybindings::{Context, Scope};
             self.start_keymaps(Scope::new(Context::Search));
             return None;
         }
-        // Move the registers rather than copying text. Never let arbitrary
-        // workspace commands run in the generated buffer's editing context.
-        let mut buffer = self.panes.quickfix_view.buffer.take()?;
-        mem::swap(&mut buffer.registers, &mut self.registers);
+        let buffer = self.panes.quickfix_target_mut()?;
         buffer.message.clear();
-        let effect = if buffer.discard_rejected_insert_input(&input) {
-            None
-        } else if buffer.prompt.is_some() || pending_search {
-            buffer.handle(input)
-        } else {
-            if !matches!(input, Input::Char('n' | 'N' | '0'..='9')) {
-                buffer.cancel_search();
-            }
-            match buffer.editing_command(input) {
-                Some(Command::Pane(PaneCommand::SwitchTab { backward, count })) => {
-                    mem::swap(&mut buffer.registers, &mut self.registers);
-                    self.panes.quickfix_view.buffer = Some(buffer);
-                    self.switch_tab(backward, count);
-                    return None;
-                }
-                Some(Command::RepeatEx) => {
-                    mem::swap(&mut buffer.registers, &mut self.registers);
-                    self.panes.quickfix_view.buffer = Some(buffer);
-                    return self.execute(Command::RepeatEx);
-                }
-                Some(command) => self.quickfix_buffer_command(&mut buffer, command),
-                None => None,
-            }
-        };
-        mem::swap(&mut buffer.registers, &mut self.registers);
-        if let Some(text) = buffer.oversized_copy.take() {
-            self.oversized_copy = Some(text);
-        }
-        let effect = match effect {
-            Some(Effect::Clipboard { copy: Some(text) }) => {
-                use crate::workspace::ClipboardRequest;
-                let pending = buffer.clipboard_request.take();
-                let effect = self.copy_to_clipboard(text);
-                if effect.is_some()
-                    && let Some(ClipboardRequest::Yank(yank)) = pending
-                {
-                    self.clipboard_request = Some(ClipboardRequest::QuickfixYank(yank));
-                }
-                effect
-            }
-            Some(effect @ Effect::Search(_)) => Some(effect),
-            _ => None,
-        };
-        if let Some(new) = self.panes.quickfix_view.buffer.as_mut() {
-            // dd rebuilt the text from the authoritative list while the old
-            // editing context was temporarily borrowed out.
-            mem::swap(&mut new.prompt_histories, &mut buffer.prompt_histories);
-            mem::swap(&mut new.accepted_search, &mut buffer.accepted_search);
-            new.view.keep_search_query_from(&mut buffer.view);
-        } else if self.panes.quickfix_view.window.is_some() {
-            if !self.quickfix_focused() {
-                buffer.modal.leave_insert();
-                buffer.view.selection = None;
-            }
-            self.panes.quickfix_view.buffer = Some(buffer);
-        }
-        if let Some(buffer) = self.quickfix_buffer()
-            && !buffer.message.is_empty()
+        let mut session = EditSession::new(
+            &mut self.registers,
+            &mut self.macro_slots,
+            &mut self.usage.delta,
+        );
+        if buffer.discard_rejected_insert_input(&input)
+            || buffer.handle_pending_search(&input, &mut session)
         {
-            self.message = buffer.message.clone();
+            return None;
         }
-        effect
+        if buffer.prompt.is_some() {
+            let effect = buffer.handle_search_prompt(input, &mut session);
+            self.message.clone_from(&buffer.message);
+            return effect;
+        }
+        if !matches!(input, Input::Char('n' | 'N' | '0'..='9')) {
+            buffer.cancel_search();
+        }
+        let command = buffer.editing_command(input, &mut session)?;
+        self.quickfix_buffer_command(command)
     }
 
     fn visit_quickfix_buffer_row(&mut self) -> Option<Effect> {
         let view = &self.panes.quickfix_view;
-        let buffer = view.buffer.as_ref()?;
+        let buffer = view.buffer.as_deref()?;
         if !self.quickfix_rows_visible(buffer) {
             self.message = "Resize to see Quickfix rows".into();
             return None;
@@ -418,7 +384,7 @@ impl Workspace {
         None
     }
 
-    fn quickfix_rows_visible(&self, buffer: &Workspace) -> bool {
+    fn quickfix_rows_visible(&self, buffer: &ModalTarget) -> bool {
         let Some(window) = self.panes.quickfix_view.window else {
             return false;
         };
@@ -429,13 +395,11 @@ impl Workspace {
         })
     }
 
-    fn quickfix_buffer_command(
-        &mut self,
-        buffer: &mut Workspace,
-        command: Command,
-    ) -> Option<Effect> {
+    fn quickfix_buffer_command(&mut self, command: Command) -> Option<Effect> {
         use Command::*;
         match command {
+            Pane(PaneCommand::SwitchTab { backward, count }) => self.switch_tab(backward, count),
+            RepeatEx => return self.execute(RepeatEx),
             Quit { .. } | Pane(PaneCommand::Close) => self.close_quickfix_window(),
             Pane(
                 PaneCommand::Focus(Direction::Up, _)
@@ -453,45 +417,17 @@ impl Workspace {
                 count: 1,
                 register: None,
             } => {
+                let buffer = self.quickfix_buffer()?;
                 if !self.quickfix_rows_visible(buffer) {
                     self.message = "Resize to see Quickfix rows".into();
                     return None;
                 }
                 let row = buffer.cursor_line();
                 self.remove_quickfix_entry(row);
-                self.rebuild_quickfix_buffer(row, true);
             }
-            Move(_)
-            | ScrollPage { .. }
-            | ScrollTo { .. }
-            | ToggleVisual(_)
-            | CancelSelection
-            | SwapSelectionEnds
-            | Reselect
-            | SelectObject { .. }
-            | OpenPrompt {
-                prefix: '/' | '?', ..
-            }
-            | Search { .. }
-            | SearchWord { .. }
-            | SearchSelection
-            | RepeatSearch { .. }
-            | ClearSearchHighlight
-            | Message(_)
-            | CopyClipboard
-            | Operate {
-                operator: Operator::Yank | Operator::ClipboardYank,
-                ..
-            }
-            | ApplySelection {
-                operator: Operator::Yank | Operator::ClipboardYank,
-                ..
-            } => {
-                return buffer.execute(command);
-            }
-            Counted { count, command }
-                if matches!(
-                    &*command,
+            Counted { command, .. }
+                if !matches!(
+                    *command,
                     Move(_)
                         | ScrollPage { .. }
                         | ScrollTo { .. }
@@ -499,16 +435,35 @@ impl Workspace {
                         | SelectObject { .. }
                 ) =>
             {
-                return buffer.execute(Counted { count, command });
+                self.message = "Quickfix text is read-only".into();
+            }
+            command if is_read_only_text_command(&command) => {
+                return self.execute_quickfix_text(command);
             }
             PickQuickfix | QuickfixJump { .. } | QuickfixEdge { .. } => {}
             command if command.enters_insert() => {
-                buffer.modal.reject_insert_body();
+                self.panes.quickfix_target_mut()?.modal.reject_insert_body();
                 self.message = "Quickfix text is read-only (Esc to return)".into();
             }
             _ => self.message = "Quickfix text is read-only".into(),
         }
         None
+    }
+    fn execute_quickfix_text(&mut self, command: Command) -> Option<Effect> {
+        let buffer = self.panes.quickfix_target_mut()?;
+        let mut session = EditSession {
+            registers: &mut self.registers,
+            macros: &mut self.macro_slots,
+            usage: &mut self.usage.delta,
+            clipboard: Some(ClipboardEdit {
+                request: &mut self.clipboard_request,
+                oversized: &mut self.oversized_copy,
+                last_cut: &mut self.last_cut,
+            }),
+        };
+        let effect = buffer.execute(command, &mut session);
+        self.message.clone_from(&buffer.message);
+        effect
     }
 }
 

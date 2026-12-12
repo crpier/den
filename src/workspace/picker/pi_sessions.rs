@@ -1,7 +1,8 @@
 //! Bounded, read-only discovery of Pi's native JSONL sessions.
 use std::{
+    collections::HashMap,
     env, fs,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -18,21 +19,90 @@ const MAX_ENTRIES: usize = 8192;
 const MAX_SESSIONS: usize = 256;
 const SAMPLE_BYTES: usize = 64 * 1024;
 
-pub(super) fn list(working: &Path, cancel: &AtomicBool) -> io::Result<Arc<[Candidate]>> {
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let agent = env::var_os("PI_CODING_AGENT_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from);
-    let sessions = env::var_os("PI_CODING_AGENT_SESSION_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from);
-    let root = session_root(
-        working,
-        home.as_deref(),
-        agent.as_deref(),
-        sessions.as_deref(),
-    )?;
-    collect(&root, home.as_deref(), cancel)
+pub(super) const SEPARATOR: &str = "  ·  ";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    Current,
+    All,
+}
+
+#[derive(Clone)]
+pub(super) struct Listing {
+    working: PathBuf,
+    attached: Option<PathBuf>,
+    pub(super) scope: Scope,
+}
+
+impl Listing {
+    pub(super) fn new(working: PathBuf, attached: Option<&Path>) -> Self {
+        Self {
+            working,
+            attached: attached.map(Path::to_owned),
+            scope: Scope::Current,
+        }
+    }
+
+    pub(super) fn list(&self, cancel: &AtomicBool) -> io::Result<Arc<[Candidate]>> {
+        let home = env::var_os("HOME").map(PathBuf::from);
+        let agent = env::var_os("PI_CODING_AGENT_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
+        let sessions = env::var_os("PI_CODING_AGENT_SESSION_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
+        let root = session_root(
+            &self.working,
+            home.as_deref(),
+            agent.as_deref(),
+            sessions.as_deref(),
+        )?;
+        collect(self, &root, home.as_deref(), cancel)
+    }
+}
+
+struct CandidateScope {
+    current: PathBuf,
+    scope: Scope,
+    attached: Option<PathBuf>,
+    matches: HashMap<PathBuf, bool>,
+}
+
+impl CandidateScope {
+    fn new(listing: &Listing) -> Self {
+        Self {
+            current: checkout_or_directory(&listing.working),
+            scope: listing.scope,
+            attached: listing.attached.as_deref().map(canonical_or_original),
+            matches: HashMap::new(),
+        }
+    }
+
+    fn matches_current(&mut self, working: &Path) -> bool {
+        if let Some(&matches) = self.matches.get(working) {
+            return matches;
+        }
+        let matches = checkout_or_directory(working) == self.current;
+        self.matches.insert(working.to_owned(), matches);
+        matches
+    }
+
+    fn is_attached(&self, path: &Path) -> bool {
+        self.attached.as_deref().is_some_and(|attached| {
+            attached == path
+                || attached.file_name() == path.file_name()
+                    && attached == canonical_or_original(path)
+        })
+    }
+}
+
+fn canonical_or_original(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
+fn checkout_or_directory(directory: &Path) -> PathBuf {
+    let directory = canonical_or_original(directory);
+    crate::project_path::checkout(&directory).unwrap_or(directory)
 }
 
 fn session_root(
@@ -93,7 +163,12 @@ fn configured_directory(path: &Path) -> io::Result<Option<PathBuf>> {
         .map(PathBuf::from))
 }
 
-fn collect(root: &Path, home: Option<&Path>, cancel: &AtomicBool) -> io::Result<Arc<[Candidate]>> {
+fn collect(
+    listing: &Listing,
+    root: &Path,
+    home: Option<&Path>,
+    cancel: &AtomicBool,
+) -> io::Result<Arc<[Candidate]>> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Arc::new([])),
@@ -152,11 +227,15 @@ fn collect(root: &Path, home: Option<&Path>, cancel: &AtomicBool) -> io::Result<
     }
     files.sort_unstable_by(|a, b| b.cmp(a));
     let mut candidates = Vec::new();
+    let mut scope = CandidateScope::new(listing);
     let now = SystemTime::now();
-    for (_, path) in files.into_iter().take(MAX_SESSIONS) {
+    for (_, path) in files {
         check()?;
-        if let Ok(Some(candidate)) = session_candidate(path, home, now) {
+        if let Ok(Some(candidate)) = session_candidate(path, home, now, &mut scope) {
             candidates.push(candidate);
+            if candidates.len() == MAX_SESSIONS {
+                break;
+            }
         }
     }
     Ok(candidates.into())
@@ -166,15 +245,16 @@ fn session_candidate(
     path: PathBuf,
     home: Option<&Path>,
     now: SystemTime,
+    scope: &mut CandidateScope,
 ) -> io::Result<Option<Candidate>> {
-    let mut file = crate::state_file::open_regular(fs::OpenOptions::new().read(true), &path)?;
+    let file = crate::state_file::open_regular(fs::OpenOptions::new().read(true), &path)?;
     let length = file.metadata()?.len();
-    let mut start = Vec::new();
-    (&mut file)
-        .take(SAMPLE_BYTES as u64)
-        .read_to_end(&mut start)?;
-    let mut entries = complete_lines(&start);
-    let Some(header) = entries.next().and_then(parse) else {
+    let mut file = BufReader::new(file).take(SAMPLE_BYTES as u64);
+    // Use the header's cwd, not the storage folder: direct sessionDir overrides
+    // and checkout names that encode to the same folder can share storage.
+    let mut header_bytes = Vec::new();
+    file.read_until(b'\n', &mut header_bytes)?;
+    let Some(header) = complete_lines(&header_bytes).next().and_then(parse) else {
         return Ok(None);
     };
     let Some(working) = header["cwd"]
@@ -187,10 +267,16 @@ fn session_candidate(
     if header["type"] != "session" || header["id"].as_str().is_none_or(str::is_empty) {
         return Ok(None);
     }
+    let outside_scope = !scope.matches_current(working);
+    if outside_scope && scope.scope == Scope::Current {
+        return Ok(None);
+    }
+    let mut start = Vec::new();
+    file.read_to_end(&mut start)?;
     let mut name = None;
     let mut prompt = None;
     let mut last_message = None;
-    for entry in entries.filter_map(parse) {
+    for entry in complete_lines(&start).filter_map(parse) {
         note_message(&entry, &mut last_message);
         if let Some(title) = session_name(&entry) {
             name = Some(title);
@@ -208,6 +294,7 @@ fn session_candidate(
     }
     if length > SAMPLE_BYTES as u64 {
         let offset = length - SAMPLE_BYTES as u64;
+        let mut file = file.into_inner();
         file.seek(SeekFrom::Start(offset - 1))?;
         let mut tail = Vec::new();
         file.take(SAMPLE_BYTES as u64 + 1).read_to_end(&mut tail)?;
@@ -222,7 +309,7 @@ fn session_candidate(
             }
         }
     }
-    let named_title_bytes = name.as_ref().map(String::len);
+    let named = name.is_some();
     let mut opening_prompt = prompt;
     let title = name.or_else(|| opening_prompt.take()).unwrap_or_else(|| {
         compact(
@@ -235,10 +322,13 @@ fn session_candidate(
     let cwd = crate::project_path::display(working, None, home);
     let cwd = compact(&cwd).unwrap_or_default();
     Ok(Some(Candidate {
-        label: format!("{title}  ·  {cwd}"),
+        label: format!("{title}{SEPARATOR}{cwd}"),
         target: Target::PiSession {
+            attached: scope.is_attached(&path),
             path,
-            named_title_bytes,
+            title_bytes: title.len(),
+            named,
+            outside_scope,
             last_message_age: last_message.map(|timestamp| age(timestamp, now)),
             opening_prompt,
         },
@@ -300,7 +390,54 @@ fn compact(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Output, PickerRequest, PickerResponse, Work};
     use super::*;
+    use crate::{
+        editing::Input,
+        workspace::{Effect, PiRequest, Workspace},
+    };
+    use serde_json::json;
+
+    fn write_session(path: &Path, working: &Path, name: &str, prompt: &str) {
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        let header = json!({"type": "session", "id": id, "cwd": working});
+        let message = json!({"type": "message", "message": {
+            "role": "user", "content": prompt, "timestamp": 0
+        }});
+        let info = json!({"type": "session_info", "name": name});
+        fs::write(path, format!("{header}\n{message}\n{info}\n")).unwrap();
+    }
+
+    fn picker_request(effect: Option<Effect>) -> PickerRequest {
+        let Some(Effect::Picker(request)) = effect else {
+            panic!("expected a picker worker");
+        };
+        request
+    }
+
+    fn finish_listing(workspace: &mut Workspace, effect: Option<Effect>, storage: &Path) {
+        // Use the real listing and filter workers against only our fixture storage.
+        let request = picker_request(effect);
+        let Work::PiSessions(listing) = request.work else {
+            panic!("expected Pi session discovery");
+        };
+        let result = collect(&listing, storage, None, &request.token)
+            .map(Output::Candidates)
+            .map_err(|error| error.to_string());
+        let filter = picker_request(workspace.finish_picker(PickerResponse {
+            token: request.token,
+            result,
+            restored: None,
+        }));
+        assert!(workspace.finish_picker(filter.run()).is_none());
+    }
+
+    fn open_picker(workspace: &mut Workspace) -> Option<Effect> {
+        for c in ":pisessions".chars() {
+            assert!(workspace.handle(Input::Char(c)).is_none());
+        }
+        workspace.handle(Input::Enter)
+    }
 
     #[test]
     fn age_comes_from_the_last_conversation_message_not_a_rename_or_tool_result() {
@@ -313,15 +450,18 @@ mod tests {
             "{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"timestamp\":580000}}\n",
             "{\"type\":\"session_info\",\"name\":\"Named session\"}\n"
         )).unwrap();
+        let mut scope = CandidateScope::new(&Listing::new("/project".into(), None));
         let session = session_candidate(
             path,
             None,
             SystemTime::UNIX_EPOCH + Duration::from_secs(600),
+            &mut scope,
         )
         .unwrap()
         .unwrap();
         let Target::PiSession {
-            named_title_bytes,
+            title_bytes,
+            named,
             last_message_age,
             opening_prompt,
             ..
@@ -329,7 +469,8 @@ mod tests {
         else {
             panic!("expected a session row");
         };
-        assert_eq!(named_title_bytes, Some("Named session".len()));
+        assert!(named);
+        assert_eq!(title_bytes, "Named session".len());
         assert_eq!(last_message_age.as_deref(), Some("8m"));
         assert_eq!(opening_prompt.as_deref(), Some("Original prompt"));
     }
@@ -377,13 +518,198 @@ mod tests {
         fs::write(root.join("malformed.jsonl"), "not Pi\n").unwrap();
         fs::write(folder.join("too-deep/ignored.jsonl"), header).unwrap();
         symlink(&latest, root.join("alias.jsonl")).unwrap();
-        let rows = collect(root, Some(Path::new("/home/user")), &AtomicBool::new(false)).unwrap();
+        let listing = Listing::new("/home/user/my project".into(), None);
+        let rows = collect(
+            &listing,
+            root,
+            Some(Path::new("/home/user")),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].label, "Renamed conversation  ·  ~/my project");
         assert!(
-            matches!(&rows[0].target, Target::PiSession { path, named_title_bytes: Some(20), last_message_age: None, .. } if path == &latest)
+            matches!(&rows[0].target, Target::PiSession { path, named: true, title_bytes: 20, last_message_age: None, .. } if path == &latest)
         );
         assert_eq!(rows[1].label, "First question  ·  ~/my project");
-        assert!(collect(root, None, &AtomicBool::new(true)).is_err());
+        assert!(collect(&listing, root, None, &AtomicBool::new(true)).is_err());
+    }
+
+    #[test]
+    fn current_checkout_includes_subdirectories_before_limiting_recent_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let working = tmp.path().join("project");
+        let nested = working.join("src");
+        let sibling = tmp.path().join("project-worktree");
+        let storage = tmp.path().join("storage");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(working.join(".git")).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::write(
+            sibling.join(".git"),
+            "gitdir: ../project/.git/worktrees/other\n",
+        )
+        .unwrap();
+        fs::create_dir(&storage).unwrap();
+        let local = storage.join("old.jsonl");
+        let alias = tmp.path().join("project-alias");
+        std::os::unix::fs::symlink(&working, &alias).unwrap();
+        write_session(
+            &local,
+            &alias.join("src"),
+            "Old local conversation",
+            "local",
+        );
+        fs::File::open(&local)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        for i in 0..MAX_SESSIONS {
+            write_session(
+                &storage.join(format!("new{i}.jsonl")),
+                &sibling,
+                "New",
+                "elsewhere",
+            );
+        }
+        let attached = local.canonicalize().unwrap();
+        let mut listing = Listing::new(working, Some(&attached));
+        let cancel = AtomicBool::new(false);
+        let rows = collect(&listing, &storage, None, &cancel).unwrap();
+        assert!(matches!(
+            &*rows,
+            [Candidate {
+                target: Target::PiSession { path, attached: true, outside_scope: false, .. }, ..
+            }] if *path == local
+        ));
+
+        listing.scope = Scope::All;
+        let rows = collect(&listing, &storage, None, &cancel).unwrap();
+        assert_eq!(rows.len(), MAX_SESSIONS);
+        assert!(rows.iter().all(|row| matches!(
+            row.target,
+            Target::PiSession {
+                attached: false,
+                outside_scope: true,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn outside_git_scope_uses_the_working_directory_not_its_descendants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let working = tmp.path().join("today");
+        let nested = working.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        write_session(&tmp.path().join("here.jsonl"), &working, "Here", "here");
+        write_session(
+            &tmp.path().join("nested.jsonl"),
+            &nested,
+            "Nested",
+            "nested",
+        );
+        let listing = Listing::new(working, None);
+        let rows = collect(&listing, tmp.path(), None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].label.starts_with("Here"));
+    }
+
+    #[test]
+    fn changing_pi_session_scope_preserves_the_filter_and_cancels_stale_acceptance() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let checkout = tmp.path().join("primary");
+        let other_checkout = tmp.path().join("another-worktree");
+        let storage = tmp.path().join("storage");
+        fs::create_dir_all(checkout.join(".git")).unwrap();
+        fs::create_dir_all(other_checkout.join(".git")).unwrap();
+        fs::create_dir(&storage).unwrap();
+        let other = storage.join("other.jsonl");
+        let origin = checkout.join("origin.txt");
+        fs::write(&origin, "original pane\n").unwrap();
+        write_session(
+            &storage.join("local.jsonl"),
+            &checkout,
+            "Local",
+            "local details",
+        );
+        write_session(
+            &other,
+            &other_checkout,
+            "Named elsewhere",
+            "matching prompt",
+        );
+
+        let mut workspace = Workspace::open(&origin).unwrap();
+        workspace.layout_panes(100, 25);
+        workspace.set_project_root(Some(checkout));
+        let pin = workspace.pinned_project().unwrap().to_owned();
+        let initial = open_picker(&mut workspace);
+        finish_listing(&mut workspace, initial, &storage);
+        let picker = workspace.picker().unwrap();
+        assert_eq!(picker.heading(), "Pi sessions · Current");
+        assert_eq!(picker.source_controls(18), "Ctrl-f all");
+        assert!(picker.label(0).unwrap().starts_with("Local"));
+        assert_eq!(picker.len(), 1);
+
+        let filter = picker_request(workspace.handle(Input::Paste("matching prompt".into())));
+        let token = filter.token.clone();
+        let stale = filter.run();
+        assert!(workspace.handle(Input::Enter).is_none());
+        assert!(workspace.picker().unwrap().acceptance.is_some());
+        let broaden = workspace.handle(Input::Control('f'));
+        assert!(token.load(Ordering::Relaxed));
+        assert!(workspace.finish_picker(stale).is_none());
+        finish_listing(&mut workspace, broaden, &storage);
+
+        let picker = workspace.picker().unwrap();
+        assert_eq!(picker.heading(), "Pi sessions · All");
+        assert_eq!(picker.source_controls(18), "Ctrl-f current");
+        assert_eq!(picker.query(), "matching prompt");
+        assert_eq!(picker.query_cursor(), "matching prompt".len());
+        assert!(picker.acceptance.is_none());
+        assert_eq!(picker.len(), 1);
+        assert!(picker.label(0).unwrap().starts_with("Named elsewhere"));
+
+        let mut narrow = Terminal::new(TestBackend::new(22, 10)).unwrap();
+        narrow
+            .draw(|frame| crate::terminal_ui::render(frame, &mut workspace))
+            .unwrap();
+        assert!(narrow.backend().buffer().content().iter().any(|cell| {
+            cell.symbol() == "!" && cell.fg == crate::theme::Theme::MACCHIATO.syntax.literal.into()
+        }));
+
+        assert!(workspace.handle(Input::Escape).is_none());
+        let local = workspace.handle(Input::Control('f'));
+        finish_listing(&mut workspace, local, &storage);
+        let picker = workspace.picker().unwrap();
+        assert_eq!(picker.query(), "matching prompt");
+        assert_eq!(picker.query_view().mode, super::super::Mode::Normal);
+        assert!(picker.is_empty());
+        assert!(workspace.handle(Input::Escape).is_none());
+        assert!(workspace.picker().is_none());
+        assert_eq!(
+            workspace.document.path(),
+            Some(origin.canonicalize().unwrap().as_path())
+        );
+
+        let initial = open_picker(&mut workspace);
+        finish_listing(&mut workspace, initial, &storage);
+        let broaden = workspace.handle(Input::Control('f'));
+        finish_listing(&mut workspace, broaden, &storage);
+        let query = picker_request(workspace.handle(Input::Paste("another-worktree".into())));
+        assert!(workspace.finish_picker(query.run()).is_none());
+        workspace.layout_panes(100, 25);
+        let Some(Effect::Pi(PiRequest::Open {
+            session: Some(session),
+            ..
+        })) = workspace.handle(Input::Enter)
+        else {
+            panic!("expected to resume a saved session by path");
+        };
+        assert_eq!(Path::new(&session), other);
+        assert_eq!(workspace.pinned_project(), Some(pin.as_path()));
     }
 }

@@ -161,7 +161,7 @@ impl Workspace {
     }
 
     fn can_reset_git_hunks(&mut self) -> bool {
-        if self.git.staging.is_some() || self.saving || self.switching_branch {
+        if self.git.staging.is_some() || self.active_buffer().saving || self.switching_branch {
             self.message = "Wait for the save or Git operation before resetting hunks".into();
             return false;
         }
@@ -195,6 +195,11 @@ impl Workspace {
             return None;
         }
         self.cancel_git_read();
+        use crate::workspace::InputOwner;
+        let owner = self.input_owner();
+        if !owner.uses_window_modal() && owner != InputOwner::Preview {
+            return None;
+        }
         match result {
             Ok(Output::Link(url)) => return self.copy_to_clipboard(url),
             Ok(Output::Blame(text)) => self.show_preview(PreviewContent::Blame(text)),
@@ -210,7 +215,7 @@ impl Workspace {
             }
             Ok(Output::Reset(range, text, scope)) => {
                 let snapshot = self.document.snapshot();
-                if !self.can_reset_git_hunks() {
+                if owner != InputOwner::Editor || !self.can_reset_git_hunks() {
                     return None;
                 }
                 if !snapshot.is_grapheme_boundary(range.start)

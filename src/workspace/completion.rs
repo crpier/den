@@ -1,14 +1,16 @@
 //! Insert-mode completion sessions, ranking, and guarded reuse of server edits.
 use super::{Document, DocumentId, PaneId, Workspace};
 use crate::{
-    document::{Edit, Transaction},
+    document::Edit,
     editing::{CallTemplate, Command, Input, Mode},
     lsp::{CompletionRequest, CompletionResponse, Source, StartupRetry},
 };
 use std::{collections::BTreeSet, path::PathBuf};
 
 mod paths;
+mod pi_commands;
 pub use paths::PathCompletionRequest;
+pub(super) use paths::inserted_path;
 
 const SCAN_BYTES: usize = 64 * 1024;
 const MAX_WORD: usize = 96;
@@ -38,6 +40,12 @@ impl Request {
     }
 }
 
+struct PathSession {
+    directory: PathBuf,
+    context: paths::Context,
+    pi_generation: Option<u64>,
+}
+
 pub(super) struct Completion {
     opening: Opening,
     document: DocumentId,
@@ -50,13 +58,14 @@ pub(super) struct Completion {
     server: Vec<Candidate>,
     server_matches: Vec<usize>,
     request: Request,
-    path: Option<PathBuf>,
+    path: Option<PathSession>,
+    slash: Option<pi_commands::Session>,
     selected: usize,
     explicitly_selected: bool,
     docs_offset: Option<usize>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Text,
     Word,
@@ -79,6 +88,7 @@ pub(crate) enum Kind {
     Struct,
     Operator,
     TypeParameter,
+    Pi(super::PiCommandKind),
 }
 
 #[derive(Clone)]
@@ -243,6 +253,12 @@ impl Completion {
         })
     }
 
+    fn selected_pi_action(&self) -> Option<(u64, &str)> {
+        let slash = self.slash?;
+        let item = &self.server[*self.server_matches.get(self.selected)?];
+        (item.kind == Kind::Pi(super::PiCommandKind::Action)).then_some((slash.epoch, &item.label))
+    }
+
     fn len(&self) -> usize {
         if self.server_matches.is_empty() {
             self.matches.len()
@@ -301,7 +317,8 @@ impl Workspace {
         start: usize,
         query: &str,
         opening: Opening,
-        path: Option<PathBuf>,
+        path: Option<PathSession>,
+        slash: Option<pi_commands::Session>,
     ) -> &mut Completion {
         let cursor = self.view.cursor;
         let mut state = Completion {
@@ -311,7 +328,7 @@ impl Workspace {
             revision: self.document.revision(),
             cursor,
             start,
-            words: if path.is_none() {
+            words: if path.is_none() && slash.is_none() {
                 words(&self.document, start, cursor)
             } else {
                 Vec::new()
@@ -321,6 +338,7 @@ impl Workspace {
             server_matches: Vec::new(),
             request: Request::Idle,
             path,
+            slash,
             selected: 0,
             explicitly_selected: false,
             docs_offset: None,
@@ -331,11 +349,32 @@ impl Workspace {
 
     fn completion_is_current(&self, state: &Completion) -> bool {
         self.modal.mode() == Mode::Insert
-            && self.block_insert.is_none()
+            && self.edit_state.block_insert.is_none()
             && state.document == self.active_document_id()
             && state.pane == self.active_pane()
             && state.revision == self.document.revision()
             && state.cursor == self.view.cursor
+            && state.path.as_ref().is_none_or(|path| {
+                self.input_owner() == super::InputOwner::Editor
+                    && path.pi_generation == self.path_completion_pi_generation()
+            })
+            && state.slash.is_none_or(|slash| {
+                self.input_owner() == super::InputOwner::Editor
+                    && Some(slash.epoch) == self.pi_command_epoch()
+            })
+    }
+
+    fn path_completion_pi_generation(&self) -> Option<u64> {
+        if self.document.is_pi_draft() {
+            self.attached_pi_directory()
+                .map(|(generation, _)| generation)
+        } else {
+            None
+        }
+    }
+
+    fn path_completion_prefix(&self) -> Option<paths::Prefix> {
+        paths::prefix(&self.document, self.view.cursor, self.editor_path_base())
     }
 
     fn request_completion(
@@ -367,22 +406,42 @@ impl Workspace {
 
     fn request_path_completion(
         &mut self,
-        start: usize,
-        directory: PathBuf,
-        query: String,
+        prefix: paths::Prefix,
         opening: Opening,
     ) -> super::Effect {
+        let (path, request) = self.path_completion_request(prefix);
+        self.start_completion(request.start, &request.query, opening, Some(path), None)
+            .request = Request::Fetching(request.id());
+        super::Effect::PathCompletion(request)
+    }
+
+    fn path_completion_request(
+        &mut self,
+        prefix: paths::Prefix,
+    ) -> (PathSession, PathCompletionRequest) {
+        let paths::Prefix {
+            context,
+            start,
+            directory,
+            query,
+        } = prefix;
         self.completion_id = self.completion_id.wrapping_add(1);
         let id = self.completion_id;
-        self.start_completion(start, &query, opening, Some(directory.clone()))
-            .request = Request::Fetching(id);
-        super::Effect::PathCompletion(PathCompletionRequest {
-            context: paths::Context::Quoted,
-            id,
-            directory,
-            start,
-            query,
-        })
+        let path = PathSession {
+            directory: directory.clone(),
+            context,
+            pi_generation: self.path_completion_pi_generation(),
+        };
+        (
+            path,
+            PathCompletionRequest {
+                context,
+                id,
+                directory,
+                start,
+                query,
+            },
+        )
     }
 
     fn pending_completion_request(&self, id: u64) -> Option<Request> {
@@ -424,8 +483,12 @@ impl Workspace {
         }
         let state = self.completion.as_mut()?;
         let query = self.document.slice(state.start..state.cursor);
-        state.server = response.items;
-        state.filter_server(&query);
+        if state.slash.is_some() {
+            state.merge_slash_paths(&query, response.items);
+        } else {
+            state.server = response.items;
+            state.filter_server(&query);
+        }
         if state.server_matches.is_empty() && response.startup_retry.is_some() {
             return response.startup_retry;
         }
@@ -476,61 +539,6 @@ impl Workspace {
         })
     }
 
-    pub(super) fn accept_completion(
-        &mut self,
-        prefix: &str,
-        replacement: String,
-        call: Option<CallTemplate>,
-        mut import: Vec<Edit>,
-    ) {
-        let cursor = self.view.cursor;
-        let rope = self.document.snapshot();
-        if self.modal.mode() != Mode::Insert
-            || self.block_insert.is_some()
-            || self.prompt_limit.is_some() && !import.is_empty()
-        {
-            return;
-        }
-        let Some(start) = cursor.checked_sub(prefix.len()) else {
-            return;
-        };
-        if !rope.byte_slice(..).is_grapheme_boundary(start)
-            || self.document.slice(start..cursor) != prefix
-        {
-            return;
-        }
-        let revision = self.document.revision();
-        let mut relocated = start;
-        let inserted = replacement.len();
-        if import.is_empty() {
-            self.edit(start..cursor, replacement, start + inserted);
-        } else {
-            // All ranges refer to the checked snapshot. Apply them back to front
-            // in one transaction; only earlier edits shift the final caret.
-            for edit in &mut import {
-                edit.text = edit
-                    .text
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .replace('\n', self.document.newline());
-                if edit.range.end < start {
-                    relocated = relocated - edit.range.len() + edit.text.len();
-                }
-            }
-            import.push(Edit {
-                range: start..cursor,
-                text: replacement,
-            });
-            import.sort_unstable_by_key(|edit| std::cmp::Reverse(edit.range.start));
-            self.apply_edits(Transaction { edits: import }, relocated + inserted);
-        }
-        if revision != self.document.revision()
-            && let Some(call) = call
-        {
-            self.accept_call(relocated, call);
-        }
-    }
-
     pub(crate) fn clamp_completion_docs(&mut self, offset: usize) {
         if let Some(current) = self
             .completion
@@ -539,6 +547,14 @@ impl Workspace {
         {
             *current = (*current).min(offset);
         }
+    }
+
+    pub(super) fn completing_pi_action(&self) -> bool {
+        self.completion.as_ref().is_some_and(|active| {
+            self.completion_is_current(active)
+                && (active.explicitly_selected || self.call_tab_action().is_none())
+                && active.selected_pi_action().is_some()
+        })
     }
 
     pub(super) fn handle_completion(&mut self, input: Input) -> Option<super::Effect> {
@@ -559,7 +575,7 @@ impl Workspace {
                 } else {
                     Some(0)
                 };
-                if !resolving_import {
+                if !resolving_import && active.slash.is_none() {
                     active.request = Request::Idle;
                 }
                 self.completion = state;
@@ -579,15 +595,19 @@ impl Workspace {
         }
         if input == Input::Control(' ')
             && self.modal.mode() == Mode::Insert
-            && self.block_insert.is_none()
+            && self.edit_state.block_insert.is_none()
         {
-            if let Some((start, dir, query)) = paths::prefix(&self.document, self.view.cursor) {
+            if let Some(prefix) = self.pi_slash_prefix() {
                 self.record_usage_key("Completion open", &input);
-                return Some(self.request_path_completion(start, dir, query, Opening::Manual));
+                return self.start_pi_slash_completion(prefix, Opening::Manual);
+            }
+            if let Some(prefix) = self.path_completion_prefix() {
+                self.record_usage_key("Completion open", &input);
+                return Some(self.request_path_completion(prefix, Opening::Manual));
             }
             if let Some((start, query)) = prefix(&self.document, self.view.cursor) {
                 self.record_usage_key("Completion open", &input);
-                self.start_completion(start, &query, Opening::Manual, None);
+                self.start_completion(start, &query, Opening::Manual, None, None);
                 return self.request_completion(None, None);
             }
             return None;
@@ -611,7 +631,9 @@ impl Workspace {
                         active.explicitly_selected = true;
                         active.selected = (active.selected + if next { 1 } else { len - 1 }) % len;
                         active.docs_offset = active.docs_offset.map(|_| 0);
-                        active.request = Request::Idle;
+                        if active.slash.is_none() {
+                            active.request = Request::Idle;
+                        }
                         self.completion = state;
                         return None;
                     }
@@ -622,33 +644,41 @@ impl Workspace {
                             self.completion = state;
                             return None;
                         }
-                        let (start, replacement, call, import) = active
+                        if let Some((epoch, label)) = active.selected_pi_action() {
+                            self.record_usage_key("Completion accept", &input);
+                            return self.complete_pi_action(epoch, label, active.start);
+                        }
+                        let item = active
                             .server_matches
                             .get(active.selected)
-                            .map(|&id| &active.server[id])
-                            .map_or_else(
-                                || {
-                                    (
-                                        active.start,
-                                        active.words[active.matches[active.selected]].clone(),
-                                        None,
-                                        None,
-                                    )
-                                },
-                                |item| {
-                                    (
-                                        item.start,
-                                        item.replacement.clone(),
-                                        item.call.clone(),
-                                        item.import.clone(),
-                                    )
-                                },
-                            );
+                            .map(|&id| &active.server[id]);
+                        let (start, replacement, call, import) = item.map_or_else(
+                            || {
+                                (
+                                    active.start,
+                                    active.words[active.matches[active.selected]].clone(),
+                                    None,
+                                    None,
+                                )
+                            },
+                            |item| {
+                                (
+                                    item.start,
+                                    item.replacement.clone(),
+                                    item.call.clone(),
+                                    item.import.clone(),
+                                )
+                            },
+                        );
                         let prefix = self.document.slice(start..active.cursor);
                         self.record_usage_key(
                             if import.is_some() {
                                 "Import accept"
-                            } else if active.path.is_some() {
+                            } else if active.path.is_some()
+                                && item.is_some_and(|item| {
+                                    matches!(item.kind, Kind::File | Kind::Folder)
+                                })
+                            {
                                 "Path accept"
                             } else if call.is_some() {
                                 "Call accept"
@@ -677,7 +707,7 @@ impl Workspace {
         }
         if input == Input::Tab
             && self.modal.mode() == Mode::Insert
-            && self.block_insert.is_none()
+            && self.edit_state.block_insert.is_none()
             && let Some(action) = self.call_tab_action()
         {
             let usage = match action {
@@ -694,10 +724,10 @@ impl Workspace {
             _ => None,
         };
         let track = self.modal.mode() == Mode::Insert
-            && self.block_insert.is_none()
+            && self.edit_state.block_insert.is_none()
             && (typing || backspace || trigger.is_some());
         let track_path = self.modal.mode() == Mode::Insert
-            && self.block_insert.is_none()
+            && self.edit_state.block_insert.is_none()
             && (matches!(input, Input::Char(ch) if !ch.is_control()) || backspace);
         let revision = self.document.revision();
         let effect = self.handle_editing_key(input);
@@ -712,19 +742,38 @@ impl Workspace {
         if track_path
             && self.document.revision() != revision
             && self.modal.mode() == Mode::Insert
-            && let Some((start, dir, query)) = paths::prefix(&self.document, self.view.cursor)
+            && let Some(prefix) = self.pi_slash_prefix()
         {
             if let Some(mut active) = state.filter(|active| {
                 active.opening == Opening::Dismissed
-                    && active.path.as_ref() == Some(&dir)
-                    && active.start == start
+                    && active.start == prefix.start
+                    && active.slash.is_some()
             }) {
                 active.cursor = self.view.cursor;
                 active.revision = self.document.revision();
                 self.completion = Some(active);
                 return None;
             }
-            return Some(self.request_path_completion(start, dir, query, Opening::Automatic));
+            return self.start_pi_slash_completion(prefix, Opening::Automatic);
+        }
+        if track_path
+            && self.document.revision() != revision
+            && self.modal.mode() == Mode::Insert
+            && let Some(prefix) = self.path_completion_prefix()
+        {
+            if let Some(mut active) = state.filter(|active| {
+                active.opening == Opening::Dismissed
+                    && active.start == prefix.start
+                    && active.path.as_ref().is_some_and(|path| {
+                        path.directory == prefix.directory && path.context == prefix.context
+                    })
+            }) {
+                active.cursor = self.view.cursor;
+                active.revision = self.document.revision();
+                self.completion = Some(active);
+                return None;
+            }
+            return Some(self.request_path_completion(prefix, Opening::Automatic));
         }
         if track
             && self.document.revision() != revision
@@ -739,9 +788,9 @@ impl Workspace {
                         .checked_sub(2)
                         .is_some_and(|at| self.document.snapshot().byte(at) == b':')
             });
-            if let Some(mut active) =
-                state.filter(|active| active.start == start && active.path.is_none())
-            {
+            if let Some(mut active) = state.filter(|active| {
+                active.start == start && active.path.is_none() && active.slash.is_none()
+            }) {
                 let cursor = self.view.cursor;
                 // The protocol already validated that edits end at the old caret. Rebase
                 // only prefix-wide replacements, and only across a single input edit at
@@ -769,7 +818,7 @@ impl Workspace {
             } else if (typing && !query.is_empty())
                 || (trigger.is_some() && Source::from_document(&self.document).is_some())
             {
-                self.start_completion(start, &query, Opening::Automatic, None);
+                self.start_completion(start, &query, Opening::Automatic, None, None);
                 return self.request_completion(trigger, None);
             }
         }
@@ -780,6 +829,43 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_paths_complete_nested_files_without_replacing_the_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.txt");
+        std::fs::write(&source, "Use ./ass").unwrap();
+        let assets = root.path().join("assets");
+        std::fs::create_dir(&assets).unwrap();
+        std::fs::write(assets.join("report.txt"), "not inserted").unwrap();
+        let mut editor = Workspace::open(&source).unwrap();
+        editor.handle(Input::Char('A'));
+        let request = |effect| match effect {
+            Some(super::super::Effect::PathCompletion(request)) => request,
+            _ => panic!("expected a directory scan"),
+        };
+        let stale = request(editor.handle(Input::Control(' ')));
+        let folder = request(editor.handle(Input::Char('e')));
+        editor.finish_completion(stale.run());
+        assert!(editor.completion_view().is_none());
+        editor.finish_completion(folder.run());
+        let menu = editor.completion_view().unwrap();
+        assert_eq!(menu.prefix, "asse");
+        assert_eq!(menu.items[0].label, "assets/");
+        assert!(matches!(menu.items[0].kind, Kind::Folder));
+        editor.handle(Input::Tab);
+        assert_eq!(editor.document.line(0), "Use ./assets/");
+        let file = request(editor.handle(Input::Char('r')));
+        editor.finish_completion(file.run());
+        let menu = editor.completion_view().unwrap();
+        assert_eq!(menu.items[0].label, "report.txt");
+        assert!(matches!(menu.items[0].kind, Kind::File));
+        editor.handle(Input::Tab);
+        editor.handle(Input::Escape);
+        assert_eq!(editor.document.line(0), "Use ./assets/report.txt");
+        editor.handle(Input::Char('u'));
+        assert_eq!(editor.document.line(0), "Use ./ass");
+    }
 
     #[test]
     fn server_refilter_reuses_only_the_current_prefix_edit_and_backspace_restores_matches() {

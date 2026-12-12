@@ -1,3 +1,4 @@
+use ratatui::{Terminal, backend::TestBackend};
 use std::{fs, path::Path, process::Command};
 
 use super::*;
@@ -49,6 +50,64 @@ fn requires_movement_and_counts_only_the_deliberate_destination() {
     assert!(file.seen(80));
     assert!(!file.seen(40));
     assert!(!file.seen(0));
+}
+
+#[test]
+fn shading_toggle_is_not_a_visit_or_a_persistent_change() {
+    let (_directory, path, mut workspace) = fixture("one\ntwo\nthree");
+    keys(&mut workspace, " xs");
+    assert_eq!(
+        workspace.take_feedback(),
+        "No active exploration; use Space xx"
+    );
+    assert!(!workspace.show_coverage_shading());
+
+    workspace.coverage_command(CoverageCommand::File);
+    assert!(!workspace.show_coverage_shading());
+    workspace.layout_panes(80, 14);
+    let id = workspace.active_coverage().unwrap().id;
+    let dirty = workspace.explorations.dirty.clone();
+    keys(&mut workspace, "j");
+    workspace.layout_panes(80, 14);
+    let now = Instant::now();
+    assert_eq!(
+        workspace.tick_coverage(now),
+        CoverageTick::Wait(now + DWELL)
+    );
+
+    // The display action itself does not touch the dwell or visit state.
+    workspace.coverage_command(CoverageCommand::ToggleShading);
+    assert!(workspace.show_coverage_shading());
+    assert!(workspace.take_feedback().is_empty());
+    assert_eq!(
+        workspace.coverage_status().as_deref(),
+        Some("Seen 0/3 lines")
+    );
+    assert_eq!(workspace.explorations.dirty, dirty);
+    assert_eq!(
+        workspace.tick_coverage(now),
+        CoverageTick::Wait(now + DWELL)
+    );
+
+    workspace.handle(Input::Char(':'));
+    keys(&mut workspace, "coverage show");
+    workspace.handle(Input::Enter);
+    assert!(workspace.take_feedback().is_empty());
+    assert!(!workspace.show_coverage_shading());
+    assert_eq!(
+        workspace.coverage_status().as_deref(),
+        Some("Seen 0/3 lines")
+    );
+
+    keys(&mut workspace, " xs");
+    assert!(workspace.show_coverage_shading());
+    let mut saved = CoverageState::default();
+    workspace.take_coverage_changes().apply(&mut saved);
+    let mut restored = Workspace::open(&path).unwrap();
+    restored.restore_coverage_state(saved);
+    restored.resume_coverage(id);
+    assert!(restored.coverage_status().is_some());
+    assert!(!restored.show_coverage_shading());
 }
 
 #[test]
@@ -128,6 +187,90 @@ fn prompt_focus_and_manual_unvisit_fence_an_armed_timer() {
     let file = workspace.coverage_file(workspace.active_pane()).unwrap();
     assert!(file.seen(1));
     assert!(!file.seen(3));
+}
+
+fn start_search(workspace: &mut Workspace) -> crate::workspace::SearchRequest {
+    workspace.coverage_command(CoverageCommand::File);
+    workspace.layout_panes(80, 14);
+    keys(workspace, "/");
+    let Some(Effect::Search(scan)) = workspace.handle(Input::Paste("wor".into())) else {
+        panic!("expected a search preview scan");
+    };
+    scan
+}
+
+#[test]
+fn canceling_a_previewed_search_is_not_a_coverage_move() {
+    use crate::workspace::SearchWorker;
+
+    for (with_keymaps, escape_to_normal) in [(false, false), (false, true), (true, true)] {
+        let (_directory, _, mut workspace) = fixture("hello\nworld\nthird\nfourth\nfifth");
+        let request = start_search(&mut workspace);
+        let mut worker = SearchWorker::default();
+        let now = Instant::now();
+        workspace.track_coverage_jump(|w| w.finish_search(worker.run(request)));
+        assert_eq!(workspace.cursor_line(), 1);
+        assert_eq!(workspace.tick_coverage(now), CoverageTick::Idle);
+        if escape_to_normal {
+            workspace.handle(Input::Escape);
+        }
+        if with_keymaps {
+            keys(&mut workspace, "sk");
+            assert!(
+                workspace
+                    .picker()
+                    .is_some_and(crate::workspace::Picker::is_keymaps)
+            );
+            workspace.handle(Input::Control('c'));
+        }
+        workspace.handle(if escape_to_normal {
+            Input::Escape
+        } else {
+            Input::Control('c')
+        });
+        assert!(workspace.prompt().is_none());
+        assert_eq!(workspace.cursor_line(), 0);
+        assert_eq!(workspace.tick_coverage(now + DWELL), CoverageTick::Idle);
+        assert_eq!(
+            workspace.coverage_status().as_deref(),
+            Some("Seen 0/5 lines")
+        );
+    }
+}
+
+#[test]
+fn accepting_search_counts_the_jump_from_its_origin_with_or_without_a_preview() {
+    use crate::workspace::SearchWorker;
+
+    for preview_ready in [true, false] {
+        let (_directory, _, mut workspace) =
+            fixture("hello\n\n\n\n\n\nworld\nthird\nfourth\nfifth");
+        let request = start_search(&mut workspace);
+        let mut worker = SearchWorker::default();
+        let now = Instant::now();
+        if preview_ready {
+            workspace.track_coverage_jump(|w| w.finish_search(worker.run(request)));
+            assert_eq!(workspace.cursor_line(), 6);
+            assert_eq!(workspace.tick_coverage(now), CoverageTick::Idle);
+            assert!(workspace.handle(Input::Enter).is_none());
+        } else {
+            let new_request = workspace.handle(Input::Enter);
+            assert_eq!(workspace.tick_coverage(now), CoverageTick::Idle);
+            let request = match new_request {
+                Some(Effect::Search(new_request)) => new_request,
+                None => request, // Enter submitted the scan already in flight.
+                _ => panic!("expected a search submission"),
+            };
+            workspace.track_coverage_jump(|w| w.finish_search(worker.run(request)));
+        }
+        assert!(workspace.prompt().is_none());
+        assert_eq!(workspace.cursor_line(), 6);
+        workspace.layout_panes(80, 14);
+        dwell(&mut workspace, now + 2 * DWELL);
+        let file = workspace.coverage_file(workspace.active_pane()).unwrap();
+        assert!(file.seen(6));
+        assert!(!file.seen(0));
+    }
 }
 
 #[tokio::test]
@@ -506,7 +649,84 @@ async fn staging_and_unstaging_move_identified_visits_between_existing_sets() {
 }
 
 #[tokio::test]
-async fn a_diff_launch_is_idle_and_unseen_jumps_dwell_only_at_the_final_hunk() {
+async fn visiting_an_unstaged_file_with_a_deletion_keeps_its_live_buffer_editable() {
+    let (_directory, path, _) = fixture("before\nremoved\nafter\n");
+    let root = path.parent().unwrap();
+    git(root, &["init", "-qb", "main"]);
+    commit_all(root);
+    fs::write(&path, "before\nafter\n").unwrap();
+    let mut workspace = Workspace::new(Document::from_text(""));
+    workspace.layout_panes(100, 25);
+    workspace.start_coverage(root.into(), Scope::Diff(ReviewSpec::Unstaged), Vec::new());
+    scan(&mut workspace, Instant::now()).await;
+    let Some(Effect::GitDiff(open)) = workspace.next_coverage_open() else {
+        panic!("expected a comparison open");
+    };
+    workspace.finish_coverage_diff_jump(open.run().await);
+    let live = workspace.active_document_id();
+
+    for (cursor_line, visited) in [(1, 0), (0, 1)] {
+        assert_eq!(
+            workspace.active_coverage().unwrap().files[&path].counts(),
+            (visited, 1)
+        );
+        keys(&mut workspace, " xf");
+        let Some(Effect::GitDiff(visit)) = workspace.handle(Input::Enter) else {
+            panic!("expected a comparison file visit");
+        };
+        workspace.finish_coverage_diff_jump(visit.run().await);
+        assert!(
+            workspace.diff_text().is_none(),
+            "file visit opened a reader"
+        );
+        assert_eq!(workspace.active_document_id(), live);
+        assert_eq!(workspace.document.path(), Some(path.as_path()));
+        assert_eq!(workspace.cursor_line(), cursor_line);
+        workspace.coverage_command(CoverageCommand::Mark(true));
+    }
+
+    keys(&mut workspace, "i!");
+    workspace.handle(Input::Escape);
+    assert_eq!(
+        workspace.document.snapshot().to_string(),
+        "!before\nafter\n"
+    );
+    keys(&mut workspace, "u");
+    assert_eq!(workspace.document.snapshot().to_string(), "before\nafter\n");
+}
+
+#[tokio::test]
+async fn visiting_a_missing_unstaged_file_still_lands_on_its_removed_row() {
+    let (_directory, path, _) = fixture("removed file\n");
+    let root = path.parent().unwrap();
+    git(root, &["init", "-qb", "main"]);
+    commit_all(root);
+    fs::remove_file(&path).unwrap();
+    let mut workspace = Workspace::new(Document::from_text(""));
+    workspace.layout_panes(100, 25);
+    workspace.start_coverage(root.into(), Scope::Diff(ReviewSpec::Unstaged), Vec::new());
+    scan(&mut workspace, Instant::now()).await;
+    let Some(Effect::GitDiff(open)) = workspace.next_coverage_open() else {
+        panic!("expected a comparison open");
+    };
+    workspace.finish_coverage_diff_jump(open.run().await);
+
+    keys(&mut workspace, " xf");
+    let Some(Effect::GitDiff(visit)) = workspace.handle(Input::Enter) else {
+        panic!("expected a comparison file visit");
+    };
+    workspace.finish_coverage_diff_jump(visit.run().await);
+    let snapshot = workspace.diff_text().expect("missing file snapshot");
+    assert_eq!(
+        snapshot.document.line(snapshot.cursor_line()),
+        "removed file"
+    );
+    assert!(workspace.document.path().is_none());
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn unseen_diff_jumps_dwell_and_shade_only_the_final_hunk() {
     let original = (0..32)
         .map(|row| format!("line {row}\n"))
         .collect::<String>();
@@ -554,13 +774,58 @@ async fn a_diff_launch_is_idle_and_unseen_jumps_dwell_only_at_the_final_hunk() {
         };
         workspace.finish_coverage_diff_jump(jump.run().await);
         workspace.layout_panes(100, 25);
-        visited_hunks.push(workspace.diff_viewer(workspace.active_pane()).unwrap().hunk);
+        visited_hunks.push(
+            workspace
+                .diff_viewer(workspace.active_pane())
+                .unwrap()
+                .snapshot_position()
+                .0,
+        );
     }
     assert_eq!(visited_hunks, [0, 1]);
     dwell(&mut workspace, now);
     let file = &workspace.active_coverage().unwrap().files[&path];
     assert!(!file.seen(0) && !file.seen(1));
-    assert!(file.seen(2) || file.seen(3));
+    let visited = [file.seen(2), file.seen(3)];
+    assert!(visited.contains(&true));
+
+    // The reader's local row zero is not the first ordinal of this review.
+    keys(&mut workspace, "g/g/");
+    assert!(workspace.comparison_hunk_focused());
+    workspace.coverage_command(CoverageCommand::ToggleShading);
+    workspace.take_feedback();
+    let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+    terminal
+        .draw(|frame| crate::terminal_ui::render(frame, &mut workspace))
+        .unwrap();
+    let tree = workspace
+        .diff_viewer(workspace.active_pane())
+        .unwrap()
+        .layout(100)
+        .0;
+    let x = usize::from(tree) + usize::from(tree != 0);
+    let palette = crate::theme::Theme::MACCHIATO.exploration;
+    for (sign, visited) in ["-", "+"].into_iter().zip(visited) {
+        let row = terminal
+            .backend()
+            .buffer()
+            .content()
+            .as_chunks::<100>()
+            .0
+            .iter()
+            .map(|row| &row[x..])
+            .find(|row| row[5].symbol() == sign)
+            .unwrap_or_else(|| panic!("missing {sign} row in the reader"));
+        assert_eq!(row[2].symbol(), "2");
+        assert_eq!(row[3].symbol(), "5");
+        let background = if visited {
+            palette.explored_background
+        } else {
+            palette.unexplored_background
+        };
+        assert!(row[..4].iter().all(|cell| cell.bg == background.into()));
+        assert_ne!(row[5].bg, background.into());
+    }
 }
 
 #[tokio::test]

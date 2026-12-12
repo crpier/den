@@ -65,6 +65,10 @@ impl Workspace {
     }
 
     pub(super) fn jump_to_media(&mut self, backward: bool, count: usize, video: bool) {
+        if !video && self.document.accepts_rich_text() {
+            self.jump_to_rich_image(backward, count);
+            return;
+        }
         let Some(rendered) = self.document.rendered_markdown() else {
             return;
         };

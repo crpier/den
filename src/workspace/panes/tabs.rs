@@ -1,7 +1,7 @@
 //! Switch whole window layouts without moving or duplicating their buffers.
 use super::{
     BottomTerminal, Document, DocumentId, DocumentView, Effect, OpenIntent, PaneId, ParkedDocument,
-    ParkedPane, Position, Tree, Workspace, buffer_label,
+    ParkedPane, Position, Tree, Workspace, buffers::SaveTarget, open_item::WriteDestination,
 };
 use crate::editing::Input;
 use std::{collections::BTreeMap, mem, path::PathBuf};
@@ -10,7 +10,7 @@ mod restoration;
 pub use restoration::ProjectWorkspace;
 
 const MAX_TABS: usize = 64;
-type TabId = usize;
+pub(super) type TabId = usize;
 
 struct Layout {
     tree: Tree,
@@ -208,25 +208,25 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn focus_buffer_window(&mut self, document: DocumentId) -> bool {
-        if self.active_document_id() == document {
+        let comparison = self.diff_placeholder(document);
+        let shows_document = |pane| {
+            self.pane_document_id(pane) == Some(document)
+                && (!comparison || self.diff_viewer(pane).is_some())
+        };
+        if shows_document(self.active_pane()) {
+            if comparison && self.quickfix_focused() {
+                self.leave_quickfix_window();
+            }
             return true;
         }
-        if let Some(pane) = self
-            .panes
-            .ids()
-            .into_iter()
-            .find(|&pane| self.pane_document_id(pane) == Some(document))
-        {
+        if let Some(pane) = self.panes.ids().into_iter().find(|&pane| shows_document(pane)) {
             self.focus_existing_pane(pane);
             return true;
         }
         let destination = self.panes.tabs.parked.iter().find_map(|(&id, layout)| {
             let mut windows = Vec::new();
             layout.tree.ids(&mut windows);
-            windows
-                .into_iter()
-                .find(|&pane| self.pane_document_id(pane) == Some(document))
-                .map(|pane| (id, pane))
+            windows.into_iter().find(|&pane| shows_document(pane)).map(|pane| (id, pane))
         });
         if let Some((id, pane)) = destination {
             self.activate_tab(id);
@@ -240,6 +240,25 @@ impl Workspace {
             return self.active_document_id() == document;
         }
         false
+    }
+
+    pub(super) fn focus_pane_in_parked_tab(&mut self, pane: PaneId) -> bool {
+        let destination = self.panes.tabs.parked.iter().find_map(|(&id, layout)| {
+            let mut windows = Vec::new();
+            layout.tree.ids(&mut windows);
+            windows.contains(&pane).then_some(id)
+        });
+        let Some(id) = destination else {
+            return false;
+        };
+        self.activate_tab(id);
+        if self.panes.tabs.active != id {
+            return false;
+        }
+        if self.active_pane() != pane {
+            self.focus_existing_pane(pane);
+        }
+        self.active_pane() == pane
     }
 
     pub(super) fn switch_tab(&mut self, backward: bool, count: Option<usize>) {
@@ -259,6 +278,15 @@ impl Workspace {
             (at + 1) % ids.len()
         };
         self.activate_tab(ids[index]);
+    }
+
+    pub(super) fn active_tab_id(&self) -> TabId {
+        self.panes.tabs.active
+    }
+
+    pub(super) fn focus_tab(&mut self, id: TabId) -> bool {
+        self.activate_tab(id);
+        self.active_tab_id() == id
     }
 
     fn activate_tab(&mut self, id: TabId) {
@@ -317,15 +345,7 @@ impl Workspace {
         }
         let exclusive_busy = self.panes.recent.iter().any(|&id| {
             !self.panes.tabs.open_elsewhere(id)
-                && (self.is_reloading(id)
-                    || if id == self.active_document_id() {
-                        self.saving
-                    } else {
-                        self.panes
-                            .documents
-                            .get(&id)
-                            .is_some_and(|slot| slot.saving)
-                    })
+                && self.buffer_by_id(id).is_some_and(|buffer| buffer.is_busy())
         });
         if exclusive_busy {
             self.message = "Cannot close tab while a save or reload is in progress".into();
@@ -392,7 +412,8 @@ impl Workspace {
         self.unresolved(close)
             .into_iter()
             .filter_map(|id| {
-                let doc = self.document_by_id(id)?;
+                let item = self.open_item(id)?;
+                let doc = item.document;
                 let tabs = memberships
                     .get(&id)
                     .into_iter()
@@ -400,8 +421,8 @@ impl Workspace {
                     .map(|(tab, _)| tab.to_string())
                     .collect::<Vec<_>>()
                     .join(",");
-                let scratch = doc.path().is_none() && self.is_writable_document(id);
-                let name = if let Some(label) = self.item_label(id) {
+                let scratch = matches!(item.write_destination(), Some(WriteDestination::Scratch));
+                let name = if let Some(label) = item.special_label() {
                     label
                 } else if let Some(path) = doc.path() {
                     self.launch_directory
@@ -420,7 +441,7 @@ impl Workspace {
                         .collect();
                     format!("Scratch #{id}: {snippet}")
                 } else {
-                    buffer_label(id, doc)
+                    item.label()
                 };
                 Some(CloseRow {
                     id,
@@ -474,30 +495,30 @@ impl Workspace {
         mut close: CloseTab,
     ) -> Option<(DocumentId, crate::document::SaveRequest)> {
         let id = close.target;
-        if !self.is_writable_document(id) {
-            let retry = if close.session { ":qa" } else { ":tabclose" };
+        let retry = if close.session { ":qa" } else { ":tabclose" };
+        let Some(destination) = self.open_item(id).and_then(|item| item.write_destination()) else {
             self.review_unsupported_close_save(id, retry);
             return None;
+        };
+        let buffer = self.buffer_by_id(id)?;
+        if buffer.is_busy() {
+            // Drop the review: the pending operation may resolve its dirty target.
+            self.message =
+                format!("Cannot save: a save or reload is in progress. Wait, then retry {retry}");
+            return None;
         }
-        if self.document_by_id(id)?.path().is_none() {
+        if matches!(destination, WriteDestination::Scratch) {
             self.visit_close_target(id);
             if self.active_document_id() == id {
                 self.ask_destination(super::SaveIntent::Close(close));
             }
             return None;
         }
-        let (doc, saving, cursor) = if id == self.active_document_id() {
-            (&mut self.document, &mut self.saving, self.view.cursor)
-        } else {
-            let slot = self.panes.documents.get_mut(&id)?;
-            (&mut slot.document, &mut slot.saving, slot.position.cursor)
-        };
-        match doc.prepare_save(cursor) {
-            Ok(request) => {
-                *saving = true;
-                close.saving_revision = Some(doc.revision());
+        match self.start_buffer_save(id, SaveTarget::BackingFile) {
+            Ok(save) => {
+                close.saving_revision = Some(save.revision);
                 self.panes.tabs.closing = Some(close);
-                Some((id, request))
+                Some((id, save.request))
             }
             Err(error) => {
                 self.visit_close_target(id);
@@ -614,6 +635,83 @@ impl Workspace {
             if !self.panes.recent.contains(&id) && !self.panes.tabs.open_elsewhere(id) {
                 self.drop_parked_buffer(id);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{document::Transaction, editing::Command};
+    use std::fs;
+
+    #[test]
+    fn close_review_cannot_save_a_hidden_buffer_while_it_reloads() {
+        for action in ['s', 'a'] {
+            let dir = tempfile::tempdir().unwrap();
+            let reloading = dir.path().join("reloading.txt");
+            let other = dir.path().join("other.txt");
+            fs::write(&reloading, "original\n").unwrap();
+            fs::write(&other, "original\n").unwrap();
+            let mut workspace = Workspace::open(&reloading).unwrap();
+            let reload_id = workspace.active_document_id();
+            workspace
+                .document
+                .apply(Transaction::replace(0..8, "edited"), 0, 0)
+                .unwrap();
+            let Some(Effect::Reload(check)) = workspace.execute(Command::Reload {
+                discard_edits: true,
+            }) else {
+                panic!("expected a reload");
+            };
+            let Some(Effect::Open(open)) = workspace.new_tab(Some(other.clone())) else {
+                panic!("expected a file open");
+            };
+            workspace.finish_open(open.read(None));
+            let other_id = workspace.active_document_id();
+            assert_ne!(other_id, reload_id);
+            workspace
+                .document
+                .apply(Transaction::replace(0..8, "saved"), 0, 0)
+                .unwrap();
+
+            workspace.execute(Command::QuitAll { force: false });
+            assert_eq!(workspace.tab_close_prompt(), Some((other_id, false)));
+            workspace.handle(Input::Char('j'));
+            assert_eq!(workspace.tab_close_prompt(), Some((reload_id, false)));
+            assert!(workspace.handle(Input::Char(action)).is_none());
+            assert!(workspace.message.contains("save or reload"));
+            assert_eq!(workspace.active_document_id(), other_id);
+            assert!(workspace.tab_close_prompt().is_none());
+            assert!(workspace.next_close_save().is_none());
+            assert!(!workspace.any_saving_buffers());
+            assert!(!workspace.should_quit);
+            assert!(workspace.document_by_id(reload_id).unwrap().is_dirty());
+            assert!(workspace.document.is_dirty());
+            assert_eq!(fs::read_to_string(&reloading).unwrap(), "original\n");
+            assert_eq!(fs::read_to_string(&other).unwrap(), "original\n");
+
+            workspace.execute(Command::QuitAll { force: false });
+            let Some(Effect::SaveTabBuffer { document, request }) =
+                workspace.handle(Input::Char('a'))
+            else {
+                panic!("the other buffer is available to save");
+            };
+            assert_eq!(document, other_id);
+            workspace.finish_pane_save(document, workspace.active_pane(), request.write(), false);
+            assert_eq!(fs::read_to_string(other).unwrap(), "saved\n");
+            assert!(workspace.next_close_save().is_none());
+            assert!(workspace.message.contains("save or reload"));
+            assert!(workspace.message.contains("retry :qa"));
+            assert!(workspace.tab_close_prompt().is_none());
+            assert!(!workspace.any_saving_buffers());
+            assert!(!workspace.should_quit);
+
+            workspace.finish_reload(check.read());
+            assert!(workspace.tab_close_prompt().is_none());
+            assert!(!workspace.should_quit);
+            assert!(!workspace.document_by_id(reload_id).unwrap().is_dirty());
+            assert_eq!(fs::read_to_string(reloading).unwrap(), "original\n");
         }
     }
 }

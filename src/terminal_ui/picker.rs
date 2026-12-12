@@ -57,7 +57,7 @@ pub(super) fn paint(frame: &mut Frame, area: Rect, picker: &mut Picker, theme: &
         }
     }
     if rect.is_empty() {
-        picker.set_results_viewport(0, 0);
+        picker.layout_results(0);
         return rect;
     }
     let wide = area.width >= WIDE;
@@ -128,8 +128,20 @@ pub(super) fn paint(frame: &mut Frame, area: Rect, picker: &mut Picker, theme: &
                 "Ctrl-g back · Tab unmark",
                 theme,
             );
+        } else if picker.marked_count() == 0
+            && let Some(key) = picker.insert_path_key()
+        {
+            let title = if header.width >= 21 {
+                "Insert path"
+            } else {
+                "Path"
+            };
+            separator_with_badge(frame.buffer_mut(), header, title, Some(key), theme);
         } else if picker.marked_count() == 0 {
-            separator(frame.buffer_mut(), header, picker.grep_controls(), theme);
+            let controls = picker
+                .register_controls(header.width)
+                .unwrap_or_else(|| picker.source_controls(header.width));
+            separator(frame.buffer_mut(), header, &controls, theme);
         } else {
             let summary = picker.mark_summary(usize::from(header.width.saturating_sub(2)));
             separator(frame.buffer_mut(), header, &summary, theme);
@@ -333,6 +345,16 @@ pub(super) fn title_at(
 }
 
 fn separator(buffer: &mut Buffer, row: Rect, title: &str, theme: &Theme) {
+    separator_with_badge(buffer, row, title, None, theme);
+}
+
+fn separator_with_badge(
+    buffer: &mut Buffer,
+    row: Rect,
+    title: &str,
+    badge: Option<&str>,
+    theme: &Theme,
+) {
     buffer.set_stringn(
         row.x,
         row.y,
@@ -340,7 +362,7 @@ fn separator(buffer: &mut Buffer, row: Rect, title: &str, theme: &Theme) {
         row.width.into(),
         Style::default().fg(theme.overlay_border.into()),
     );
-    title_at(buffer, row, title, None, theme);
+    title_at(buffer, row, title, badge, theme);
 }
 
 fn backdrop(buffer: &mut Buffer, area: Rect) {
@@ -508,14 +530,16 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
     } else {
         None
     };
-    let rows = usize::from(area.height);
-    let start = picker.first_visible_row(rows);
-    picker.set_results_viewport(start, rows);
+    let viewport = picker.layout_results(if area.width == 0 {
+        0
+    } else {
+        usize::from(area.height)
+    });
     let muted = Style::default().fg(theme.picker_muted.into());
     let has_marks = picker.marked_count() != 0;
     let keymap_columns = KeymapColumns::new(area.width, picker.shows_all_keymaps());
     let mut matches = Matches::new(picker, theme);
-    for (y, row) in (area.y..area.bottom()).zip(start..start + rows) {
+    for (y, row) in (area.y..area.bottom()).zip(viewport) {
         let Some(label) = picker.display_label(row) else {
             break;
         };
@@ -595,26 +619,128 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
                 spans.push(Span::styled(if current { "* " } else { "  " }, muted));
                 matches.push(&mut spans, &safe_text(label), |_| Style::default());
             }
+            PickerRowKind::PiCommand(kind, description) => {
+                let (kind, color) = super::completion::pi_command_kind(kind, theme);
+                let width = usize::from(area.width.saturating_sub(1));
+                let kind_width = display_width(kind, 0) + 2;
+                let show_kind = width >= kind_width + 8;
+                let label = clipped(
+                    label,
+                    width.saturating_sub(if show_kind { kind_width } else { 0 }),
+                );
+                matches.push(&mut spans, &label, |_| Style::default());
+                if show_kind {
+                    spans.push(Span::styled(
+                        format!("  {kind}"),
+                        Style::default().fg(color.into()),
+                    ));
+                }
+                if !description.is_empty() {
+                    spans.push(Span::raw("  "));
+                    matches.push(&mut spans, &safe_text(description), |_| muted);
+                }
+            }
+            PickerRowKind::PiThinking(current) => {
+                let selected_level = Style::default().fg(theme.syntax.enum_member.into());
+                spans.push(Span::styled(
+                    if current { "* " } else { "  " },
+                    selected_level,
+                ));
+                matches.push(&mut spans, &safe_text(label), |_| Style::default());
+            }
+            PickerRowKind::PiExchange { reply } => {
+                let (role, color) = if reply {
+                    ("Pi   ", theme.syntax.function)
+                } else {
+                    ("You  ", theme.syntax.r#type)
+                };
+                spans.push(Span::styled(role, Style::default().fg(color.into())));
+                matches.push(&mut spans, &safe_text(label), |_| Style::default());
+            }
             PickerRowKind::PiSession {
-                named_title_bytes,
+                title,
+                directory,
+                named,
+                attached,
+                outside_scope,
                 last_message_age,
             } => {
-                let available = usize::from(area.width).saturating_sub(spans[0].width());
-                let age = last_message_age.filter(|age| age.len() + 10 <= available);
-                let label_budget = available.saturating_sub(age.map_or(0, |age| age.len() + 2));
-                let label = clipped(&safe_text(label), label_budget);
-                let named = Style::default().fg(theme.virtual_text.warn_foreground.into());
+                let mismatch = Style::default().fg(theme.syntax.literal.into());
+                if attached {
+                    spans.push(Span::styled(
+                        "* ",
+                        Style::default().fg(theme.syntax.enum_member.into()),
+                    ));
+                }
+                if outside_scope {
+                    spans.push(Span::styled("! ", mismatch));
+                }
+                let prefix: usize = spans.iter().map(Span::width).sum();
+                let available = usize::from(area.width).saturating_sub(prefix);
+                let min_body = if outside_scope { 20 } else { 10 };
+                let age = last_message_age.filter(|age| age.len() + min_body <= available);
+                let body = available.saturating_sub(age.map_or(0, |age| age.len() + 2));
+                let title = safe_text(title);
+                let directory = safe_text(directory);
+                let separator = "  ·  ";
+                let divider_width = display_width(separator, 0);
+                // Prefer the title on narrow rows, but keep a recognizable path
+                // suffix next to mismatched sessions when there is room.
+                let path_room = body.saturating_sub(display_width(&title, 0) + divider_width);
+                let directory_width = display_width(&directory, 0);
+                let path_budget = if outside_scope && body >= 18 {
+                    path_room.max(body / 3)
+                } else {
+                    path_room
+                }
+                .min(directory_width);
+                let show_path =
+                    path_budget > 0 && (path_budget >= 3 || path_budget == directory_width);
+                let mut label = if show_path {
+                    clipped(&title, body - divider_width - path_budget)
+                } else {
+                    clipped(&title, body)
+                };
+                let title_end = label.len();
+                if show_path {
+                    label.push_str(separator);
+                    label.push_str(&grep_path(&directory, path_budget));
+                }
+                let title_style = if named {
+                    Style::default().fg(theme.virtual_text.warn_foreground.into())
+                } else {
+                    Style::default()
+                };
                 matches.push(&mut spans, &label, |at| {
-                    if named_title_bytes.is_some_and(|end| at < end) {
-                        named
+                    if at < title_end {
+                        title_style
+                    } else if at >= title_end + separator.len() && outside_scope {
+                        mismatch
                     } else {
-                        Style::default()
+                        muted
                     }
                 });
                 if let Some(age) = age {
                     let padding = available.saturating_sub(display_width(&label, 0) + age.len());
                     spans.push(Span::styled(format!("{}{age}", " ".repeat(padding)), muted));
                 }
+            }
+            PickerRowKind::Register(letter) => {
+                let color = match letter {
+                    'a'..='z' => theme.syntax.literal,
+                    '0'..='9' => theme.syntax.operator,
+                    '-' => theme.git.deleted,
+                    _ => theme.picker_accent,
+                };
+                spans.push(Span::styled("[", muted));
+                spans.push(Span::styled(
+                    letter.to_string(),
+                    Style::default().fg(color.into()),
+                ));
+                spans.push(Span::styled("] ", muted));
+                let excerpt = label.split_once(' ').map_or(label, |(_, excerpt)| excerpt);
+                let excerpt = clipped(excerpt, usize::from(area.width.saturating_sub(5)));
+                matches.push(&mut spans, &excerpt, |_| Style::default());
             }
             PickerRowKind::Project => {
                 spans.push(Span::styled(

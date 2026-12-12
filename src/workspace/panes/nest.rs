@@ -12,7 +12,7 @@ use crate::{
         panes::{Axis, NestCommand},
     },
     workspace::{
-        DocumentId, DocumentView, Effect, PaneId, Workspace,
+        DocumentId, DocumentView, Effect, PaneId, Routing, Workspace,
         nest::{
             ChoiceValue, Connection, ForkAction, ForkPoint, ForkReceipt, NestReply, NestRequest,
             Operation, Outcome, PromptMode, PromptState, TrackedPrompt,
@@ -211,12 +211,9 @@ impl Workspace {
         }
     }
 
-    pub(in crate::workspace) fn nest_draft_input(
-        &mut self,
-        input: &Input,
-    ) -> Option<Option<Effect>> {
+    pub(in crate::workspace) fn nest_draft_input(&mut self, input: &Input) -> Routing {
         if !self.document.is_nest_draft() {
-            return None;
+            return Routing::PassThrough;
         }
         match input {
             Input::Control(key @ ('y' | '\r' | 'g')) if self.nest.transcript => {
@@ -231,11 +228,11 @@ impl Workspace {
                 } else {
                     PromptMode::Steer
                 };
-                Some(self.send_nest_prompt(text, mode))
+                Routing::handled(self.send_nest_prompt(text, mode))
             }
             Input::Control('y' | '\r' | 'g') => {
                 self.message = "Attach a Nest conversation before sending".into();
-                Some(None)
+                Routing::Handled
             }
             Input::Control('c') => {
                 if self.modal.mode() != Mode::Normal {
@@ -244,14 +241,14 @@ impl Workspace {
                 if let Some(pane) = self.nest_pane(Document::is_nest) {
                     self.focus_existing_pane(pane);
                 }
-                Some(None)
+                Routing::Handled
             }
-            _ => None,
+            _ => Routing::PassThrough,
         }
     }
 
     pub(super) fn nest_command(&mut self, command: NestCommand) -> Option<Effect> {
-        if self.prompt_limit.is_some() || self.quickfix_focused() {
+        if self.quickfix_focused() {
             return None;
         }
         if self

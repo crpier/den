@@ -957,6 +957,111 @@ fn pending_keys_follow_the_active_prompt_editor() {
 }
 
 #[test]
+fn rename_prompt_status_shows_its_own_mode_and_drops_the_prefix_when_narrow() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.rs");
+    std::fs::write(&path, "fn example() {}\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    for key in "wgrn".chars() {
+        w.handle(Input::Char(key));
+    }
+
+    let mut wide = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    let mut narrow = Terminal::new(TestBackend::new(17, 14)).unwrap();
+    let status = |terminal: &mut Terminal<TestBackend>, w: &mut Workspace, width| {
+        let frame = draw_document(terminal, w);
+        (0..width)
+            .map(|x| frame.buffer[(x, 13)].symbol())
+            .collect::<String>()
+    };
+    for mode in ["INSERT", "NORMAL"] {
+        let wide_status = status(&mut wide, &mut w, 80);
+        assert!(
+            wide_status.starts_with(&format!(" RENAME · {mode}")),
+            "{wide_status}"
+        );
+        let narrow_status = status(&mut narrow, &mut w, 17);
+        assert!(
+            narrow_status.starts_with(&format!(" {mode}")),
+            "{narrow_status}"
+        );
+        assert!(!narrow_status.contains('·'), "{narrow_status}");
+        w.handle(Input::Escape);
+    }
+    assert!(status(&mut wide, &mut w, 80).starts_with(" NORMAL "));
+}
+
+#[test]
+fn keymaps_own_mode_and_pending_keys_until_local_search_is_restored() {
+    let source = "origin\ntarget alpha\ntarget beta";
+    let mut w = Workspace::new(Document::from_text(source));
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    let mut worker = SearchWorker::default();
+    let mut send = |w: &mut Workspace, input| {
+        let mut effect = w.handle(input);
+        while let Some(next) = effect {
+            effect = match next {
+                Effect::Search(request) => {
+                    assert!(w.finish_search(worker.run(request)).is_none());
+                    None
+                }
+                Effect::Picker(request) => w.finish_picker(request.run()),
+                _ => panic!("expected only search or picker work"),
+            };
+        }
+    };
+    let mut status = |w: &mut Workspace| -> String {
+        let frame = draw_document(&mut terminal, w);
+        (0..100).map(|x| frame.buffer[(x, 23)].symbol()).collect()
+    };
+
+    send(&mut w, Input::Char('/'));
+    send(&mut w, Input::Paste("target alpha".into()));
+    assert!(status(&mut w).starts_with(" SEARCH · INSERT"));
+    send(&mut w, Input::Escape);
+    send(&mut w, Input::Char('s'));
+    let search = status(&mut w);
+    assert!(search.starts_with(" SEARCH · NORMAL"), "{search}");
+    assert!(search.ends_with(" s 2:1"), "{search}");
+
+    send(&mut w, Input::Char('k'));
+    let help = status(&mut w);
+    assert!(help.starts_with(" INSERT"), "{help}");
+    assert!(help.ends_with("  2:1"), "{help}");
+    send(&mut w, Input::Paste("Down Arrow".into()));
+    assert_eq!(w.picker().unwrap().query(), "Down Arrow");
+    assert_eq!(w.prompt().unwrap().text, "target alpha");
+    for key in [Input::Escape, Input::Char('d')] {
+        send(&mut w, key);
+    }
+    let help = status(&mut w);
+    assert!(help.starts_with(" NORMAL"), "{help}");
+    assert!(help.ends_with(" d 2:1"), "{help}");
+
+    send(&mut w, Input::Control('c'));
+    assert!(w.picker().is_none());
+    let restored = status(&mut w);
+    assert!(restored.starts_with(" SEARCH · NORMAL"), "{restored}");
+    assert!(restored.ends_with("  2:1"), "{restored}");
+    for key in ['c', 'i'] {
+        send(&mut w, Input::Char(key));
+    }
+    let editing = status(&mut w);
+    assert!(editing.ends_with(" ci 2:1"), "{editing}");
+    send(&mut w, Input::Char('w'));
+    send(&mut w, Input::Paste("beta".into()));
+    assert_eq!(w.prompt().unwrap().text, "target beta");
+    assert!(status(&mut w).starts_with(" SEARCH · INSERT"));
+
+    send(&mut w, Input::Enter);
+    assert!(w.prompt().is_none());
+    let editor = status(&mut w);
+    assert!(editor.starts_with(" NORMAL  [No Name]"), "{editor}");
+    assert!(editor.ends_with("  3:1"), "{editor}");
+    assert_eq!(w.document.snapshot().to_string(), source);
+}
+
+#[test]
 fn status_coordinates_stay_at_the_edge_when_the_left_side_no_longer_fits() {
     let mut w = Workspace::new(Document::from_text("one\n0123456789012345"));
     for input in ['G', '$', 'i', 'x'] {

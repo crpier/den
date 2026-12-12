@@ -1277,7 +1277,7 @@ with tempfile.TemporaryDirectory(prefix="den-git-diff-") as directory:
         offset = len(session.output)
         session.send(b"\x1b[108;5uj e/UNSAVED_\r")
         # The terminal may reuse unchanged cells in the rest of the feedback.
-        session.wait_for(b"No matching ", since=offset)  # Only the comparison contains UNSAVED_.
+        session.wait_for(b"Pattern not found", since=offset)  # Only the comparison contains UNSAVED_.
         session.send(b"\x03/b.txt\r")
         assert b"TREE PAY" not in session.output  # Search selects a row, not a file.
         session.send(b"\r\x1b[108;5ugg0dd:w\r", drain=False)

@@ -37,19 +37,30 @@ fn pi_draft_status_keeps_the_current_model_and_coordinates() {
             .collect()
     };
     draw(&mut terminal, &mut workspace, &mut syntax);
-    assert!(row(&terminal).contains("Pi prompt · fixture/chosen-model · Ctrl-y sends"));
+    let idle = row(&terminal);
+    for field in ["Pi prompt", "fixture/chosen-model", "Ctrl-y sends", "ctx ?"] {
+        assert!(idle.contains(field), "missing {field}: {idle}");
+    }
     terminal.backend_mut().resize(28, 24);
     draw(&mut terminal, &mut workspace, &mut syntax);
     let narrow = row(&terminal);
     assert!(
-        narrow.contains("chosen-model") && narrow.ends_with("1:1"),
+        narrow.contains("ctx ?") && narrow.ends_with("1:1"),
         "{narrow:?}"
     );
     assert!(!narrow.contains("Ctrl-s"));
+    terminal.backend_mut().resize(49, 24);
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    let narrow_with_model = row(&terminal);
+    assert!(
+        narrow_with_model.contains("chosen-model"),
+        "{narrow_with_model}"
+    );
     terminal.backend_mut().resize(150, 24);
     workspace.finish_pi(PiUpdate {
         generation,
         event: PiEvent::SessionInfo {
+            id: Some("fixture-id".into()),
             name: Some("fixture chat".into()),
             thinking: Some("high".into()),
         },
@@ -63,6 +74,7 @@ fn pi_draft_status_keeps_the_current_model_and_coordinates() {
             cache_read: Some(4200),
             cache_write: Some(12),
             cost: Some(0.021),
+            ..PiSessionStats::default()
         })),
     });
     draw(&mut terminal, &mut workspace, &mut syntax);
@@ -85,7 +97,140 @@ fn pi_draft_status_keeps_the_current_model_and_coordinates() {
     draw(&mut terminal, &mut workspace, &mut syntax);
     assert!(row(&terminal).contains("model unavailable"));
     let disconnected = row(&terminal);
-    assert!(!disconnected.contains("chosen-model") && !disconnected.contains("ctx"));
+    assert!(!disconnected.contains("chosen-model") && disconnected.contains("ctx ?"));
+    assert!(!disconnected.contains("200k"));
+}
+
+#[test]
+fn pi_context_keeps_priority_over_long_status_and_stays_in_its_tab() {
+    use crate::workspace::{Effect, PiEvent, PiModel, PiRequest, PiSessionStats, PiUpdate};
+
+    let mut w = Workspace::new(Document::from_text("unrelated source"));
+    w.layout_panes(120, 24);
+    for key in " p".chars() {
+        w.handle(Input::Char(key));
+    }
+    let Some(Effect::Pi(PiRequest::Open { generation, .. })) = w.handle(Input::Char('p')) else {
+        panic!("expected a Pi session request");
+    };
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::Ready,
+    });
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::Model(PiModel::parse(
+            &serde_json::json!({"provider":"fixture", "id":"atlas-vision"}),
+        )),
+    });
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::SessionInfo {
+            id: None,
+            name: Some("fixture chat".into()),
+            thinking: Some("high".into()),
+        },
+    });
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::SessionStats(Some(PiSessionStats {
+            context: Some((Some(46_000), 200_000)),
+            ..Default::default()
+        })),
+    });
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::ExtensionStatus {
+            key: "fixture".into(),
+            text: Some("Extension: retained".into()),
+        },
+    });
+    let mut syntax = Syntax::default();
+    let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    let row = |t: &Terminal<TestBackend>| -> String {
+        let buffer = t.backend().buffer();
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, 23)].symbol())
+            .collect()
+    };
+    draw(&mut terminal, &mut w, &mut syntax);
+    let wide = row(&terminal);
+    for (field, color) in [
+        ("ctx 46k/200k", Theme::MACCHIATO.syntax.enum_member),
+        ("fixture/atlas-vision", Theme::MACCHIATO.overlay_border),
+        ("thinking high", Theme::MACCHIATO.syntax.keyword),
+        ("Extension: retained", Theme::MACCHIATO.overlay_border),
+    ] {
+        let x = display_width(
+            &wide[..wide
+                .find(field)
+                .unwrap_or_else(|| panic!("missing {field}: {wide}"))],
+            0,
+        );
+        assert_eq!(
+            terminal.backend().buffer()[(x as u16, 23)].fg,
+            color.into(),
+            "{field}"
+        );
+    }
+
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::ExtensionStatus {
+            key: "another".into(),
+            text: Some("persistent status with plenty of competing detail ".repeat(4)),
+        },
+    });
+    terminal.backend_mut().resize(23, 24);
+    draw(&mut terminal, &mut w, &mut syntax);
+    let narrow = row(&terminal);
+    assert!(
+        narrow.contains("ctx 23%") && narrow.ends_with("1:1"),
+        "{narrow}"
+    );
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::ContextCompacted {
+            estimated: Some(12_000),
+            window: Some(200_000),
+            automatic: 0,
+        },
+    });
+    draw(&mut terminal, &mut w, &mut syntax);
+    assert!(row(&terminal).contains("ctx ~6%"), "{}", row(&terminal));
+    for (tokens, label) in [(None, "ctx ?"), (Some(0), "ctx 0%")] {
+        w.finish_pi(PiUpdate {
+            generation,
+            event: PiEvent::SessionStats(Some(PiSessionStats {
+                context: Some((tokens, 200_000)),
+                ..Default::default()
+            })),
+        });
+        draw(&mut terminal, &mut w, &mut syntax);
+        assert!(
+            row(&terminal).contains(label) && !row(&terminal).contains('~'),
+            "{}",
+            row(&terminal)
+        );
+    }
+
+    terminal.backend_mut().resize(120, 24);
+    for key in "gT".chars() {
+        w.handle(Input::Char(key));
+    }
+    assert!(!w.is_pi_tab());
+    draw(&mut terminal, &mut w, &mut syntax);
+    let unrelated = row(&terminal);
+    for field in [
+        "ctx",
+        "atlas",
+        "thinking",
+        "Extension:",
+        "Ctrl-y sends",
+        "pS",
+    ] {
+        assert!(!unrelated.contains(field), "leaked {field}: {unrelated}");
+    }
 }
 
 #[test]
@@ -122,7 +267,9 @@ fn pi_draft_capacity_and_dirty_reference_warning_are_visible_before_choice() {
     w.handle(Input::Paste("b".repeat(7600)));
     draw(&mut terminal, &mut w, &mut syntax);
     let status = screen(&terminal);
-    assert!(status.contains("592 B left") && status.contains("Hold until idle"));
+    for field in ["592 B left", "Ctrl-y queues", "Ctrl-g steers"] {
+        assert!(status.contains(field), "missing {field}: {status}");
+    }
     w.handle(Input::Escape);
     for key in "gTix".chars() {
         w.handle(Input::Char(key));
@@ -181,7 +328,7 @@ fn coverage_uses_the_existing_gutter_and_status_row() {
         .unwrap();
     let gutter = viewport.gutter - 1;
     let initial = terminal.backend().buffer();
-    assert_eq!(initial[(gutter, 1)].symbol(), "·");
+    assert_eq!(initial[(gutter, 1)].symbol(), " ");
     let now = Instant::now();
     assert_eq!(workspace.tick_coverage(now), CoverageTick::Idle);
     workspace.handle(Input::Char('j'));
@@ -191,14 +338,31 @@ fn coverage_uses_the_existing_gutter_and_status_row() {
     };
     assert_eq!(workspace.tick_coverage(deadline), CoverageTick::Changed);
     draw(&mut terminal, &mut workspace, &mut syntax);
-    let settled = terminal.backend().buffer();
+    let settled = terminal.backend().buffer().clone();
     assert_eq!(settled[(gutter, 1)].symbol(), " ");
-    assert_eq!(settled[(gutter, 8)].symbol(), "·");
+    assert_eq!(settled[(gutter, 8)].symbol(), " ");
     let status: String = (0..120).map(|x| settled[(x, 19)].symbol()).collect();
     assert!(
         status.contains("Seen 6/17 lines") && status.ends_with("2:1"),
         "{status:?}"
     );
+    for key in " xs".chars() {
+        workspace.handle(Input::Char(key));
+    }
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    let shown = terminal.backend().buffer();
+    let palette = Theme::MACCHIATO.exploration;
+    for x in 0..gutter {
+        assert_eq!(shown[(x, 1)].bg, palette.explored_background.into());
+        assert_eq!(shown[(x, 8)].bg, palette.unexplored_background.into());
+        assert_eq!(shown[(x, 1)].symbol(), settled[(x, 1)].symbol());
+        assert_eq!(shown[(x, 8)].symbol(), settled[(x, 8)].symbol());
+    }
+    assert_eq!(shown[(gutter, 1)], settled[(gutter, 1)]);
+    assert_eq!(shown[(gutter, 8)], settled[(gutter, 8)]);
+    assert_eq!(shown[(gutter + 1, 1)], settled[(gutter + 1, 1)]);
+    let shown_status: String = (0..120).map(|x| shown[(x, 19)].symbol()).collect();
+    assert_eq!(shown_status, status);
 }
 
 #[test]
@@ -366,6 +530,7 @@ fn active_guide_waits_for_a_stable_block_without_holding_the_caret() {
                     FrameDecorations {
                         active_guide: Some((state, start + Duration::from_millis(ms))),
                         pictures: None,
+                        image_graphics: None,
                     },
                 );
             })
@@ -1164,6 +1329,7 @@ fn panorama_is_clamped_before_narrowing_and_wrap_toast_avoids_the_image() {
                     None,
                     FrameDecorations {
                         pictures: Some(&mut placements),
+                        image_graphics: None,
                         active_guide: None,
                     },
                 );
@@ -1720,6 +1886,7 @@ fn completion_distinguishes_matched_characters_from_the_selected_row() {
                 menu = completion::paint(
                     frame,
                     frame.area(),
+                    frame.area(),
                     Position::new(12, 0),
                     CompletionView {
                         tab_hint: "Tab: accept",
@@ -1809,6 +1976,7 @@ fn import_completion_prefers_the_use_path_to_type_detail_in_a_narrow_pane() {
         .draw(|frame| {
             completion::paint(
                 frame,
+                frame.area(),
                 frame.area(),
                 Position::new(8, 2),
                 CompletionView {

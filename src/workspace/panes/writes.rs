@@ -1,5 +1,8 @@
 //! First writes and explicit reconciliation with a newer disk snapshot.
-use super::{Document, DocumentId, Effect, FileObservation, Mode, Workspace, tabs::CloseTab};
+use super::{
+    Document, DocumentId, Effect, FileObservation, Mode, Workspace, buffers::SaveTarget,
+    tabs::CloseTab,
+};
 use crate::{
     document::{DiskChange, Edit, Transaction},
     editing::{Command, Input},
@@ -23,6 +26,12 @@ pub(super) struct Writes {
     review: Option<Review>,
 }
 
+impl Writes {
+    pub(super) fn history_dir(&self) -> Option<PathBuf> {
+        self.history.clone()
+    }
+}
+
 struct Review {
     id: DocumentId,
     disk: FileObservation,
@@ -43,15 +52,6 @@ pub(crate) struct Comparison<'a> {
 }
 
 impl Workspace {
-    pub(super) fn is_writable_document(&self, id: DocumentId) -> bool {
-        !self.is_terminal_buffer(id)
-            && !self.is_explorer(id)
-            && !self.diff_placeholder(id)
-            && self.document_by_id(id).is_some_and(|doc| {
-                doc.read_only_reason().is_none() && !doc.is_pi_draft() && !doc.is_nest_draft()
-            })
-    }
-
     pub(super) fn review_unsupported_close_save(&mut self, id: DocumentId, retry: &str) {
         self.visit_close_target(id);
         if self.is_explorer(id) && self.active_document_id() == id {
@@ -80,7 +80,7 @@ impl Workspace {
             return;
         };
         let mut editor = PromptEditor::new("w ", MAX_COMMAND_BYTES);
-        editor.editor.prompt_depth = self.prompt_depth + 1;
+        editor.editor.prompt_depth = 1;
         editor.destination = Some((id, intent));
         *prompt = editor;
     }
@@ -91,11 +91,15 @@ impl Workspace {
         intent: SaveIntent,
     ) -> Option<Effect> {
         let id = self.active_document_id();
-        if self.saving || self.is_reloading(id) {
+        if self.active_buffer().is_busy() {
             self.message = "A save or reload is already in progress".into();
             return None;
         }
-        if !self.is_writable_document(id) || self.prompt_limit.is_some() || self.quickfix_focused()
+        if self
+            .open_item(id)
+            .and_then(|item| item.write_destination())
+            .is_none()
+            || self.quickfix_focused()
         {
             self.message = "Focus a writable document to save".into();
             return None;
@@ -117,35 +121,38 @@ impl Workspace {
             self.message = "Destination is already open; switch buffers to edit it".into();
             return None;
         }
-        let request =
-            self.document
-                .prepare_create(self.view.cursor, path, self.panes.writes.history.clone());
-        self.saving = true;
+        let save = match self.start_buffer_save(id, SaveTarget::Create(path)) {
+            Ok(save) => save,
+            Err(error) => {
+                self.message = format!("Cannot save: {error}");
+                return None;
+            }
+        };
         let quit_after = matches!(intent, SaveIntent::Quit);
         match intent {
             SaveIntent::Unload => {
                 self.panes
                     .close_after_save
-                    .insert(id, (self.active_pane(), self.document.revision()));
+                    .insert(id, (self.active_pane(), save.revision));
             }
             SaveIntent::Close(mut close) => {
-                close.saving_revision = Some(self.document.revision());
+                close.saving_revision = Some(save.revision);
                 self.panes.tabs.closing = Some(close);
                 return Some(Effect::SaveTabBuffer {
                     document: id,
-                    request,
+                    request: save.request,
                 });
             }
             _ => {}
         }
         Some(Effect::Save {
-            request,
+            request: save.request,
             quit_after,
         })
     }
 
     pub(super) fn start_disk_comparison(&mut self) -> Option<Effect> {
-        if self.saving || self.reloading.is_some() {
+        if self.active_buffer().saving || self.reloading.is_some() {
             self.message = "A save or reload is already in progress".into();
             return None;
         }

@@ -1,5 +1,5 @@
 //! Editing niceties built on the same transaction and repeat paths as operators.
-use super::{SelectionKind, SelectionShape, Workspace};
+use super::{SelectionKind, SelectionShape, modal_target::Editor};
 use crate::{
     document::{Edit, Transaction},
     editing::{
@@ -11,7 +11,7 @@ use crate::{
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
-impl Workspace {
+impl Editor<'_> {
     pub(super) fn surround(
         &mut self,
         old: Option<char>,
@@ -20,9 +20,9 @@ impl Workspace {
     ) {
         let ranges: Vec<Range<usize>> = if let Some(old) = old {
             let Some((range, _)) = TextObject::parse(old, true)
-                .and_then(|object| object.range_local(&self.document, self.view.cursor))
+                .and_then(|object| object.range_local(self.document, self.view.cursor))
             else {
-                self.message = "No matching surround".into();
+                *self.message = "No matching surround".into();
                 return;
             };
             vec![range]
@@ -30,19 +30,19 @@ impl Workspace {
             if shape.kind == SelectionKind::Blockwise {
                 let block = self
                     .visual_block()
-                    .unwrap_or_else(|| shape.block(&self.document, self.view.cursor));
+                    .unwrap_or_else(|| shape.block(self.document, self.view.cursor));
                 block
                     .lines
                     .clone()
-                    .map(|line| block.row(&self.document, line).0)
+                    .map(|line| block.row(self.document, line).0)
                     .filter(|range| !range.is_empty())
                     .collect()
             } else {
                 let (selection, endpoint) = self.view.selection.map_or_else(
-                    || shape.selection(&self.document, self.view.cursor),
+                    || shape.selection(self.document, self.view.cursor),
                     |selection| (selection, self.view.cursor),
                 );
-                let mut range = selection.range(&self.document, endpoint);
+                let mut range = selection.range(self.document, endpoint);
                 if selection.kind == SelectionKind::Linewise && !range.is_empty() {
                     range.end = self.document.line_end(
                         self.document
@@ -54,13 +54,13 @@ impl Workspace {
         } else {
             let Some((range, _)) = TextObject::parse('w', false)
                 .unwrap()
-                .range_local(&self.document, self.view.cursor)
+                .range_local(self.document, self.view.cursor)
             else {
-                self.message = "No word to surround".into();
+                *self.message = "No word to surround".into();
                 return;
             };
             if self.document.slice(range.clone()).trim().is_empty() {
-                self.message = "No word to surround".into();
+                *self.message = "No word to surround".into();
                 return;
             }
             vec![range]
@@ -76,7 +76,7 @@ impl Workspace {
     ) {
         let (left, right) = if let Some(c) = new {
             let Some((left, right)) = pair(c) else {
-                self.message = "Unsupported surround delimiter".into();
+                *self.message = "Unsupported surround delimiter".into();
                 return;
             };
             (left.to_string(), right.to_string())
@@ -84,7 +84,7 @@ impl Workspace {
             (String::new(), String::new())
         };
         let Some(first) = ranges.first() else {
-            self.message = "No text to surround".into();
+            *self.message = "No text to surround".into();
             return;
         };
         let after = first.start;
@@ -148,16 +148,16 @@ impl Workspace {
         if let Some(lines) = self.document.last_changed_lines() {
             self.shift_lines(right, lines);
         } else {
-            self.message = "No changed lines in this buffer".into();
+            *self.message = "No changed lines in this buffer".into();
         }
     }
 
     pub(super) fn swap_structure(&mut self, function: bool, backward: bool) {
         let at = self.view.cursor;
         let Some((current, peer)) =
-            crate::editing::objects::rust::swap_ranges(&self.document, at, function, backward)
+            crate::editing::objects::rust::swap_ranges(self.document, at, function, backward)
         else {
-            self.message = "No adjacent Rust item to swap".into();
+            *self.message = "No adjacent Rust item to swap".into();
             return;
         };
         let current_text = self.document.slice(current.clone());
@@ -221,7 +221,7 @@ impl Workspace {
 
     pub(super) fn toggle_comment(&mut self, count: usize) {
         let Some(prefix) = comment_prefix(self.document.path()) else {
-            self.message = "No comment marker".into();
+            *self.message = "No comment marker".into();
             return;
         };
         let span = self.line_span(count);
@@ -291,7 +291,7 @@ impl Workspace {
                 || (!replacement.chars().any(char::is_control)
                     && replacement.graphemes(true).count() == 1))
         {
-            self.message = REPLACEMENT_PASTE_HINT.into();
+            *self.message = REPLACEMENT_PASTE_HINT.into();
             return;
         }
         let start = self.view.cursor;
@@ -299,7 +299,7 @@ impl Workspace {
         let mut end = start;
         for _ in 0..count {
             if end >= line_end {
-                self.message = "Not enough graphemes on this line".into();
+                *self.message = "Not enough graphemes on this line".into();
                 return;
             }
             end = self.document.next_grapheme(end);
@@ -327,7 +327,11 @@ impl Workspace {
         }
         let last = first.saturating_add(count - 1).min(last_line);
         if first >= last {
-            self.message = "No following line to join".into();
+            *self.message = "No following line to join".into();
+            return;
+        }
+        if (first..=last).any(|line| self.document.annotation_on_line(line).is_some()) {
+            *self.message = "A folded quote must stay on its own row".into();
             return;
         }
         let start = self.document.line_end(first);

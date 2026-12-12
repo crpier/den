@@ -1,12 +1,16 @@
-use super::{Document, DocumentStyle, DocumentView, Theme, Viewport, picker, safe_text};
+use super::{
+    Document, DocumentStyle, DocumentView, Theme, Viewport, coverage::shade_line_number, picker,
+    safe_text,
+};
 pub(super) use crate::workspace::coverage::diff::WorkingRow;
 use crate::workspace::{
-    DiffChange, DiffContextLine, DiffLine, DiffViewer, PreviewContent, Workspace,
+    DiffChange, DiffHunk, DiffLine, DiffViewer, PatchKind, PatchText, PreviewContent, Workspace,
     coverage::{
         FileCoverage,
-        diff::{ReviewSpec, display_changes, working_rows},
+        diff::{ReviewSpec, working_rows},
     },
-    diff_visible_lines,
+    modal_target::ModalTarget,
+    review_gutter,
 };
 use ratatui::{Frame, layout::Position};
 use ratatui::{
@@ -91,7 +95,8 @@ pub(super) fn paint(
     if area.is_empty() {
         return None;
     }
-    let (tree, split) = viewer.layout(area.width);
+    let (tree, _) = viewer.layout(area.width);
+    let split = viewer.snapshot_splits(area.width);
     let mut region = area;
     let tree_cursor = if tree != 0 {
         let cursor = paint_tree(
@@ -144,7 +149,7 @@ pub(super) fn paint(
             .to_string_lossy()
     });
     let name = safe_text(&name);
-    if split {
+    if split && region.height > 1 {
         let (left, right) = columns(region);
         put(
             buffer,
@@ -160,7 +165,7 @@ pub(super) fn paint(
         );
         put(buffer, right, 0, &format!("{source} · {name}"), accent);
         divider(buffer, left.right(), region.y, region.bottom(), theme);
-    } else {
+    } else if region.height > 1 {
         put(
             buffer,
             region,
@@ -193,109 +198,27 @@ pub(super) fn paint(
         }
         Ok(_) => {}
     }
-    let mut y = 1;
-    let mut ordinal_base = coverage.map_or(0, |_| {
-        viewer
-            .hunks()
-            .iter()
-            .take(viewer.hunk)
-            .map(|h| h.old.len() + h.new.len())
-            .sum()
-    });
-    for (number, hunk) in viewer.hunks().iter().enumerate().skip(viewer.hunk) {
-        let lines = diff_visible_lines(hunk, split);
-        let first = if number == viewer.hunk {
-            viewer.offset.min(lines)
-        } else {
-            0
-        };
-        for row in first..=lines {
-            if y >= region.height {
-                return tree_cursor;
-            }
-            if row == 0 {
-                put(
-                    buffer,
-                    region,
-                    y,
-                    &safe_text(&hunk.header),
-                    Style::default()
-                        .fg(theme.picker_muted.into())
-                        .bg(theme.overlay_background.into()),
-                );
-                y += 1;
-                continue;
-            }
-            let n = row - 1;
-            let after_start = lines - hunk.after.len();
-            if let Some(context) = hunk
-                .before
-                .get(n)
-                .or_else(|| n.checked_sub(after_start).and_then(|i| hunk.after.get(i)))
-            {
-                paint_context(buffer, region, y, context, split, viewer.horizontal, theme);
-                y += 1;
-                continue;
-            }
-            let n = n - hunk.before.len();
-            let (removed, added) = display_changes(hunk, ordinal_base, row, split);
-            let removed_dot = unseen(coverage, removed);
-            let added_dot = unseen(coverage, added);
-            if split {
-                let (left, right) = columns(region);
-                let old = hunk.old.get(n);
-                let new = hunk.new.get(n);
-                paint_side(
-                    buffer,
-                    left,
-                    y,
-                    (old, new),
-                    (false, removed_dot),
-                    viewer.horizontal,
-                    theme,
-                );
-                paint_side(
-                    buffer,
-                    right,
-                    y,
-                    (new, old),
-                    (true, added_dot),
-                    viewer.horizontal,
-                    theme,
-                );
-            } else if let Some(line) = hunk.old.get(n) {
-                paint_side(
-                    buffer,
-                    region,
-                    y,
-                    (Some(line), hunk.new.get(n)),
-                    (false, removed_dot),
-                    viewer.horizontal,
-                    theme,
-                );
-            } else {
-                let n = n - hunk.old.len();
-                paint_side(
-                    buffer,
-                    region,
-                    y,
-                    (hunk.new.get(n), hunk.old.get(n)),
-                    (true, added_dot),
-                    viewer.horizontal,
-                    theme,
-                );
-            }
-            y += 1;
-        }
-        ordinal_base += hunk.old.len() + hunk.new.len();
-    }
-    tree_cursor
-}
-
-fn unseen(coverage: Option<&FileCoverage>, ordinal: Option<usize>) -> bool {
-    coverage
-        .zip(ordinal)
-        .is_some_and(|(file, row)| !file.seen(row))
+    let patch = viewer.snapshot.as_ref()?;
+    let header = u16::from(region.height > 1);
+    let cursor = paint_patch(
+        buffer,
+        Rect::new(
+            region.x,
+            region.y + header,
+            region.width,
+            region.height - header,
+        ),
+        viewer.hunks(),
+        patch,
+        PatchPaint {
+            coverage,
+            first: 0,
+            split,
+            focused: focused && !viewer.tree_focus,
+            theme,
+        },
+    );
+    tree_cursor.or(cursor)
 }
 
 fn review_labels(spec: &ReviewSpec, conflict: Option<String>, source: &str) -> (String, String) {
@@ -347,69 +270,73 @@ fn empty_review(spec: &ReviewSpec) -> &'static str {
 pub(super) fn paint_reader(
     frame: &mut Frame,
     pane: Rect,
-    caret: Option<Position>,
-    workspace: &mut Workspace,
+    workspace: &Workspace,
     theme: &Theme,
-) -> Option<Rect> {
+) -> Option<Position> {
     let stale = workspace.preview_origin_changed();
-    let preview = workspace.preview.as_mut()?;
+    let preview = workspace.preview()?;
     let PreviewContent::ComparisonHunk { index, total, hunk } = &preview.content else {
         return None;
     };
-    let top = preview.cursor.focused.then(|| {
-        // A focused reader fills the comparison rect, with a header unless
-        // only one row fits. Use the same geometry as the preview renderer.
-        let rows = diff_visible_lines(hunk, false);
-        let height = usize::from(pane.height) - usize::from(pane.height > 1);
-        preview.cursor.layout(rows, height).0
-    });
-    let rect = super::preview::paint_comparison_hunk(
-        frame,
-        pane,
-        caret,
-        (*index, *total, hunk),
-        stale,
-        &mut preview.cursor,
-        theme,
-    )?;
-    if let Some(top) = top.filter(|_| !stale && rect.width >= 10)
-        && let Some(viewer) = workspace.diff_viewer(workspace.active_pane())
-        && let Some(coverage) = workspace.diff_coverage_file(viewer)
-        && let Some(preview) = workspace.preview()
-        && let PreviewContent::ComparisonHunk { index, hunk, .. } = &preview.content
-        && let Some(index) = index.checked_sub(1)
-        && viewer
-            .hunks()
-            .get(index)
-            .is_some_and(|shown| std::sync::Arc::ptr_eq(hunk, shown))
-    {
-        let first = viewer.hunks()[..index]
-            .iter()
-            .map(|h| h.old.len() + h.new.len())
-            .sum();
-        let header = u16::from(rect.height > 1);
-        for y in 0..rect.height - header {
-            let row = top + usize::from(y);
-            let (removed, added) = display_changes(hunk, first, row + 1, false);
-            let line = removed
-                .and_then(|i| hunk.old.get(i - first))
-                .or_else(|| added.and_then(|i| hunk.new.get(i - first - hunk.old.len())));
-            if unseen(Some(coverage), removed.or(added))
-                && let Some(line) = line
-            {
-                let gap_limit = rect.width.saturating_sub(2);
-                paint_dot(
-                    frame.buffer_mut(),
-                    rect.x,
-                    rect.y + header + y,
-                    gap_limit,
-                    line.number,
-                    theme,
-                );
-            }
-        }
+    let reader = preview.comparison.as_ref()?;
+    let (index, total) = (*index, *total);
+    if pane.is_empty() {
+        return None;
     }
-    Some(rect)
+    let coverage = (!stale && workspace.show_coverage_shading())
+        .then(|| workspace.diff_viewer(workspace.active_pane()))
+        .flatten()
+        .and_then(|viewer| {
+            let at = index.checked_sub(1)?;
+            if !std::sync::Arc::ptr_eq(viewer.hunks().get(at)?, hunk) {
+                return None;
+            }
+            let first = viewer.hunks()[..at]
+                .iter()
+                .map(|h| h.old.len() + h.new.len())
+                .sum();
+            let file = workspace.diff_coverage_file(viewer)?;
+            Some((file, first))
+        });
+    let header = u16::from(pane.height > 1);
+    frame.render_widget(ratatui::widgets::Clear, pane);
+    frame.buffer_mut().set_style(
+        pane,
+        Style::default()
+            .fg(theme.overlay_foreground.into())
+            .bg(theme.overlay_background.into()),
+    );
+    if header > 0 {
+        let label = if stale {
+            "read-only snapshot"
+        } else {
+            "read-only"
+        };
+        put(
+            frame.buffer_mut(),
+            pane,
+            0,
+            &format!(
+                "Hunk {index}/{total} · {label} · {}/{}",
+                reader.buffer.cursor_line() + 1,
+                reader.rows.len()
+            ),
+            Style::default().fg(theme.overlay_border.into()),
+        );
+    }
+    paint_patch(
+        frame.buffer_mut(),
+        Rect::new(pane.x, pane.y + header, pane.width, pane.height - header),
+        std::slice::from_ref(hunk),
+        reader,
+        PatchPaint {
+            coverage: coverage.map(|(coverage, _)| coverage),
+            first: coverage.map_or(0, |(_, first)| first),
+            split: false,
+            focused: true,
+            theme,
+        },
+    )
 }
 
 fn columns(area: Rect) -> (Rect, Rect) {
@@ -477,11 +404,12 @@ fn paint_tree(
         return None;
     }
     let height = usize::from(area.height.saturating_sub(1));
-    let top = viewer.tree_top(area.height);
+    let top = viewer.tree.view.top_line;
+    let text = TextPaint::new(&viewer.tree, focused, theme);
     let mut cursor = None;
     for (row, item) in viewer.tree_rows.iter().enumerate().skip(top).take(height) {
         let y = (row - top + 1) as u16;
-        let selected = row == viewer.selected_row;
+        let selected = row == viewer.tree_row();
         let current = viewer
             .data
             .selected
@@ -515,39 +443,30 @@ fn paint_tree(
         } else {
             picker::icon(&name, theme)
         };
-        let indent = item
-            .depth
-            .saturating_mul(2)
-            .min(usize::from(area.width.saturating_sub(6))) as u16;
-        if selected && focused {
-            cursor = Some(Position::new(area.x + indent + 2, area.y + y));
+        let (start, name_width, count_width) = viewer.tree_label_columns(item, area.width);
+        buffer.set_stringn(area.x + start - 2, area.y + y, icon, 1, icon_color);
+        let label_area = Rect::new(area.x + start, area.y + y, name_width, 1);
+        let style = Style::default().fg(color.into());
+        if focused {
+            text.line(buffer, label_area, row, style, None);
+        } else {
+            let label = super::buffer_row::identity_suffix(
+                &safe_text(&viewer.tree_label(item)),
+                usize::from(name_width),
+            );
+            put(buffer, label_area, 0, &label, style);
         }
-        buffer.set_stringn(area.x + indent, area.y + y, icon, 1, icon_color);
-        let counts = item
-            .change
-            .and_then(|_| viewer.data.counts.get(&item.path))
-            .map(|counts| format!("+{} −{}", counts.added, counts.removed));
-        let count_width = counts
-            .as_ref()
-            .map_or(0, |text| text.chars().count() as u16 + 1);
-        let available = area.width.saturating_sub(indent + 4);
-        let show_counts = count_width != 0 && available.saturating_sub(count_width) >= 8;
-        let name_width = usize::from(available - if show_counts { count_width + 1 } else { 0 });
-        let label =
-            super::buffer_row::identity_suffix(&safe_text(&viewer.tree_label(item)), name_width);
-        buffer.set_stringn(
-            area.x + indent + 2,
-            area.y + y,
-            label,
-            name_width,
-            Style::default().fg(color.into()),
-        );
-        if let Some(counts) = counts.filter(|_| show_counts) {
+        if selected && focused {
+            cursor = text.caret(label_area, row);
+        }
+        if count_width > 0
+            && let Some(counts) = viewer.data.counts.get(&item.path)
+        {
             buffer.set_stringn(
                 area.right() - 2 - count_width,
                 area.y + y,
-                counts,
-                count_width as usize - 1,
+                format!("+{} −{}", counts.added, counts.removed),
+                usize::from(count_width - 1),
                 Style::default().fg(theme.picker_muted.into()),
             );
         }
@@ -562,43 +481,306 @@ fn paint_tree(
     cursor
 }
 
-fn paint_context(
+struct TextPaint<'a> {
+    target: &'a ModalTarget,
+    selected: Option<std::ops::Range<usize>>,
+    block: Option<crate::editing::selection::Block>,
+    pulse: Option<&'a crate::workspace::YankShape>,
+    theme: &'a Theme,
+}
+
+impl<'a> TextPaint<'a> {
+    fn new(target: &'a ModalTarget, focused: bool, theme: &'a Theme) -> Self {
+        let block = focused
+            .then(|| target.view.visual_block(&target.document))
+            .flatten();
+        let selected = target
+            .view
+            .selection
+            .filter(|_| block.is_none() && focused)
+            .map(|s| s.range(&target.document, target.view.cursor));
+        Self {
+            target,
+            selected,
+            block,
+            pulse: focused.then(|| target.yank_shape()).flatten(),
+            theme,
+        }
+    }
+
+    fn caret(&self, area: Rect, row: usize) -> Option<Position> {
+        if area.width == 0 || self.target.cursor_line() != row {
+            return None;
+        }
+        let viewport = self.target.view.viewport()?;
+        let (x, _) = viewport.caret?;
+        Some(Position::new(
+            area.x + (x - viewport.gutter).min(area.width - 1),
+            area.y,
+        ))
+    }
+
+    fn line(
+        &self,
+        buffer: &mut Buffer,
+        area: Rect,
+        row: usize,
+        style: Style,
+        emphasis: Option<(std::ops::Range<usize>, Style)>,
+    ) -> u16 {
+        use crate::editing::columns::cell_width;
+        let document = &self.target.document;
+        let start = document.line_start(row);
+        let line = document.slice(start..document.line_end(row));
+        let left = self.target.view.left_column;
+        let right = left + usize::from(area.width);
+        let matches = self.target.view.search_highlights(document.revision());
+        let mut column = 0;
+        let mut x = area.x;
+        for (byte, grapheme) in line.grapheme_indices(true) {
+            let cells = cell_width(grapheme, column);
+            let next = column + cells;
+            if column >= right {
+                break;
+            }
+            if next > left && cells > 0 {
+                let at = start + byte;
+                let end = at + grapheme.len();
+                let mut color = style;
+                if let Some((range, emphasis)) = &emphasis
+                    && range.contains(&byte)
+                {
+                    color = color.patch(*emphasis);
+                }
+                let hit = matches.get(matches.partition_point(|hit| hit.end <= at));
+                let selected = self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|s| s.start < end && at < s.end)
+                    || self.block.as_ref().is_some_and(|b| {
+                        b.lines.contains(&row)
+                            && b.columns.start < next
+                            && (b.to_eol || column < b.columns.end)
+                    });
+                if selected {
+                    color = color
+                        .bg(self.theme.selection.into())
+                        .add_modifier(Modifier::BOLD);
+                } else if self
+                    .pulse
+                    .is_some_and(|shape| shape.covers(row, at, column, cells))
+                {
+                    color = color.bg(self.theme.picker_selection.into());
+                } else if hit.is_some_and(|hit| hit.start < end) {
+                    color = color
+                        .fg(self.theme.foreground.into())
+                        .bg(self.theme.search_match.into());
+                }
+                let visible = next.min(right) - column.max(left);
+                x = area.x + column.saturating_sub(left) as u16;
+                if grapheme == "\t" || column < left || next > right {
+                    buffer.set_stringn(x, area.y, " ".repeat(visible), visible, color);
+                } else {
+                    buffer.set_stringn(x, area.y, safe_text(grapheme), visible, color);
+                }
+                x += visible as u16;
+            }
+            column = next;
+        }
+        if line.is_empty()
+            && area.width > 0
+            && (self
+                .selected
+                .as_ref()
+                .is_some_and(|range| range.contains(&start))
+                || self
+                    .pulse
+                    .is_some_and(|shape| shape.covers_empty_line(row, start)))
+        {
+            buffer.set_style(area, Style::default().bg(self.theme.selection.into()));
+        }
+        x
+    }
+}
+
+struct PatchPaint<'a> {
+    coverage: Option<&'a FileCoverage>,
+    first: usize,
+    split: bool,
+    focused: bool,
+    theme: &'a Theme,
+}
+
+fn paint_patch(
     buffer: &mut Buffer,
     area: Rect,
-    y: u16,
-    line: &DiffContextLine,
-    split: bool,
-    horizontal: usize,
-    theme: &Theme,
-) {
-    let paint = |buffer: &mut Buffer, area: Rect, number| {
-        if area.width == 0 {
-            return;
+    hunks: &[std::sync::Arc<DiffHunk>],
+    patch: &PatchText,
+    PatchPaint {
+        coverage,
+        first,
+        split,
+        focused,
+        theme,
+    }: PatchPaint<'_>,
+) -> Option<Position> {
+    let mut cursor = None;
+    let text = TextPaint::new(&patch.buffer, focused, theme);
+    let (left, right) = if split { columns(area) } else { (area, area) };
+    let top = patch.buffer.view.top_line;
+    let cursor_line = patch.buffer.cursor_line();
+    for (row, entry) in patch
+        .rows
+        .iter()
+        .enumerate()
+        .skip(top)
+        .take(usize::from(area.height))
+    {
+        let y = area.y + (row - top) as u16;
+        let hunk = &hunks[entry.hunk];
+        let number = Style::default().fg(theme.picker_muted.into());
+        let mut paint_context = |side: Rect, line_number| {
+            let gutter = review_gutter(side.width);
+            buffer.set_stringn(
+                side.x,
+                y,
+                format!("{line_number:>PATCH_NUMBER_WIDTH$}   "),
+                usize::from(gutter),
+                number,
+            );
+            let body = Rect::new(side.x + gutter, y, side.width - gutter, 1);
+            text.line(buffer, body, row, Style::default(), None);
+            if focused && cursor.is_none() {
+                cursor = text.caret(body, row);
+            }
+        };
+        match entry.kind {
+            PatchKind::Header => {
+                let rect = Rect::new(area.x, y, area.width, 1);
+                let style = number.bg(theme.overlay_background.into());
+                buffer.set_style(rect, style);
+                text.line(buffer, rect, row, style, None);
+                if focused {
+                    cursor = cursor.or_else(|| text.caret(rect, row));
+                }
+            }
+            PatchKind::Before(i) | PatchKind::After(i) => {
+                let line = if matches!(entry.kind, PatchKind::Before(_)) {
+                    &hunk.before[i]
+                } else {
+                    &hunk.after[i]
+                };
+                paint_context(right, line.new_number);
+                if split {
+                    paint_context(left, line.old_number);
+                }
+            }
+            PatchKind::Removed(i) | PatchKind::Added(i) => {
+                let added = matches!(entry.kind, PatchKind::Added(_));
+                let (side, gap, line, pair, sign, accent, bg, inline) = if added {
+                    (
+                        right,
+                        left,
+                        &hunk.new[i],
+                        hunk.old.get(i),
+                        '+',
+                        theme.git.added,
+                        theme.git.added_background,
+                        theme.git.added_inline,
+                    )
+                } else {
+                    (
+                        left,
+                        right,
+                        &hunk.old[i],
+                        hunk.new.get(i),
+                        '-',
+                        theme.git.deleted,
+                        theme.git.deleted_background,
+                        theme.git.deleted_inline,
+                    )
+                };
+                let emphasis = pair.map(|pair| {
+                    let (before, changed, _) = intraline(&line.text, &pair.text);
+                    (
+                        before.len()..before.len() + changed.len(),
+                        Style::default().bg(inline.into()),
+                    )
+                });
+                // Keep the row color under both the numbers and the text.
+                let style = Style::default().bg(bg.into());
+                let x = paint_changed(
+                    buffer, side, y, row, &text, line, sign, style, accent, emphasis,
+                );
+                let gutter = review_gutter(side.width);
+                shade_line_number(
+                    buffer,
+                    Rect::new(side.x, y, patch_number_width(line.number).min(gutter), 1),
+                    coverage.zip(entry.ordinal.map(|ordinal| first + ordinal)),
+                    row == cursor_line,
+                    theme,
+                );
+                if line.no_newline && x < side.right() {
+                    buffer.set_stringn(
+                        x,
+                        y,
+                        " [no newline]",
+                        usize::from(side.right() - x),
+                        number,
+                    );
+                }
+                if focused {
+                    cursor = cursor.or_else(|| {
+                        text.caret(Rect::new(side.x + gutter, y, side.width - gutter, 1), row)
+                    });
+                }
+                if split {
+                    buffer.set_stringn(
+                        gap.x,
+                        y,
+                        "╱".repeat(usize::from(gap.width)),
+                        usize::from(gap.width),
+                        Style::default().fg(theme.pane_separator.into()),
+                    );
+                }
+            }
         }
-        let prefix = format!("{number:>4}   ");
-        let (x, _) = buffer.set_stringn(
-            area.x,
-            area.y + y,
-            &prefix,
-            usize::from(area.width),
-            Style::default().fg(theme.picker_muted.into()),
-        );
-        let mut skip = horizontal;
-        buffer.set_stringn(
-            x,
-            area.y + y,
-            pan(&display_text(preview_line(&line.text)), &mut skip),
-            usize::from(area.right().saturating_sub(x)),
-            Style::default(),
-        );
-    };
-    if split {
-        let (left, right) = columns(area);
-        paint(buffer, left, line.old_number);
-        paint(buffer, right, line.new_number);
-    } else {
-        paint(buffer, area, line.new_number);
     }
+    cursor
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "local row painter shares the patch coordinates and styles"
+)]
+fn paint_changed(
+    buffer: &mut Buffer,
+    side: Rect,
+    y: u16,
+    row: usize,
+    text: &TextPaint<'_>,
+    line: &DiffLine,
+    sign: char,
+    style: Style,
+    accent: crate::theme::ThemeColor,
+    emphasis: Option<(std::ops::Range<usize>, Style)>,
+) -> u16 {
+    let gutter = review_gutter(side.width);
+    buffer.set_style(Rect::new(side.x, y, side.width, 1), style);
+    buffer.set_stringn(
+        side.x,
+        y,
+        format!("{:>PATCH_NUMBER_WIDTH$} {sign} ", line.number),
+        usize::from(gutter),
+        style.fg(accent.into()),
+    );
+    text.line(
+        buffer,
+        Rect::new(side.x + gutter, y, side.width - gutter, 1),
+        row,
+        style,
+        emphasis,
+    )
 }
 
 fn preview_line(line: &str) -> &str {
@@ -611,99 +793,6 @@ fn preview_line(line: &str) -> &str {
 
 fn display_text(text: &str) -> String {
     safe_text(&text.replace('\t', "    ").replace('\r', "␍"))
-}
-
-fn pan<'a>(text: &'a str, remaining: &mut usize) -> &'a str {
-    let mut first = 0;
-    for grapheme in text.graphemes(true) {
-        if *remaining == 0 {
-            break;
-        }
-        *remaining = remaining.saturating_sub(crate::editing::columns::cell_width(grapheme, 0));
-        first += grapheme.len();
-    }
-    &text[first..]
-}
-
-fn paint_side(
-    buffer: &mut Buffer,
-    area: Rect,
-    y: u16,
-    (line, pair): (Option<&DiffLine>, Option<&DiffLine>),
-    (added, dot): (bool, bool),
-    mut horizontal: usize,
-    theme: &Theme,
-) {
-    if area.width == 0 {
-        return;
-    }
-    let Some(line) = line else {
-        put(
-            buffer,
-            area,
-            y,
-            &"╱".repeat(usize::from(area.width)),
-            Style::default().fg(theme.pane_separator.into()),
-        );
-        return;
-    };
-    let (sign, accent, background, inline) = if added {
-        (
-            '+',
-            theme.git.added,
-            theme.git.added_background,
-            theme.git.added_inline,
-        )
-    } else {
-        (
-            '-',
-            theme.git.deleted,
-            theme.git.deleted_background,
-            theme.git.deleted_inline,
-        )
-    };
-    buffer.set_style(
-        Rect::new(area.x, area.y + y, area.width, 1),
-        Style::default().bg(background.into()),
-    );
-    let prefix = format!("{:>4} {sign} ", line.number);
-    let (mut x, _) = buffer.set_stringn(
-        area.x,
-        area.y + y,
-        &prefix,
-        usize::from(area.width),
-        Style::default().fg(accent.into()),
-    );
-    if dot {
-        paint_dot(buffer, area.x, area.y + y, area.width, line.number, theme);
-    }
-    let text = preview_line(&line.text);
-    let (before, changed, after) = pair.map_or((text, "", ""), |pair| {
-        intraline(text, preview_line(&pair.text))
-    });
-    for (text, emphasis) in [(before, false), (changed, true), (after, false)] {
-        let style = if emphasis {
-            Style::default().bg(inline.into())
-        } else {
-            Style::default()
-        };
-        (x, _) = buffer.set_stringn(
-            x,
-            area.y + y,
-            pan(&display_text(text), &mut horizontal),
-            usize::from(area.right().saturating_sub(x)),
-            style,
-        );
-    }
-    if line.no_newline {
-        buffer.set_stringn(
-            x,
-            area.y + y,
-            pan(" [no newline]", &mut horizontal),
-            usize::from(area.right().saturating_sub(x)),
-            Style::default().fg(theme.picker_muted.into()),
-        );
-    }
 }
 
 // Preserve the line-pairing and hunk boundaries; only emphasize the differing
@@ -732,17 +821,10 @@ fn put(buffer: &mut Buffer, area: Rect, y: u16, text: &str, style: Style) {
     }
 }
 
-fn paint_dot(buffer: &mut Buffer, x: u16, y: u16, width: u16, number: usize, theme: &Theme) {
-    let gap = (number.max(1).ilog10() as u16 + 1).max(4);
-    if gap < width {
-        buffer.set_stringn(
-            x + gap,
-            y,
-            "·",
-            1,
-            Style::default().fg(theme.line_number.into()),
-        );
-    }
+const PATCH_NUMBER_WIDTH: usize = 4;
+
+fn patch_number_width(number: usize) -> u16 {
+    (number.max(1).ilog10() as u16 + 1).max(PATCH_NUMBER_WIDTH as u16)
 }
 
 pub(super) fn paint_working(
@@ -781,7 +863,13 @@ pub(super) fn paint_working(
     let inset = tree + u16::from(tree != 0);
     let comparison = Rect::new(area.x + inset, area.y, area.width - inset, area.height);
     let (offset, width) = viewer.working_columns(area.width);
-    let working = Rect::new(area.x + offset, area.y + 1, width, area.height - 1);
+    let header = u16::from(area.height > 1);
+    let working = Rect::new(
+        area.x + offset,
+        area.y + header,
+        width,
+        area.height - header,
+    );
     let left = split.then(|| columns(comparison).0);
     let style = Style::default().fg(theme.overlay_border.into());
     let fresh = viewer.compared_revision == Some(document.revision());
@@ -855,9 +943,9 @@ pub(super) fn paint_working(
         let old_area = left.unwrap_or(comparison);
         let old_area = Rect::new(
             old_area.x,
-            old_area.y + 1,
+            old_area.y + header,
             old_area.width,
-            old_area.height - 1,
+            old_area.height - header,
         );
         for (y, row) in rows.iter().enumerate() {
             if (split || row.working.is_none())
@@ -878,8 +966,9 @@ pub(super) fn paint_working(
                             Style::default().bg(theme.git.deleted_background.into()),
                         );
                     }
-                    let prefix =
-                        format!("{:>4} {} ", number + 1, if old_changed { '-' } else { ' ' });
+                    let number = number + 1;
+                    let sign = if old_changed { '-' } else { ' ' };
+                    let prefix = format!("{number:>PATCH_NUMBER_WIDTH$} {sign} ");
                     let (x, _) = frame.buffer_mut().set_stringn(
                         rect.x,
                         rect.y,
@@ -887,16 +976,18 @@ pub(super) fn paint_working(
                         usize::from(rect.width),
                         Style::default().fg(color.into()),
                     );
-                    if unseen(colors.coverage, row.removed) {
-                        paint_dot(
-                            frame.buffer_mut(),
+                    shade_line_number(
+                        frame.buffer_mut(),
+                        Rect::new(
                             rect.x,
                             rect.y,
-                            rect.width,
-                            number + 1,
-                            theme,
-                        );
-                    }
+                            patch_number_width(number).min(x - rect.x),
+                            1,
+                        ),
+                        colors.coverage.zip(row.removed),
+                        false,
+                        theme,
+                    );
                     frame.buffer_mut().set_stringn(
                         x,
                         rect.y,
@@ -931,33 +1022,15 @@ pub(super) fn paint_working(
         }
     }
     let focused = colors.focused && !viewer.tree_focus;
-    let coverage = colors.coverage;
     super::paint_document(
         frame.buffer_mut(),
         working,
         document,
         view,
         viewport,
-        DocumentStyle {
-            coverage: None,
-            focused,
-            ..colors
-        },
+        DocumentStyle { focused, ..colors },
         Some(&rows),
     );
-    if viewport.gutter <= working.width {
-        for (y, row) in rows.iter().enumerate() {
-            if unseen(coverage, row.added) {
-                frame.buffer_mut().set_stringn(
-                    working.x + viewport.gutter - 1,
-                    working.y + y as u16,
-                    "·",
-                    1,
-                    Style::default().fg(theme.line_number.into()),
-                );
-            }
-        }
-    }
     if !focused {
         return tree_cursor;
     }

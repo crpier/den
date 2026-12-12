@@ -1,6 +1,9 @@
 //! A session-local group of exact undo heads. No unrelated buffer participates.
 use super::{Change, Choices, Document, DocumentId, Effect, Phase, RefactorRow, Review, Workspace};
-use crate::document::{SaveRequest, Saved};
+use crate::{
+    document::{SaveRequest, Saved},
+    workspace::panes::buffers::SaveTarget,
+};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -41,17 +44,14 @@ impl Member {
     }
 
     fn status(&self, workspace: &Workspace) -> Result<&'static str, &'static str> {
-        let (document, saving) = if self.id == workspace.active_document_id() {
-            (&workspace.document, workspace.saving)
-        } else if let Some(slot) = workspace.panes.documents.get(&self.id) {
-            (&slot.document, slot.saving)
-        } else {
-            return Err("Closed or reopened");
-        };
+        let buffer = workspace
+            .buffer_by_id(self.id)
+            .ok_or("Closed or reopened")?;
+        let document = buffer.document;
         if document.path() != Some(&self.path) {
             return Err("Moved");
         }
-        if saving || workspace.is_reloading(self.id) {
+        if buffer.is_busy() {
             return Err("Save/reload pending");
         }
         if document.revision() != self.revision || document.current_history_id() != self.undo_head {
@@ -185,16 +185,14 @@ impl Workspace {
             self.message = "Undid rename in buffers; disk unchanged".into();
             return None;
         }
-        let mut requests = Vec::new();
-        for member in &self.refactor.renamed {
-            let (document, cursor) = if member.id == self.active_document_id() {
-                (&mut self.document, self.view.cursor)
-            } else {
-                let slot = self.panes.documents.get_mut(&member.id)?;
-                (&mut slot.document, slot.position.cursor)
-            };
-            match document.prepare_save(cursor) {
-                Ok(request) => requests.push((member.id, request, document.is_dirty())),
+        let mut requests = Vec::with_capacity(self.refactor.renamed.len());
+        for index in 0..self.refactor.renamed.len() {
+            let id = self.refactor.renamed[index].id;
+            match self.prepare_buffer_save(id, SaveTarget::BackingFile) {
+                Ok(save) => {
+                    let dirty = self.document_by_id(id).expect("prepared buffer").is_dirty();
+                    requests.push((id, save.request, dirty));
+                }
                 Err(error) => {
                     self.message = format!("Cannot save rename: {error}");
                     return None;
@@ -202,23 +200,15 @@ impl Workspace {
             }
         }
         for &(id, _, _) in &requests {
-            self.set_rename_saving(id, true);
+            self.reserve_buffer_save(id);
             self.refactor.saving.push(id);
         }
         Some(Effect::SaveRename(RenameSave { requests }))
     }
 
-    fn set_rename_saving(&mut self, id: DocumentId, saving: bool) {
-        if id == self.active_document_id() {
-            self.saving = saving;
-        } else if let Some(slot) = self.panes.documents.get_mut(&id) {
-            slot.saving = saving;
-        }
-    }
-
     pub fn finish_rename_save(&mut self, result: io::Result<RenameWritten>) {
         for id in std::mem::take(&mut self.refactor.saving) {
-            self.set_rename_saving(id, false);
+            self.release_buffer_save(id);
         }
         let result = match result {
             Ok(result) => result,
@@ -230,18 +220,10 @@ impl Workspace {
         let count = result.written.len();
         let mut warning = None;
         for (id, saved) in result.written {
-            let document = if id == self.active_document_id() {
-                &mut self.document
-            } else {
-                &mut self
-                    .panes
-                    .documents
-                    .get_mut(&id)
-                    .expect("saving buffer stays loaded")
-                    .document
-            };
-            document.finish_save(saved);
-            warning = document.take_history_warning().or(warning);
+            let saved = self
+                .apply_buffer_save(id, saved)
+                .expect("saving buffer stays loaded");
+            warning = saved.document.take_history_warning().or(warning);
         }
         self.message = if let Some(error) = result.failed {
             format!("Rename stopped after {count} writes · :renamereview · {error}")

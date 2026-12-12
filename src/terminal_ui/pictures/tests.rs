@@ -38,6 +38,7 @@ fn frame_clock_loops_and_freezes_while_hidden_or_manually_paused() {
         rect: Rect::default(),
         png: Arc::clone(first),
         motion: Some((Arc::clone(clip), false)),
+        background: None,
     }];
     let start = Instant::now();
     let mut playback = Playback::default();
