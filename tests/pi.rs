@@ -11,6 +11,7 @@ fn keys(w: &mut Workspace, sequence: &str) -> Option<Effect> {
             '\n' => Input::Enter,
             '\x1b' => Input::Escape,
             '\x13' => Input::Control('s'),
+            '\x19' => Input::Control('y'),
             c => Input::Char(c),
         };
         if let Some(next) = w.handle(input) {
@@ -68,10 +69,6 @@ fn pi_switch_waits_for_clean_close_and_starts_a_fresh_draft_in_the_same_panes() 
         Some(Effect::Picker(_))
     ));
     w.handle(Input::Control('c'));
-    assert!(keys(&mut w, ":pi next-session\n").is_none());
-    assert!(w.message.contains("Send or clear"));
-    assert_eq!(w.document.snapshot().to_string(), "old unsent text");
-    keys(&mut w, "dd");
 
     let Some(Effect::Pi(PiRequest::Switch(target))) = keys(&mut w, ":pi next-session\n") else {
         panic!("expected a guarded switch: {}", w.message);
@@ -82,7 +79,7 @@ fn pi_switch_waits_for_clean_close_and_starts_a_fresh_draft_in_the_same_panes() 
     }); // Old readiness cannot unlock the handoff.
     assert!(keys(&mut w, ":pi other-session\n").is_none());
     assert!(w.message.contains("Wait for Pi"));
-    assert!(keys(&mut w, "\x13").is_none());
+    assert!(keys(&mut w, "\x19").is_none());
     let Some(PiRequest::Open {
         generation,
         session,
@@ -111,7 +108,7 @@ fn pi_switch_waits_for_clean_close_and_starts_a_fresh_draft_in_the_same_panes() 
         w.document.is_empty(),
         "undo cannot resurrect another session's draft"
     );
-    expect_send(&mut w, "inew text\x13", "new text");
+    expect_send(&mut w, "inew text\x19", "new text");
 }
 
 #[test]
@@ -141,8 +138,123 @@ fn refused_switch_keeps_pi_attached_and_a_new_draft_cancels_the_handoff() {
     );
     assert!(w.message.contains("draft was kept"));
     assert_eq!(w.document.snapshot().to_string(), "keep this");
-    assert!(keys(&mut w, "\x13").is_none());
+    assert!(keys(&mut w, "\x19").is_none());
     assert!(w.message.contains("disconnected"));
+}
+
+#[test]
+fn pi_retains_in_insert_and_waits_for_an_explicit_idle_send() {
+    let (mut w, generation) = started();
+    assert!(keys(&mut w, "ifirst\x13").is_none());
+    assert!(w.message.contains("memory only"));
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::Busy,
+    });
+    assert!(keys(&mut w, " second\x19").is_none());
+    assert!(w.message.contains("Hold until idle"));
+    assert!(keys(&mut w, "\nthird").is_none());
+    assert!(
+        w.finish_pi(PiUpdate {
+            generation,
+            event: PiEvent::Ready
+        })
+        .is_none()
+    );
+    assert_eq!(w.document.snapshot().to_string(), "first second\nthird");
+    let Some(Effect::Pi(PiRequest::Send(text))) = w.handle(Input::Control('\r')) else {
+        panic!("expected explicit modified Enter send");
+    };
+    assert_eq!(text, "first second\nthird");
+}
+
+#[test]
+fn pi_close_offers_cancel_keep_and_discard_without_sending() {
+    let (mut w, generation) = started();
+    assert!(keys(&mut w, "iprivate\x1b:piclose\n").is_none());
+    assert!(w.confirming_buffer_close());
+    assert!(keys(&mut w, "\x1b").is_none());
+    assert!(!w.confirming_buffer_close());
+    assert!(matches!(
+        keys(&mut w, ":piclose\nk"),
+        Some(Effect::Pi(PiRequest::Close))
+    ));
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::Ended(None),
+    });
+    let Some(Effect::Pi(PiRequest::Open { generation, .. })) = keys(&mut w, ":pi\n") else {
+        panic!("expected a new session");
+    };
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::Ready,
+    });
+    assert_eq!(w.document.snapshot().to_string(), "private");
+    assert!(matches!(
+        keys(&mut w, ":piclose\nd"),
+        Some(Effect::Pi(PiRequest::Close))
+    ));
+    assert!(w.document.is_empty());
+}
+
+#[test]
+fn pi_drafts_follow_native_sessions_across_switches_and_id_aliases() {
+    let (mut w, generation) = started();
+    let switch = |w: &mut Workspace, generation, id: &str| {
+        let Some(Effect::Pi(PiRequest::Switch(target))) = keys(w, &format!(":pi {id}\n")) else {
+            panic!("expected switch: {}", w.message);
+        };
+        let Some(PiRequest::Open { generation, .. }) = w.finish_pi(PiUpdate {
+            generation,
+            event: PiEvent::SwitchClosed(target),
+        }) else {
+            panic!("expected open");
+        };
+        w.finish_pi(PiUpdate {
+            generation,
+            event: PiEvent::Ready,
+        });
+        generation
+    };
+    let a = switch(&mut w, generation, "/tmp/chat-a.jsonl");
+    keys(&mut w, "idraft A\x1b");
+    let b = switch(&mut w, a, "chat-b");
+    assert!(w.document.is_empty());
+    keys(&mut w, "idraft B\x1b");
+    let a = switch(&mut w, b, "chat-a");
+    w.finish_pi(PiUpdate {
+        generation: a,
+        event: PiEvent::SessionFile("/tmp/chat-a.jsonl".into()),
+    });
+    assert_eq!(w.document.snapshot().to_string(), "draft A");
+    switch(&mut w, a, "chat-b");
+    assert_eq!(w.document.snapshot().to_string(), "draft B");
+}
+
+#[test]
+fn pi_oversized_quote_is_optional_bounded_and_keeps_source_focus() {
+    let mut w = Workspace::new(Document::from_text(&"🦀".repeat(3000)));
+    w.layout_panes(100, 30);
+    let Some(Effect::Pi(PiRequest::Open { generation, .. })) = keys(&mut w, ":pi\n") else {
+        panic!("expected open");
+    };
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::Ready,
+    });
+    assert!(keys(&mut w, "iexisting\x1bgTV pa").is_none());
+    assert!(w.confirming_buffer_close());
+    keys(&mut w, "\x1b");
+    assert!(w.view.selection.is_some());
+    assert!(keys(&mut w, " pae").is_none());
+    assert!(w.view.selection.is_none());
+    assert_eq!(w.document.len(), 12000);
+    keys(&mut w, ":pi\n");
+    let draft = w.document.snapshot().to_string();
+    assert!(draft.starts_with("existing\n\nAnnotation from"));
+    assert!(draft.contains("(excerpt)") && draft.contains("🦀"));
+    assert!(draft.ends_with("\n~~~\n") && draft.len() <= 8192);
 }
 
 #[test]
@@ -192,7 +304,7 @@ fn pi_shortcut_popup_teaches_equivalent_commands_but_not_keys_or_refusals() {
 fn accepted_draft_clears_after_tab_close_but_does_not_clear_new_edits() {
     for edit_during_submission in [false, true] {
         let (mut w, generation) = started();
-        expect_send(&mut w, "\noriginal\x13", "original");
+        expect_send(&mut w, "\noriginal\x19", "original");
         keys(&mut w, ":tabclose\n");
         assert_eq!(w.tab_count(), 1);
         assert_eq!(w.document.snapshot().to_string(), "source");
@@ -252,30 +364,30 @@ fn ordinary_quit_waits_for_pi_and_rechecks_edits_after_shutdown() {
 #[test]
 fn failed_submission_preserves_draft_and_only_retries_explicitly() {
     let (mut w, generation) = started();
-    expect_send(&mut w, "\ntext\x13", "text");
+    expect_send(&mut w, "\ntext\x19", "text");
     w.finish_pi(PiUpdate {
         generation,
         event: PiEvent::DispatchFailed(PiAction::Send("text".into())),
     });
-    expect_send(&mut w, "\n\x13", "text");
+    expect_send(&mut w, "\n\x19", "text");
     w.finish_pi(PiUpdate {
         generation,
         event: PiEvent::Rejected("no model".into()),
     });
     assert!(
-        keys(&mut w, "\n\x13").is_none(),
+        keys(&mut w, "\n\x19").is_none(),
         "rejection is not an idle signal"
     );
     w.finish_pi(PiUpdate {
         generation,
         event: PiEvent::Ready,
     });
-    expect_send(&mut w, "\x13", "text");
+    expect_send(&mut w, "\x19", "text");
     w.finish_pi(PiUpdate {
         generation,
         event: PiEvent::Ended(Some("Pi disconnected".into())),
     });
-    assert!(keys(&mut w, "\n\x13").is_none());
+    assert!(keys(&mut w, "\n\x19").is_none());
     assert_eq!(w.document.snapshot().to_string(), "text");
     keys(&mut w, "\x1b:qa\n");
     assert!(!w.should_quit);

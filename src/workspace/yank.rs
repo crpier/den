@@ -1,4 +1,4 @@
-//! A short, revision-local decoration for ordinary yanks.
+//! A short, revision-local decoration for ordinary yanks and sent copies.
 use super::{DocumentId, PaneId, Workspace};
 use crate::editing::selection::Block;
 use std::{
@@ -35,44 +35,71 @@ impl YankShape {
     }
 }
 
-pub(super) struct YankPulse {
+pub(super) struct PendingYank {
     pane: PaneId,
     document: DocumentId,
     revision: u64,
-    deadline: Instant,
     shape: YankShape,
 }
 
+pub(super) struct YankPulse {
+    source: PendingYank,
+    deadline: Instant,
+}
+
 impl Workspace {
+    pub(super) fn pending_yank(&self, shape: YankShape) -> PendingYank {
+        PendingYank {
+            pane: self.active_pane(),
+            document: self.active_document_id(),
+            revision: self.document.revision(),
+            shape,
+        }
+    }
+
+    pub(super) fn finish_sent_yank(&mut self, pending: PendingYank) {
+        if self.active_pane() == pending.pane
+            && self.active_document_id() == pending.document
+            && self.document.revision() == pending.revision
+        {
+            self.mark_yank(pending.shape);
+        }
+    }
+
     pub(super) fn mark_yank(&mut self, shape: YankShape) {
         if self.prompt_limit.is_none() && !self.replaying_macro() && !self.repeating {
             self.yank_pulse = Some(YankPulse {
-                pane: self.active_pane(),
-                document: self.active_document_id(),
-                revision: self.document.revision(),
+                source: self.pending_yank(shape),
                 deadline: Instant::now() + DURATION,
-                shape,
             });
         }
     }
 
     pub fn yank_deadline(&self) -> Option<Instant> {
-        self.yank_pulse.as_ref().map(|pulse| pulse.deadline)
+        self.yank_pulse
+            .iter()
+            .chain(
+                self.quickfix_buffer()
+                    .and_then(|buffer| buffer.yank_pulse.as_ref()),
+            )
+            .map(|pulse| pulse.deadline)
+            .min()
     }
 
     pub fn expire_yank(&mut self, now: Instant) {
-        if self.yank_deadline().is_some_and(|deadline| deadline <= now) {
-            self.yank_pulse = None;
+        self.yank_pulse.take_if(|pulse| pulse.deadline <= now);
+        if let Some(buffer) = self.quickfix_buffer_mut() {
+            buffer.yank_pulse.take_if(|pulse| pulse.deadline <= now);
         }
     }
 
     pub(crate) fn yank_shape(&self, pane: PaneId) -> Option<&YankShape> {
         let pulse = self.yank_pulse.as_ref()?;
-        (pulse.pane == pane
+        (pulse.source.pane == pane
             && self.active_pane() == pane
-            && self.active_document_id() == pulse.document
-            && self.document.revision() == pulse.revision
+            && self.active_document_id() == pulse.source.document
+            && self.document.revision() == pulse.source.revision
             && Instant::now() < pulse.deadline)
-            .then_some(&pulse.shape)
+            .then_some(&pulse.source.shape)
     }
 }

@@ -158,6 +158,32 @@ async fn explorer_left_split_spans_the_tab_and_refocuses_without_duplication() {
 }
 
 #[tokio::test]
+async fn explorer_sidebar_follows_a_checkout_visit_without_losing_the_previous_plan() {
+    let (_a, a, mut w) = project();
+    let (_b, b, _) = project();
+    let other = b.join("bravo.txt");
+    fs::write(&other, "bravo\n").unwrap();
+    w.layout_panes(44, 15);
+    open(&mut w, " e").await;
+    let sidebar = w.active_pane();
+    keys(&mut w, "dd\x17l");
+
+    open_file(&mut w, &other);
+    open(&mut w, " e").await;
+    assert_eq!((w.active_pane(), w.pane_count()), (sidebar, 2));
+    assert!(contents(&w).contains("bravo.txt"));
+    assert!(!w.document.is_dirty());
+
+    keys(&mut w, "\x17l");
+    open_file(&mut w, &a.join("old_a.txt"));
+    assert!(keys(&mut w, " e").is_none());
+    assert_eq!((w.active_pane(), w.pane_count()), (sidebar, 2));
+    assert!(w.document.is_dirty());
+    assert!(contents(&w).starts_with("× old_a.txt"));
+    assert!(a.join("old_a.txt").exists());
+}
+
+#[tokio::test]
 async fn explorer_expands_folders_and_guards_structural_text_and_stale_files() {
     let (_dir, root, mut w) = project();
     fs::create_dir(root.join("src")).unwrap();
@@ -298,6 +324,121 @@ async fn explorer_filters_git_ignores_and_paints_status_without_editing_the_list
     open(&mut w, ":e\n").await;
     assert!(contents(&w).contains("old_a.txt"));
     assert!(!contents(&w).contains("old_b.txt"));
+}
+
+#[tokio::test]
+async fn new_rows_are_undoable_and_only_created_after_review() {
+    let (_dir, root, mut w) = project();
+    fs::create_dir(root.join("src")).unwrap();
+    open(&mut w, " E").await;
+    keys(&mut w, "ohello.rs\x1bOassets\x1b");
+    assert!(contents(&w).contains("  + hello.rs\n  ⊞ assets"));
+    keys(&mut w, "u");
+    assert!(!contents(&w).contains("assets"));
+    w.handle(Input::Control('r'));
+    assert!(contents(&w).contains("⊞ assets"));
+    keys(&mut w, ":w\n");
+    let mut tiny = Terminal::new(TestBackend::new(17, 4)).unwrap();
+    tiny.draw(|frame| terminal_ui::render(frame, &mut w))
+        .unwrap();
+    let screen = tiny
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("Resize or Esc"), "{screen}");
+    assert!(keys(&mut w, "\n").is_none());
+    assert!(!root.join("src/hello.rs").exists());
+    let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
+    term.draw(|frame| terminal_ui::render(frame, &mut w))
+        .unwrap();
+    let screen = term
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("New file  src/hello.rs"));
+    assert!(screen.contains("New dir   src/assets/"));
+    keys(&mut w, "jg");
+    assert_eq!(w.cursor_line(), 2);
+    assert!(!root.join("src/hello.rs").exists());
+    assert!(!root.join("src/assets").exists());
+    open(&mut w, ":w\n\n").await;
+    assert!(!w.document.is_dirty(), "{}", w.message);
+    assert_eq!(fs::read(root.join("src/hello.rs")).unwrap(), b"");
+    assert!(root.join("src/assets").is_dir());
+    assert!(contents(&w).contains("  · hello.rs\n  ▸ assets"));
+}
+
+#[tokio::test]
+async fn browsing_pins_pending_rows_and_keeps_their_original_identities() {
+    let (_dir, root, mut w) = project();
+    for dir in ["one", "two"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("item"), "before").unwrap();
+    }
+    open(&mut w, " E").await;
+    open(&mut w, "\n").await;
+    keys(&mut w, "jcwrenamed\x1boextra\x1bGddgg");
+    fs::write(root.join("one/item"), "replaced").unwrap();
+    open(&mut w, "\n").await;
+    assert!(contents(&w).starts_with("▸ one"));
+    assert!(contents(&w).contains("· renamed"));
+    assert!(contents(&w).contains("+ extra"));
+    assert!(contents(&w).contains("× old_b.txt"));
+    open(&mut w, "3j\n").await;
+    assert!(contents(&w).contains("▾ two\n  · item"));
+    open(&mut w, "gg\n").await;
+    open(&mut w, ":w\n\n").await;
+    assert!(w.message.contains("Source changed"), "{}", w.message);
+    assert!(!root.join("one/extra").exists());
+    assert!(root.join("old_b.txt").exists());
+    keys(&mut w, "uuu");
+    assert!(!w.document.is_dirty());
+    assert!(!contents(&w).contains("extra"));
+    assert!(contents(&w).contains("· old_b.txt"));
+}
+
+#[tokio::test]
+async fn creation_rejects_reserved_names_duplicates_collisions_and_symlink_parents() {
+    let (_dir, root, mut w) = project();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    open(&mut w, " E").await;
+    keys(&mut w, "o.git\x1b:w\n");
+    assert!(w.message.contains("Invalid name"));
+    keys(&mut w, "u");
+    open(&mut w, "oa\x1bOa\x1b:w\n\n").await;
+    assert!(w.message.contains("Duplicate destination"), "{}", w.message);
+    assert!(!root.join("src/a").exists());
+    open(&mut w, "uuGoown\x1boold_a.txt\x1b:w\n\n").await;
+    assert!(w.message.contains("Destination exists"), "{}", w.message);
+    assert_eq!(fs::read(root.join("old_a.txt")).unwrap(), b"A");
+    assert!(!root.join("own").exists());
+    keys(&mut w, "uuggooutside\x1b:w\n");
+    fs::remove_dir(root.join("src")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("src")).unwrap();
+    open(&mut w, "\n").await;
+    assert!(w.message.contains("symlink"), "{}", w.message);
+    assert!(!outside.path().join("outside").exists());
+}
+
+#[tokio::test]
+async fn new_entries_work_in_an_empty_project() {
+    let (_dir, root, mut w) = project();
+    for file in ["old_a.txt", "old_b.txt"] {
+        fs::remove_file(root.join(file)).unwrap();
+    }
+    open(&mut w, " E").await;
+    assert!(w.document.is_empty());
+    keys(&mut w, "otest\x1bu");
+    assert!(w.document.is_empty());
+    open(&mut w, "Osrc\x1b:w\n\n").await;
+    assert!(root.join("src").is_dir(), "{}", w.message);
 }
 
 fn nested_file(root: &Path) -> PathBuf {

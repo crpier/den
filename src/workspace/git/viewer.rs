@@ -1,7 +1,13 @@
-//! Read-only index → live/disk comparisons. Git defines the hunk boundaries.
+//! Worktree, index, and commit comparisons. Git defines the hunk boundaries.
+mod review;
+mod revisions;
+#[cfg(test)]
+mod tests;
 use super::{SOURCE_LIMIT, checked_git, compare, hunk_span, parse_index_entry, parse_index_stage};
 use crate::editing::panes::DiffStage;
 use crop::Rope;
+pub(crate) use review::review_files;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -17,6 +23,15 @@ const STATUS_LIMIT: usize = 4 * 1024 * 1024;
 const MAX_FILES: usize = 8192;
 const DETAIL_FILES: usize = 64;
 const RENAME_BYTES: usize = 16 * SOURCE_LIMIT;
+const DIFF_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ReviewSpec {
+    Unstaged,
+    Staged,
+    Commit(String),
+    Compare(String),
+}
 
 pub struct DiffRequest {
     pub(in crate::workspace) serial: u64,
@@ -26,6 +41,8 @@ pub struct DiffRequest {
     pub(in crate::workspace) first_changed: bool,
     pub(in crate::workspace) rename_from: Option<PathBuf>,
     pub(in crate::workspace) stage: DiffStage,
+    pub(in crate::workspace) spec: ReviewSpec,
+    pub(in crate::workspace) read_only: bool,
     pub(in crate::workspace) buffers: BTreeMap<PathBuf, Rope>,
 }
 
@@ -36,6 +53,7 @@ pub struct DiffReply {
 
 pub(crate) struct DiffData {
     pub root: PathBuf,
+    pub spec: ReviewSpec,
     pub changes: BTreeMap<PathBuf, Change>,
     pub renames: BTreeMap<PathBuf, PathBuf>,
     pub counts: BTreeMap<PathBuf, LineCounts>,
@@ -51,6 +69,49 @@ pub(crate) struct Comparison {
     pub conflict: Option<ConflictSide>,
     pub index_lines: Vec<String>,
     pub hunks: Result<Vec<Arc<DiffHunk>>, String>,
+}
+
+enum ComparisonError {
+    Unviewable(&'static str),
+    Failed(String),
+}
+
+impl From<String> for ComparisonError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<io::Error> for ComparisonError {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+impl ComparisonError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unviewable(reason) => reason.into(),
+            Self::Failed(message) => message,
+        }
+    }
+}
+
+type PatchResult<T> = Result<T, ComparisonError>;
+type Hunks = Vec<Arc<DiffHunk>>;
+
+impl Comparison {
+    fn working(path: &Path, live: bool) -> Self {
+        Self {
+            path: path.to_owned(),
+            live,
+            tracked: false,
+            rename_from: None,
+            conflict: None,
+            index_lines: Vec::new(),
+            hunks: Ok(Vec::new()),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,7 +136,7 @@ impl LineCounts {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Change {
     Added,
     Modified,
@@ -112,7 +173,7 @@ impl DiffRequest {
     }
 
     pub async fn load(self, history: Option<PathBuf>) -> DiffReply {
-        let result = tokio::time::timeout(Duration::from_secs(10), self.read(history))
+        let result = tokio::time::timeout(DIFF_TIMEOUT, self.read(history))
             .await
             .unwrap_or_else(|_| Err("Git diff timed out".into()));
         DiffReply {
@@ -122,31 +183,15 @@ impl DiffRequest {
     }
 
     async fn read(&self, history: Option<PathBuf>) -> Result<DiffData, String> {
-        let start = self
-            .start
-            .ancestors()
-            .find(|path| path.is_dir())
-            .ok_or("No repository directory")?;
-        let root = checked_git(start, &["rev-parse", "--show-toplevel"], None, 16 * 1024).await?;
-        let root = PathBuf::from(OsString::from_vec(
-            root.strip_suffix(b"\n").ok_or("Invalid Git root")?.to_vec(),
-        ));
-        if !root.is_absolute() {
-            return Err("Git did not return an absolute project root".into());
+        let root = repository_root(&self.start).await?;
+        if self.spec != ReviewSpec::Unstaged {
+            return self.revision_diff(root).await;
         }
-        let mut changes = if self.tree || self.first_changed {
-            self.changed_paths(&root).await?
+        let (changes, renames) = if self.tree || self.first_changed {
+            self.working_changes(&root, false).await?
         } else {
-            BTreeMap::new()
+            (BTreeMap::new(), BTreeMap::new())
         };
-        let renames =
-            tokio::time::timeout(Duration::from_secs(1), self.exact_renames(&root, &changes))
-                .await
-                .unwrap_or_default();
-        for (new, old) in &renames {
-            changes.remove(old);
-            changes.insert(new.clone(), Change::Renamed);
-        }
         let requested = self.path.as_ref().filter(|path| path.starts_with(&root));
         let requested = requested.map(|path| {
             renames
@@ -166,7 +211,7 @@ impl DiffRequest {
         };
         let mut loaded = None;
         let selected = if let Some(path) = path {
-            if !self.buffers.contains_key(path) {
+            if !self.read_only && !self.buffers.contains_key(path) {
                 let candidate = path.clone();
                 let project = root.clone();
                 loaded = tokio::task::spawn_blocking(move || {
@@ -232,6 +277,7 @@ impl DiffRequest {
         }
         Ok(DiffData {
             root,
+            spec: ReviewSpec::Unstaged,
             changes,
             renames,
             counts,
@@ -240,7 +286,28 @@ impl DiffRequest {
         })
     }
 
-    async fn changed_paths(&self, root: &Path) -> Result<BTreeMap<PathBuf, Change>, String> {
+    async fn working_changes(
+        &self,
+        root: &Path,
+        strict: bool,
+    ) -> Result<(BTreeMap<PathBuf, Change>, BTreeMap<PathBuf, PathBuf>), String> {
+        let mut changes = self.changed_paths(root, strict).await?;
+        let renames =
+            tokio::time::timeout(Duration::from_secs(1), self.exact_renames(root, &changes))
+                .await
+                .unwrap_or_default();
+        for (new, old) in &renames {
+            changes.remove(old);
+            changes.insert(new.clone(), Change::Renamed);
+        }
+        Ok((changes, renames))
+    }
+
+    async fn changed_paths(
+        &self,
+        root: &Path,
+        strict: bool,
+    ) -> Result<BTreeMap<PathBuf, Change>, String> {
         let status = checked_git(
             root,
             &[
@@ -275,16 +342,27 @@ impl DiffRequest {
                         paths.insert(path.clone(), Change::Modified);
                     }
                 }
-                Ok(None) => {
-                    if !paths.contains_key(path)
-                        && !live.is_empty()
-                        && is_ignored(root, path).await.ok() == Some(false)
-                    {
-                        paths.insert(path.clone(), Change::Added);
+                Ok(None) if !paths.contains_key(path) && !live.is_empty() => {
+                    match is_ignored(root, path).await {
+                        Ok(false) => {
+                            paths.insert(path.clone(), Change::Added);
+                        }
+                        // check-ignore refuses paths inside a submodule. Its open
+                        // buffers belong to that checkout, not this review.
+                        Err(error)
+                            if strict
+                                && !repository_root(path).await.is_ok_and(|repo| repo != root) =>
+                        {
+                            return Err(review::file_error(path, &error));
+                        }
+                        _ => {}
                     }
                 }
+                Err(ComparisonError::Failed(error)) if strict => {
+                    return Err(review::file_error(path, &error));
+                }
                 // Unsupported blobs remain selectable when Git reports them changed.
-                Err(_) => {}
+                _ => {}
             }
         }
         if paths.len() > MAX_FILES {
@@ -300,51 +378,71 @@ impl DiffRequest {
         live: Option<Rope>,
         rename_from: Option<&Path>,
     ) -> Comparison {
-        let mut file = Comparison {
-            path: path.to_owned(),
-            live: live.is_some(),
-            tracked: false,
-            rename_from: None,
-            conflict: None,
-            index_lines: Vec::new(),
-            hunks: Ok(Vec::new()),
-        };
-        let result = async {
-            let (name, record) = index_records(root, path).await?;
-            let old = if unresolved_index(&record) {
-                file.conflict = Some(ConflictSide {
-                    stage: self.stage,
-                    present: false,
-                });
-                let blob = conflict_version(root, name, &record, self.stage).await?;
-                file.conflict = Some(ConflictSide {
-                    stage: self.stage,
-                    present: blob.is_some(),
-                });
-                blob
-            } else if let Some(old_path) = rename_from
-                && record.is_empty()
-            {
-                let blob = index_version(root, old_path)
-                    .await?
-                    .ok_or("Rename source is no longer in the index; refresh changed files")?;
-                file.rename_from = Some(old_path.to_owned());
-                Some(blob)
-            } else {
-                stage_zero(root, name, &record).await?
-            };
-            file.tracked = old.is_some();
-            if !file.tracked && file.conflict.is_none() && is_ignored(root, path).await? {
-                return Err("File is ignored by Git".into());
-            }
-            let new = working_bytes(root, path, live).await?.unwrap_or_default();
-            let (hunks, lines) = file_patch(old.unwrap_or_default(), new).await?;
-            file.index_lines = lines;
-            Ok(hunks)
-        }
-        .await;
-        file.hunks = result;
+        let mut file = Comparison::working(path, live.is_some());
+        file.hunks = self
+            .working_hunks(root, &mut file, live, rename_from, None)
+            .await
+            .map_err(ComparisonError::into_message);
         file
+    }
+
+    async fn working_hunks(
+        &self,
+        root: &Path,
+        file: &mut Comparison,
+        live: Option<Rope>,
+        rename_from: Option<&Path>,
+        change: Option<Change>,
+    ) -> PatchResult<Hunks> {
+        let path = &file.path;
+        let (name, record) = index_records(root, path).await?;
+        let old = if unresolved_index(&record) {
+            file.conflict = Some(ConflictSide {
+                stage: self.stage,
+                present: false,
+            });
+            let blob = conflict_version(root, name, &record, self.stage).await?;
+            file.conflict = Some(ConflictSide {
+                stage: self.stage,
+                present: blob.is_some(),
+            });
+            blob
+        } else if let Some(old_path) = rename_from
+            && record.is_empty()
+        {
+            let blob = index_version(root, old_path).await?.ok_or_else(|| {
+                "Rename source is no longer in the index; refresh changed files".to_owned()
+            })?;
+            file.rename_from = Some(old_path.to_owned());
+            Some(blob)
+        } else {
+            stage_zero(root, name, &record).await?
+        };
+        file.tracked = old.is_some();
+        if !file.tracked && file.conflict.is_none() && is_ignored(root, path).await? {
+            return Err(ComparisonError::Unviewable("File is ignored by Git"));
+        }
+        let new = working_bytes(root, path, live).await?;
+        if new.is_none()
+            && matches!(
+                change,
+                Some(Change::Added | Change::Modified | Change::Renamed)
+            )
+        {
+            return Err(
+                "Working file disappeared during the scan; refresh changed files"
+                    .to_owned()
+                    .into(),
+            );
+        }
+        let (hunks, lines) = file_patch(
+            old.unwrap_or_default(),
+            new.unwrap_or_default(),
+            !self.read_only,
+        )
+        .await?;
+        file.index_lines = lines;
+        Ok(hunks)
     }
 
     async fn exact_renames(
@@ -398,14 +496,43 @@ impl DiffRequest {
     }
 }
 
+async fn repository_root(start: &Path) -> Result<PathBuf, String> {
+    let mut directory = start;
+    loop {
+        if tokio::fs::metadata(directory)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            break;
+        }
+        directory = directory.parent().ok_or("No repository directory")?;
+    }
+    let root = checked_git(
+        directory,
+        &["rev-parse", "--show-toplevel"],
+        None,
+        16 * 1024,
+    )
+    .await?;
+    let root = PathBuf::from(OsString::from_vec(
+        root.strip_suffix(b"\n").ok_or("Invalid Git root")?.to_vec(),
+    ));
+    if !root.is_absolute() {
+        return Err("Git did not return an absolute project root".into());
+    }
+    Ok(root)
+}
+
 async fn working_bytes(
     root: &Path,
     path: &Path,
     live: Option<Rope>,
-) -> Result<Option<Vec<u8>>, String> {
+) -> PatchResult<Option<Vec<u8>>> {
     if let Some(rope) = live {
         if rope.byte_len() > SOURCE_LIMIT {
-            return Err("file exceeds the Git diff size limit".into());
+            return Err(ComparisonError::Unviewable(
+                "file exceeds the Git diff size limit",
+            ));
         }
         return Ok(Some(rope.to_string().into_bytes()));
     }
@@ -413,7 +540,6 @@ async fn working_bytes(
     tokio::task::spawn_blocking(move || read_disk(&root, &path))
         .await
         .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
 }
 
 fn supported_text(bytes: &[u8]) -> bool {
@@ -423,13 +549,21 @@ fn supported_text(bytes: &[u8]) -> bool {
 async fn file_patch(
     old: Vec<u8>,
     new: Vec<u8>,
-) -> Result<(Vec<Arc<DiffHunk>>, Vec<String>), String> {
+    keep_index_lines: bool,
+) -> PatchResult<(Hunks, Vec<String>)> {
+    use ComparisonError::Unviewable;
     if old.contains(&0) || new.contains(&0) {
-        return Err("Binary file cannot be compared as text".into());
+        return Err(Unviewable("Binary file cannot be compared as text"));
     }
-    let old_text = std::str::from_utf8(&old).map_err(|_| "Index entry is not UTF-8 text")?;
-    let new_text = std::str::from_utf8(&new).map_err(|_| "Working version is not UTF-8 text")?;
-    let index_lines = old_text.split_terminator('\n').map(str::to_owned).collect();
+    let old_text =
+        std::str::from_utf8(&old).map_err(|_| Unviewable("Old version is not UTF-8 text"))?;
+    let new_text =
+        std::str::from_utf8(&new).map_err(|_| Unviewable("New version is not UTF-8 text"))?;
+    let index_lines = if keep_index_lines {
+        old_text.split_terminator('\n').map(str::to_owned).collect()
+    } else {
+        Vec::new()
+    };
     if old == new {
         return Ok((Vec::new(), index_lines));
     }
@@ -444,7 +578,22 @@ async fn file_patch(
     ))
 }
 
-fn status_paths(root: &Path, status: &[u8]) -> Result<BTreeMap<PathBuf, Change>, String> {
+fn status_path(root: &Path, name: &[u8]) -> Result<PathBuf, String> {
+    let path = Path::new(OsStr::from_bytes(name));
+    if name.is_empty()
+        || !path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err("Git returned an invalid worktree path".into());
+    }
+    Ok(root.join(path))
+}
+
+pub(super) fn status_paths(
+    root: &Path,
+    status: &[u8],
+) -> Result<BTreeMap<PathBuf, Change>, String> {
     let mut paths = BTreeMap::new();
     for row in status
         .split(|&byte| byte == 0)
@@ -453,14 +602,7 @@ fn status_paths(root: &Path, status: &[u8]) -> Result<BTreeMap<PathBuf, Change>,
         let [index, worktree, b' ', name @ ..] = row else {
             return Err("Malformed Git worktree status".into());
         };
-        let path = Path::new(OsStr::from_bytes(name));
-        if name.is_empty()
-            || !path
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-        {
-            return Err("Git returned an invalid worktree path".into());
-        }
+        let path = status_path(root, name)?;
         let change = match (*index, *worktree) {
             (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => Change::Conflict,
             (b' ', b' ') | (_, b' ') => continue,
@@ -468,7 +610,7 @@ fn status_paths(root: &Path, status: &[u8]) -> Result<BTreeMap<PathBuf, Change>,
             (_, b'D') => Change::Removed,
             _ => Change::Modified,
         };
-        paths.insert(root.join(path), change);
+        paths.insert(path, change);
         if paths.len() > MAX_FILES {
             return Err("Too many changed files for the diff viewer".into());
         }
@@ -476,7 +618,7 @@ fn status_paths(root: &Path, status: &[u8]) -> Result<BTreeMap<PathBuf, Change>,
     Ok(paths)
 }
 
-async fn index_version(root: &Path, path: &Path) -> Result<Option<Vec<u8>>, String> {
+async fn index_version(root: &Path, path: &Path) -> PatchResult<Option<Vec<u8>>> {
     let (name, record) = index_records(root, path).await?;
     stage_zero(root, name, &record).await
 }
@@ -502,14 +644,46 @@ async fn index_records<'a>(root: &Path, path: &'a Path) -> Result<(&'a OsStr, Ve
     Ok((name, record))
 }
 
-async fn stage_zero(root: &Path, name: &OsStr, record: &[u8]) -> Result<Option<Vec<u8>>, String> {
+async fn stage_zero(root: &Path, name: &OsStr, record: &[u8]) -> PatchResult<Option<Vec<u8>>> {
     if record.is_empty() {
         return Ok(None);
     }
-    let entry = parse_index_entry(record, name)?;
-    checked_git(root, &["cat-file", "blob", &entry.oid], None, SOURCE_LIMIT)
-        .await
-        .map(Some)
+    let entry = parse_index_entry(record, name)
+        .map_err(|error| index_error(record.strip_suffix(b"\0").unwrap_or(record), name, error))?;
+    blob_bytes(root, &entry.oid, &[]).await.map(Some)
+}
+
+fn index_error(record: &[u8], name: &OsStr, error: String) -> ComparisonError {
+    let mut fields = record.splitn(2, |&byte| byte == b'\t');
+    if let (Some(header), Some(path)) = (fields.next(), fields.next())
+        && path == name.as_bytes()
+        && (header.starts_with(b"120000 ") || header.starts_with(b"160000 "))
+    {
+        return ComparisonError::Unviewable("not a regular tracked file");
+    }
+    ComparisonError::Failed(error)
+}
+
+async fn blob_bytes(root: &Path, oid: &str, options: &[&str]) -> PatchResult<Vec<u8>> {
+    let mut args = options.to_vec();
+    args.extend(["cat-file", "blob", oid]);
+    let error = match checked_git(root, &args, None, SOURCE_LIMIT).await {
+        Ok(bytes) => return Ok(bytes),
+        Err(error) => error,
+    };
+    // Only skip a failed read when Git can confirm the object exceeds the bound.
+    args[options.len() + 1] = "-s";
+    if let Ok(size) = checked_git(root, &args, None, 128).await
+        && std::str::from_utf8(&size)
+            .ok()
+            .and_then(|size| size.trim_end().parse::<u64>().ok())
+            .is_some_and(|size| size > SOURCE_LIMIT as u64)
+    {
+        return Err(ComparisonError::Unviewable(
+            "file exceeds the Git diff size limit",
+        ));
+    }
+    Err(error.into())
 }
 
 fn unresolved_index(records: &[u8]) -> bool {
@@ -528,7 +702,7 @@ async fn conflict_version(
     name: &OsStr,
     records: &[u8],
     stage: DiffStage,
-) -> Result<Option<Vec<u8>>, String> {
+) -> PatchResult<Option<Vec<u8>>> {
     let stage = match stage {
         DiffStage::Base => "1",
         DiffStage::Ours => "2",
@@ -543,10 +717,9 @@ async fn conflict_version(
     }) else {
         return Ok(None);
     };
-    let entry = parse_index_stage(record, name, stage)?;
-    checked_git(root, &["cat-file", "blob", &entry.oid], None, SOURCE_LIMIT)
-        .await
-        .map(Some)
+    let entry =
+        parse_index_stage(record, name, stage).map_err(|error| index_error(record, name, error))?;
+    blob_bytes(root, &entry.oid, &[]).await.map(Some)
 }
 
 async fn is_ignored(root: &Path, path: &Path) -> Result<bool, String> {
@@ -574,33 +747,37 @@ async fn is_ignored(root: &Path, path: &Path) -> Result<bool, String> {
     }
 }
 
-fn read_disk(root: &Path, path: &Path) -> io::Result<Option<Vec<u8>>> {
+fn read_disk(root: &Path, path: &Path) -> PatchResult<Option<Vec<u8>>> {
+    use ComparisonError::Unviewable;
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
         Ok(meta) if !meta.is_file() || meta.len() > SOURCE_LIMIT as u64 => {
-            return Err(io::Error::other(
+            return Err(Unviewable(
                 "not a regular text file within the Git diff size limit",
             ));
         }
         Ok(_) => {}
     }
     if path.canonicalize()? != path || !path.starts_with(root) {
-        return Err(io::Error::other("not a regular path inside the repository"));
+        return Err(Unviewable("not a regular path inside the repository"));
     }
     use rustix::fs::{Mode, OFlags, open};
-    let file = fs::File::from(open(
-        path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?);
+    let file = fs::File::from(
+        open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?,
+    );
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a regular file"));
+        return Err(Unviewable("not a regular file"));
     }
     let mut bytes = Vec::new();
     file.take(SOURCE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > SOURCE_LIMIT {
-        return Err(io::Error::other("file exceeds the Git diff size limit"));
+        return Err(Unviewable("file exceeds the Git diff size limit"));
     }
     Ok(Some(bytes))
 }

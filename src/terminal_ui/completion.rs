@@ -103,6 +103,7 @@ pub(super) fn paint(
     super::clear_overlay(frame, rect, theme);
     frame.render_widget(
         Block::bordered()
+            .title(view.tab_hint)
             .style(normal)
             .border_style(Style::default().fg(theme.overlay_border.into())),
         rect,
@@ -219,15 +220,25 @@ pub(super) fn paint_signature(
     frame: &mut Frame,
     pane: Rect,
     caret: Position,
-    text: &str,
+    signature: Option<&str>,
+    tab_hint: &str,
     theme: &Theme,
 ) -> Option<Rect> {
+    let title = if signature.is_some() {
+        format!("Signature · {tab_hint}")
+    } else {
+        "Arguments".to_owned()
+    };
     paint_help(
         frame,
         pane,
         caret,
         None,
-        ("Signature", text, HelpViewport::Offset(0)),
+        (
+            &title,
+            signature.unwrap_or(tab_hint),
+            HelpViewport::Offset(0),
+        ),
         false,
         theme,
     )

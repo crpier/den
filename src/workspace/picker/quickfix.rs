@@ -1,6 +1,7 @@
 //! Per-tab working list explicitly copied from picker results.
 use super::{Candidate, Picker, Source, Target, grep};
 use crate::{
+    document::Document,
     editing::panes::Axis,
     workspace::{Effect, PaneId, Workspace},
 };
@@ -14,7 +15,16 @@ pub(in crate::workspace) const EMPTY_MESSAGE: &str =
 pub(in crate::workspace) struct Quickfix {
     entries: Vec<(String, Destination)>,
     position: Position,
+    older: Vec<SavedList>,
+    newer: Vec<SavedList>,
+    relocation: Option<(usize, usize)>,
     pub(in crate::workspace) generation: u64,
+}
+
+struct SavedList {
+    entries: Vec<(String, Destination)>,
+    position: Position,
+    caret_row: usize,
 }
 
 enum Destination {
@@ -22,7 +32,10 @@ enum Destination {
     File(Arc<FileLocation>),
 }
 
+#[derive(Clone)]
 pub(in crate::workspace) struct FileLocation {
+    // Diagnostic rows display a message, not the source we compare on visit.
+    source: Option<String>,
     pub(in crate::workspace) path: PathBuf,
     pub(in crate::workspace) at: (usize, usize),
     pub(super) text: String,
@@ -31,6 +44,7 @@ pub(in crate::workspace) struct FileLocation {
 
 impl Destination {
     fn from_target(workspace: &Workspace, target: &Target) -> Option<Self> {
+        let mut source = None;
         let (path, at, text) = match target {
             Target::Grep(hit) => return Some(Self::Search(hit.clone())),
             Target::Path { root, relative } => (root.join(relative), (0, 0), String::new()),
@@ -53,6 +67,9 @@ impl Destination {
                     return None;
                 }
                 let line = doc.line_of(issue.range.start);
+                if doc.line_end(line) - doc.line_start(line) <= 4096 {
+                    source = Some(doc.line(line));
+                }
                 (
                     doc.path()?.to_owned(),
                     (line, issue.range.start - doc.line_start(line)),
@@ -67,6 +84,7 @@ impl Destination {
                 {
                     return None;
                 }
+                source = hit.complete_line().map(str::to_owned);
                 (
                     hit.path.clone(),
                     (hit.line, hit.column),
@@ -84,11 +102,53 @@ impl Destination {
         };
         let code = matches!(target, Target::Lookup(hit) if hit.symbol.is_none());
         Some(Self::File(Arc::new(FileLocation {
+            source,
             path,
             at,
             text,
             code,
         })))
+    }
+
+    fn resolve_line(&self, doc: &Document) -> Result<usize, &'static str> {
+        let (line, _) = self.position();
+        let source = match self {
+            Self::Search(hit) => hit.text(),
+            Self::File(location) => {
+                let Some(source) = location.source.as_deref() else {
+                    return Ok(line);
+                };
+                source
+            }
+        };
+        let matches = |row| {
+            row < doc.line_count()
+                && doc.line_end(row) - doc.line_start(row) == source.len()
+                && doc.line_bytes(row).eq(source.bytes())
+        };
+        if matches(line) {
+            return Ok(line);
+        }
+        // Never guess between duplicates or scan a whole file on the input thread.
+        if source.len() > 4096 || source.trim().is_empty() {
+            return Err("Stale Quickfix entry; pin fresh results");
+        }
+        let mut nearby =
+            (line.saturating_sub(50)..=line.saturating_add(50)).filter(|&row| matches(row));
+        let Some(row) = nearby.next() else {
+            return Err("Stale Quickfix entry; no nearby match");
+        };
+        if nearby.next().is_some() {
+            return Err("Stale Quickfix entry; multiple nearby matches");
+        }
+        Ok(row)
+    }
+
+    fn relocate(&mut self, line: usize) {
+        match self {
+            Self::Search(hit) => hit.relocate(line),
+            Self::File(location) => Arc::make_mut(location).at.0 = line,
+        }
     }
 
     fn text(&self) -> &str {
@@ -217,12 +277,72 @@ impl Workspace {
             format!("Pinned {} quickfix entries", entries.len())
         };
         self.picker = None;
+        self.panes.quickfix.newer.clear();
+        self.replace_quickfix(
+            SavedList {
+                entries,
+                position: Position::Unvisited,
+                caret_row: 0,
+            },
+            false,
+        );
+    }
+
+    pub(in crate::workspace) fn swap_quickfix(&mut self) {
+        let Some(previous) = self.panes.quickfix.older.pop() else {
+            self.message = "No previous Quickfix list in this tab".into();
+            return;
+        };
+        self.replace_quickfix(previous, false);
+    }
+
+    pub(in crate::workspace) fn cycle_quickfix(&mut self, newer: bool) {
         let list = &mut self.panes.quickfix;
-        list.entries = entries;
-        list.position = Position::Unvisited;
+        let next = if newer {
+            list.newer.pop()
+        } else {
+            list.older.pop()
+        };
+        let Some(next) = next else {
+            self.message = if newer {
+                "Already at newest Quickfix list"
+            } else {
+                "Already at oldest Quickfix list"
+            }
+            .into();
+            return;
+        };
+        self.replace_quickfix(next, !newer);
+    }
+
+    fn replace_quickfix(&mut self, next: SavedList, keep_as_newer: bool) {
+        let caret_row = self
+            .quickfix_buffer_mut()
+            .map(|buffer| buffer.cursor_line());
+        let list = &mut self.panes.quickfix;
+        let saved = SavedList {
+            caret_row: caret_row.unwrap_or_else(|| list.selection()),
+            entries: std::mem::replace(&mut list.entries, next.entries),
+            position: std::mem::replace(&mut list.position, next.position),
+        };
+        if !saved.entries.is_empty() {
+            if keep_as_newer {
+                list.newer.push(saved);
+            } else {
+                list.older.push(saved);
+                // Bound both the number of tasks and retained source excerpts.
+                while list.older.len() > 8
+                    || list.older.iter().map(|l| l.entries.len()).sum::<usize>() > 2 * MAX_ENTRIES
+                {
+                    list.older.remove(0);
+                }
+            }
+        }
+        list.relocation = None;
         list.generation = list.generation.wrapping_add(1);
         self.reset_quickfix_selection();
         self.show_quickfix_window();
+        self.reveal_quickfix_entry(next.caret_row);
     }
 
     fn quickfix_candidates(&self) -> Arc<[Candidate]> {
@@ -286,6 +406,7 @@ impl Workspace {
             return;
         }
         list.entries.remove(index);
+        list.relocation = None;
         list.generation = list.generation.wrapping_add(1);
         list.position = match list.position {
             Position::Visited(at) if at == index => Position::Gap(at),
@@ -355,10 +476,59 @@ impl Workspace {
         )
     }
 
-    pub(in crate::workspace) fn finish_quickfix_open(&mut self, generation: u64, index: usize) {
-        if self.panes.quickfix.generation == generation {
-            self.panes.quickfix.position = Position::Visited(index);
-            self.reveal_quickfix_entry(index);
+    pub(in crate::workspace) fn check_quickfix_line(
+        &self,
+        index: usize,
+        doc: &Document,
+    ) -> Result<usize, &'static str> {
+        self.panes.quickfix.entries[index].1.resolve_line(doc)
+    }
+
+    pub(in crate::workspace) fn confirm_quickfix_line(
+        &mut self,
+        index: usize,
+        line: &mut usize,
+        result: Result<usize, &'static str>,
+    ) -> bool {
+        let list = &mut self.panes.quickfix;
+        let previous = list.relocation.take();
+        match result {
+            Err(error) => self.message = error.into(),
+            Ok(row) if row == *line || previous == Some((index, row)) => {
+                *line = row;
+                return true;
+            }
+            Ok(row) => {
+                list.relocation = Some((index, row));
+                self.message = format!(
+                    "Stale Quickfix entry; repeat visit to relocate to line {}",
+                    row + 1
+                );
+            }
         }
+        false
+    }
+
+    pub(in crate::workspace) fn finish_quickfix_open(
+        &mut self,
+        generation: u64,
+        index: usize,
+        line: usize,
+    ) {
+        let list = &mut self.panes.quickfix;
+        if list.generation != generation {
+            return;
+        }
+        list.position = Position::Visited(index);
+        let (label, destination) = &mut list.entries[index];
+        if destination.position().0 != line {
+            destination.relocate(line);
+            if let Some((path, _)) = label.rsplit_once(':') {
+                *label = format!("{path}:{}", line + 1);
+            }
+            list.generation = list.generation.wrapping_add(1);
+            self.reset_quickfix_selection();
+        }
+        self.reveal_quickfix_entry(index);
     }
 }

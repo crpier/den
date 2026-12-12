@@ -118,7 +118,8 @@ with TemporaryDirectory(prefix="den-python-lsp-") as directory:
     try:
         session.wait_for(b"ty not found on PATH")
         session.send(b"gq")
-        session.wait_for(b"Formatting failed: ruff")
+        # The preceding ty message shares a cell in “Formatting”.
+        session.wait_for(b"failed: ruff not found")
         session.send(b":qa!\r")
         session.finish()
         assert main.read_bytes() == original
@@ -321,7 +322,7 @@ with TemporaryDirectory(prefix="den-ruff-lint-") as directory:
         assert seen.read_bytes() == b"original\n"
         send_wait(b"\x1b[27u", b"UNSAVED-LINT")
         assert seen.read_bytes() == b"updated_original\n"
-        send_wait(b"d;", b"Diagnostics")
+        send_wait(b"g;", b"Diagnostics")
         assert source.read_bytes() == b"original\n"
         session.send(b"\x1b[27u:q!\r")
         session.finish()

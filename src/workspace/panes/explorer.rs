@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod draft;
 mod files;
 mod follow;
 mod git;
@@ -56,25 +57,33 @@ struct Entry {
 enum Kind {
     Directory { expanded: bool },
     File(Identity),
+    // Draft rows carry their parent path, never a path inferred from editable text.
+    New(Creation),
+}
+
+#[derive(Clone, Copy)]
+enum Creation {
+    File,
+    Directory,
 }
 
 impl Entry {
-    fn prefix(&self) -> String {
-        let icon = match self.kind {
+    fn marker(&self) -> char {
+        match self.kind {
             Kind::Directory { expanded: true } => '▾',
             Kind::Directory { expanded: false } => '▸',
             Kind::File(_) => FILE,
-        };
-        format!("{}{icon} ", "  ".repeat(self.depth))
+            Kind::New(Creation::File) => '+',
+            Kind::New(Creation::Directory) => '⊞',
+        }
+    }
+
+    fn prefix(&self) -> String {
+        format!("{}{} ", "  ".repeat(self.depth), self.marker())
     }
 
     fn prefix_len(&self) -> usize {
-        self.depth * 2
-            + match self.kind {
-                Kind::Directory { .. } => '▸'.len_utf8(),
-                Kind::File(_) => FILE.len_utf8(),
-            }
-            + 1
+        self.depth * 2 + self.marker().len_utf8() + 1
     }
 }
 
@@ -125,20 +134,21 @@ enum Placement {
     Window,
     Left,
     Refresh,
+    Browse,
 }
 
 #[derive(Clone)]
 struct Change {
     row: usize,
     source: PathBuf,
-    identity: Identity,
     action: Action,
 }
 
 #[derive(Clone)]
 enum Action {
-    Rename(PathBuf),
-    Trash,
+    Rename(PathBuf, Identity),
+    Trash(Identity),
+    Create(Creation),
 }
 
 struct Applying {
@@ -266,13 +276,18 @@ impl Workspace {
             followed: explorer.followed_line() == Some(line),
             kind: match entry.kind {
                 Kind::Directory { expanded } => RowKind::Directory { expanded },
+                Kind::New(Creation::File) => RowKind::NewFile,
+                Kind::New(Creation::Directory) => RowKind::NewDirectory,
                 Kind::File(_) if is_trashed(text, entry) => RowKind::Trash,
                 Kind::File(_) if text.get(entry.prefix_len()..) != Some(&entry.name) => {
                     RowKind::Rename
                 }
                 Kind::File(_) => RowKind::File,
             },
-            git: if matches!(entry.kind, Kind::Directory { expanded: true }) {
+            git: if matches!(
+                entry.kind,
+                Kind::Directory { expanded: true } | Kind::New(_)
+            ) {
                 None
             } else {
                 explorer.git.mark(&entry.path)
@@ -289,21 +304,16 @@ impl Workspace {
     }
 
     pub(super) fn open_explorer(&mut self, left: bool) -> Option<Effect> {
-        if left
-            && let Some(window) = self.panes.explorer_left
-            && let Some(id) = self.pane_document_id(window)
-            && self.is_explorer(id)
-            && self.left_explorer_window(id) == Some(window)
-        {
-            self.focus_existing_pane(window);
-            return None;
-        }
         let placement = if left {
             Placement::Left
         } else {
             Placement::Window
         };
-        if let Some(root) = &self.project_root {
+        let root = self
+            .project_root
+            .as_deref()
+            .or_else(|| self.comparison_root());
+        if let Some(root) = root {
             if let Some(id) = self.explorer_for_root(root) {
                 self.place_explorer(id, placement);
                 return None;
@@ -312,9 +322,9 @@ impl Workspace {
             self.place_explorer(self.active_document_id(), placement);
             return None;
         }
-        let (start, find_root) = if let Some(root) = &self.project_root {
-            (root.clone(), false)
-        } else if let Some(parent) = self.document.path().and_then(Path::parent) {
+        let (start, find_root) = if let Some(root) = root {
+            (root.to_owned(), false)
+        } else if let Some(parent) = self.document.local_source_path().and_then(Path::parent) {
             (parent.to_path_buf(), true)
         } else {
             match std::env::current_dir() {
@@ -325,6 +335,13 @@ impl Workspace {
                 }
             }
         };
+        if left && find_root {
+            let root = crate::project_path::checkout(&start);
+            if let Some(id) = self.explorer_for_root(root.as_deref().unwrap_or(&start)) {
+                self.place_explorer(id, placement);
+                return None;
+            }
+        }
         self.start_explorer_scan(start, find_root, BTreeSet::new(), placement, 0)
     }
 
@@ -393,6 +410,14 @@ impl Workspace {
         }
     }
 
+    fn visible_explorer_sidebar(&self) -> Option<PaneId> {
+        let window = self.panes.explorer_left?;
+        let id = self
+            .pane_document_id(window)
+            .filter(|&id| self.is_explorer(id))?;
+        self.left_explorer_window(id)
+    }
+
     fn explorer_split(&self) -> Option<super::Tree> {
         (self.pane_count() < super::MAX_PANES)
             .then(|| {
@@ -405,8 +430,9 @@ impl Workspace {
 
     fn place_explorer(&mut self, id: DocumentId, placement: Placement) {
         if matches!(placement, Placement::Left) {
-            if let Some(window) = self.left_explorer_window(id) {
+            if let Some(window) = self.visible_explorer_sidebar() {
                 self.focus_existing_pane(window);
+                self.switch_window_buffer(id);
             } else if let Some(tree) = self.explorer_split() {
                 self.show_document(id, Some(tree));
                 self.panes.explorer_left = Some(self.active_pane());
@@ -429,6 +455,8 @@ impl Workspace {
                     || self.modal.mode() != super::Mode::Normal
                     || self.prompt.is_some()
                     || self.picker.is_some()
+                    || self.panes.explorers.review.is_some()
+                    || self.explorer_is_applying()
                 {
                     return;
                 }
@@ -439,12 +467,15 @@ impl Workspace {
                         return;
                     }
                 };
-                if matches!(pending.placement, Placement::Refresh) {
+                if matches!(pending.placement, Placement::Browse) {
+                    self.browse_explorer(explorer, pending.row);
+                } else if matches!(pending.placement, Placement::Refresh) {
                     let doc = Document::from_text(&explorer.text());
                     self.replace_explorer_listing(explorer, doc, pending.row);
                 } else if let Some(id) = self.explorer_for_root(&explorer.root) {
                     self.place_explorer(id, pending.placement);
                 } else if matches!(pending.placement, Placement::Left)
+                    && self.visible_explorer_sidebar().is_none()
                     && self.explorer_split().is_none()
                 {
                     self.message = "Not enough room for the explorer split".into();
@@ -487,8 +518,9 @@ impl Workspace {
         self.prepare_active_viewport();
     }
 
-    fn replace_explorer_listing(&mut self, explorer: Explorer, document: Document, row: usize) {
+    fn replace_explorer_listing(&mut self, explorer: Explorer, mut document: Document, row: usize) {
         let id = self.active_document_id();
+        document.resume_after_revision(self.document.revision());
         self.document = document;
         self.panes.explorers.items.insert(id, explorer);
         self.view = DocumentView::default();
@@ -505,7 +537,7 @@ impl Workspace {
 
     pub(in crate::workspace) fn refresh_explorer(&mut self, discard_edits: bool) -> Option<Effect> {
         if self.document.is_dirty() && !discard_edits {
-            self.message = "Apply or undo pending explorer edits first; :e! discards them".into();
+            self.message = ":w review · u undo · :e! discard pending explorer edits".into();
             return None;
         }
         let explorer = self.panes.explorers.items.get(&self.active_document_id())?;
@@ -525,29 +557,43 @@ impl Workspace {
         let entry = explorer.rows.get(row)?;
         match entry.kind {
             Kind::Directory { .. } => {
-                if self.document.is_dirty() {
-                    self.message = "Apply or undo explorer edits before changing the tree".into();
-                    return None;
-                }
                 let mut folders = explorer.expanded.clone();
                 crate::workspace::tree_listing::toggle(&mut folders, &entry.path);
                 self.start_explorer_scan(
                     explorer.root.clone(),
                     false,
                     folders,
-                    Placement::Refresh,
+                    Placement::Browse,
                     row,
                 )
             }
+            Kind::New(_) => {
+                self.message = "Not yet created · :w review · u undo".into();
+                None
+            }
             Kind::File(_) => {
                 if is_trashed(&self.document.line(row), entry) {
-                    self.message = "This entry is queued for Trash".into();
+                    self.message = "Queued for Trash · :w review · u undo".into();
                     return None;
                 }
                 let intent = if self.left_explorer_window(self.active_document_id())
                     == Some(self.active_pane())
                 {
-                    let windows = self.panes.ids();
+                    let windows: Vec<_> = self
+                        .panes
+                        .ids()
+                        .into_iter()
+                        .filter(|&id| self.diff_viewer(id).is_none())
+                        .collect();
+                    if windows.len() == 1
+                        && let Some(comparison) = self.tab_diff_pane()
+                    {
+                        return self.request_open(
+                            entry.path.clone(),
+                            Some(crate::editing::panes::Axis::Columns),
+                            OpenIntent::ExplorerFile(comparison),
+                        );
+                    }
                     self.panes
                         .previous
                         .filter(|id| windows.contains(id) && *id != self.active_pane())
@@ -574,14 +620,20 @@ impl Workspace {
         for edit in &transaction.edits {
             let start = self.document.line_of(edit.range.start);
             let valid = explorer.rows.get(start).is_some_and(|row| {
-                matches!(row.kind, Kind::File(_))
+                matches!(row.kind, Kind::File(_) | Kind::New(_))
                     && edit.range.start >= self.document.line_start(start) + row.prefix_len()
                     && edit.range.end <= self.document.line_end(start)
                     && !is_trashed(&self.document.line(start), row)
                     && !edit.text.chars().any(forbidden)
+                    && self.document.line_end(start)
+                        - self.document.line_start(start)
+                        - row.prefix_len()
+                        - edit.range.len()
+                        + edit.text.len()
+                        <= 255
             });
             if !valid {
-                self.message = "Edit file names only; use dd to queue a file for Trash".into();
+                self.message = "Edit names only (max 255 bytes); dd queues a file for Trash".into();
                 return false;
             }
         }
@@ -592,6 +644,10 @@ impl Workspace {
         let explorer = &self.panes.explorers.items[&self.active_document_id()];
         let mut edits = Vec::new();
         for (line, row) in explorer.rows.iter().enumerate().skip(start).take(count) {
+            if matches!(row.kind, Kind::New(_)) {
+                self.message = "Not yet created · :w review · u undo".into();
+                return;
+            }
             if !matches!(row.kind, Kind::File(_)) {
                 self.message = "Directory deletion is not supported by the explorer".into();
                 return;
@@ -649,8 +705,10 @@ impl Workspace {
                         };
                         let from = display(&change.source);
                         match &change.action {
-                            Action::Rename(to) => format!("Rename  {from} → {}", display(to)),
-                            Action::Trash => format!("Trash   {from}"),
+                            Action::Create(Creation::File) => format!("New file  {from}"),
+                            Action::Create(Creation::Directory) => format!("New dir   {from}/"),
+                            Action::Rename(to, _) => format!("Rename  {from} → {}", display(to)),
+                            Action::Trash(_) => format!("Trash   {from}"),
                         }
                     })
                     .collect();
@@ -664,6 +722,15 @@ impl Workspace {
             }
             Err(error) => self.message = error,
         }
+    }
+
+    pub fn reviewing_explorer(&self) -> bool {
+        self.panes.explorers.review.is_some()
+    }
+
+    pub(crate) fn explorer_review_fits(&self) -> bool {
+        let area = self.editing_area();
+        area.width >= 26 && area.height >= 6
     }
 
     pub(crate) fn explorer_review(&self) -> Option<(&[String], usize)> {
@@ -683,7 +750,11 @@ impl Workspace {
                 review.offset = (review.offset + 1).min(review.labels.len() - 1)
             }
             Input::Char('k') | Input::Up => review.offset = review.offset.saturating_sub(1),
-            Input::Enter => {
+            Input::Char('g') if self.explorer_origin() == review.origin => {
+                self.land_explorer_cursor(review.changes[review.offset].row);
+                return None;
+            }
+            Input::Enter if self.explorer_review_fits() => {
                 if self.explorer_origin() != review.origin {
                     self.message = "Explorer apply canceled: editing context changed".into();
                     return None;
@@ -694,7 +765,7 @@ impl Workspace {
                             return false;
                         };
                         let matches = path == change.source
-                            || matches!(&change.action, Action::Rename(to) if path == to);
+                            || matches!(&change.action, Action::Rename(to, _) if path == to);
                         let saving = if id == self.active_document_id() {
                             self.saving
                         } else {
@@ -769,12 +840,7 @@ impl Workspace {
                     }
                 })
                 .collect();
-            let mut doc = Document::from_text(&explorer.text());
-            let next = draft.join("\n");
-            if explorer.text() != next {
-                let replaced = doc.apply(Transaction::replace(0..doc.len(), next), 0, 0);
-                debug_assert!(replaced.is_ok(), "new explorer snapshot has valid bounds");
-            }
+            let doc = explorer.project_draft(draft);
             self.replace_explorer_listing(explorer, doc, cursor);
         }
         if let Some(error) = &applied.failure
@@ -820,6 +886,8 @@ pub(crate) struct ExplorerRow<'a> {
 pub(crate) enum RowKind {
     Directory { expanded: bool },
     File,
+    NewFile,
+    NewDirectory,
     Rename,
     Trash,
 }
@@ -836,37 +904,40 @@ fn is_trashed(line: &str, entry: &Entry) -> bool {
 fn plan(explorer: &Explorer, doc: &Document) -> Result<Vec<Change>, String> {
     let mut changes = Vec::new();
     for (index, row) in explorer.rows.iter().enumerate() {
-        let Kind::File(identity) = &row.kind else {
-            continue;
-        };
         let line = doc.line(index);
-        let action = if is_trashed(&line, row) {
-            Action::Trash
-        } else {
-            let name = line
-                .get(row.prefix_len()..)
-                .ok_or("The explorer listing is invalid")?;
-            if name == row.name {
-                continue;
+        let name = line
+            .get(row.prefix_len()..)
+            .ok_or("Invalid explorer listing")?;
+        let (source, action) = match &row.kind {
+            Kind::Directory { .. } => continue,
+            Kind::File(identity) if is_trashed(&line, row) => {
+                (row.path.clone(), Action::Trash(identity.clone()))
             }
-            if name.is_empty()
+            Kind::File(_) if name == row.name => continue,
+            _ if name.is_empty()
                 || name == "."
                 || name == ".."
                 || name.eq_ignore_ascii_case(".git")
                 || name.chars().any(forbidden)
-                || name.len() > 255
+                || name.len() > 255 =>
             {
-                return Err(format!("Invalid name on explorer row {}", index + 1));
+                return Err(format!(
+                    "Invalid name on explorer row {} · edit or u undo",
+                    index + 1
+                ));
             }
-            Action::Rename(row.path.with_file_name(name))
+            Kind::New(kind) => (row.path.join(name), Action::Create(*kind)),
+            Kind::File(identity) => (
+                row.path.clone(),
+                Action::Rename(row.path.with_file_name(name), identity.clone()),
+            ),
         };
         if changes.len() == MAX_CHANGES {
             return Err(format!("Review at most {MAX_CHANGES} changes at a time"));
         }
         changes.push(Change {
             row: index,
-            source: row.path.clone(),
-            identity: identity.clone(),
+            source,
             action,
         });
     }

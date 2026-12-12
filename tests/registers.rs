@@ -63,11 +63,55 @@ fn visual_clipboard_yank_cannot_overwrite_a_macro_without_its_mode_transition() 
     assert!(
         matches!(w.handle(Input::Char('y')), Some(Effect::Clipboard {copy: Some(ref text)}) if text == "al")
     );
+    assert_eq!(w.recording_macro(), None);
+    assert!(w.message.contains("Recording a stopped"));
+    assert!(w.message.contains("previous a kept"));
     w.finish_clipboard(Ok(None));
-    keys(&mut w, "xq");
-    assert!(w.message.contains("recording discarded"));
+    keys(&mut w, "x");
     keys(&mut w, "u0@a");
     assert_eq!(text(&w), "#alpha");
+}
+
+#[test]
+fn failed_cut_is_recoverable_locally_and_retry_does_not_repeat_the_edit() {
+    let mut w = workspace("first\nsecond\n");
+    keys(&mut w, "yiw\"+dd");
+    w.finish_clipboard(Err(std::io::Error::other("write failed")));
+    assert!(w.message.contains(":putcut") && w.message.contains(":retrycut"));
+    keys(&mut w, "yiw:retrycut");
+    let Some(Effect::Clipboard { copy: Some(copy) }) = w.handle(Input::Enter) else {
+        panic!("retry");
+    };
+    assert_eq!(copy, "first\n");
+    assert_eq!(text(&w), "second\n");
+    w.finish_clipboard(Ok(None));
+    keys(&mut w, ":putcut");
+    w.handle(Input::Enter);
+    assert_eq!(text(&w), "second\nfirst\n");
+    assert_eq!(register(&w, '"').0, "second");
+    assert!(w.registers.get(name('1')).is_none());
+}
+
+#[test]
+fn oversized_copy_exports_the_original_snapshot_and_does_not_flash() {
+    let original = format!("{}\n", "x".repeat(65_536));
+    let mut w = workspace(&original);
+    keys(&mut w, " yy");
+    assert!(w.message.contains(":copyfile PATH"));
+    assert!(w.yank_deadline().is_none());
+    keys(&mut w, "x:copyfile new file.txt");
+    let Some(Effect::ExportCopy { path, text }) = w.handle(Input::Enter) else {
+        panic!("export");
+    };
+    assert_eq!(path, std::path::Path::new("new file.txt"));
+    assert_eq!(&*text, original);
+    w.finish_clipboard(Err(std::io::Error::other("exists")));
+    assert!(matches!(
+        w.execute(Command::ExportCopy("retry".into())),
+        Some(Effect::ExportCopy { .. })
+    ));
+    w.finish_clipboard(Ok(None));
+    assert!(w.execute(Command::ExportCopy("again".into())).is_none());
 }
 
 #[test]

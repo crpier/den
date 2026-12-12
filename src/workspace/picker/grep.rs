@@ -1,5 +1,8 @@
-use super::{Candidate, MAX_CANDIDATES, Target, capture};
+use super::{Candidate, MAX_CANDIDATES, Target, capture_input};
+use crate::{document::Document, workspace::Workspace};
+use crop::Rope;
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     io,
     os::unix::ffi::OsStrExt,
@@ -9,6 +12,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 const CONTEXT: usize = 6;
@@ -24,6 +28,7 @@ struct FileContext {
     relative: PathBuf,
     label: String,
     lines: Vec<Line>,
+    modified: bool,
 }
 
 #[derive(Clone)]
@@ -31,6 +36,7 @@ pub(in crate::workspace) struct Hit {
     root: Arc<Path>,
     file: Arc<FileContext>,
     index: usize,
+    relocated: Option<usize>,
 }
 
 impl Hit {
@@ -45,9 +51,26 @@ impl Hit {
     pub(in crate::workspace) fn position(&self) -> (usize, usize) {
         let line = &self.file.lines[self.index];
         (
-            line.number - 1,
+            self.relocated.unwrap_or(line.number - 1),
             line.column.expect("match has a column") - 1,
         )
+    }
+
+    pub(super) fn modified(&self) -> bool {
+        self.file.modified
+    }
+
+    pub(in crate::workspace) fn still_matches(&self, document: &Document) -> bool {
+        let (line, column) = self.position();
+        document.path() == Some(self.path().as_path())
+            && line < document.line_count()
+            && column <= self.text().len()
+            && document.line_end(line) - document.line_start(line) == self.text().len()
+            && document.line_bytes(line).eq(self.text().bytes())
+    }
+
+    pub(super) fn relocate(&mut self, line: usize) {
+        self.relocated = Some(line);
     }
 
     pub(super) fn text(&self) -> &str {
@@ -63,7 +86,13 @@ impl Hit {
             .iter()
             .skip_while(move |line| line.number < first)
             .take_while(move |line| line.number < first.saturating_add(rows))
-            .map(move |line| (line.number, line.text.as_str(), line.number == target))
+            .filter_map(move |line| {
+                // A moved match no longer vouches for its original neighbors.
+                if let Some(row) = self.relocated {
+                    return (line.number == target).then_some((row + 1, line.text.as_str(), true));
+                }
+                Some((line.number, line.text.as_str(), line.number == target))
+            })
     }
 }
 
@@ -75,66 +104,187 @@ pub(super) enum Pattern {
     Todo,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(in crate::workspace) struct Options {
+    pub(in crate::workspace) case: Case,
+    pub(in crate::workspace) disk_only: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::workspace) enum Case {
+    #[default]
+    Sensitive,
+    Ignore,
+    Smart,
+}
+
+impl Case {
+    pub(in crate::workspace) fn toggle(&mut self) {
+        *self = match self {
+            Self::Sensitive => Self::Ignore,
+            Self::Ignore => Self::Smart,
+            Self::Smart => Self::Sensitive,
+        };
+    }
+
+    pub(in crate::workspace) fn label(self) -> &'static str {
+        match self {
+            Self::Sensitive => "Aa",
+            Self::Ignore => "aa",
+            Self::Smart => "Smart",
+        }
+    }
+}
+
+pub(super) struct Inputs {
+    options: Options,
+    buffers: BTreeMap<PathBuf, Rope>,
+}
+
+impl Inputs {
+    pub(super) fn new(workspace: &Workspace, options: Options) -> Self {
+        let mut buffers = BTreeMap::new();
+        if !options.disk_only {
+            for (_, document) in workspace.open_documents() {
+                if document.is_dirty()
+                    && let Some(path) = document.path()
+                {
+                    buffers.insert(path.to_owned(), document.snapshot());
+                }
+            }
+        }
+        Self { options, buffers }
+    }
+}
+
 pub(super) fn discover(
     root: Arc<Path>,
     query: &str,
     pattern: Pattern,
+    inputs: Inputs,
     canceled: &AtomicBool,
-) -> io::Result<Arc<[Candidate]>> {
-    let mut command = Command::new("rg");
-    match pattern {
-        Pattern::Literal => command.args(["--fixed-strings", "--case-sensitive"]),
-        Pattern::Word => command.args(["--fixed-strings", "--case-sensitive", "--word-regexp"]),
-        Pattern::Regex { whole_word } => {
-            if whole_word {
-                command.arg("--word-regexp");
-            }
-            command.arg("--smart-case")
+) -> io::Result<super::Output> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buffers = inputs.buffers;
+    buffers.retain(|path, _| path.starts_with(&root));
+    // Let rg decide which paths belong in this search. A modified ignored
+    // file must not suddenly become searchable, even if it has no disk hit.
+    let mut overrides = BTreeMap::new();
+    if !buffers.is_empty() {
+        let mut files = Command::new("rg");
+        if matches!(pattern, Pattern::Todo) {
+            files.args(["--hidden", "--no-require-git", "--glob=!.git"]);
         }
-        Pattern::Todo => command.args([
-            "--case-sensitive",
-            "--hidden",
-            "--no-require-git",
-            "--glob=!.git",
-        ]),
-    };
-    let (status, output) = capture(
-        command
-            .current_dir(&*root)
-            .args([
-                "--no-config",
-                "--color=never",
-                "--no-heading",
-                "--with-filename",
-                "--null",
-                "--line-number",
-                "--column",
-                "--no-context-separator",
-                "--sort=path",
-                "--context",
-            ])
-            .arg(CONTEXT.to_string())
-            .args(["-e", query, "--", "."]),
-        "ripgrep",
-        MAX_OUTPUT,
-        canceled,
-    )?;
-    match status.code() {
-        Some(0) => parse(root, &output, canceled),
-        Some(1) => Ok(Arc::new([])),
-        _ => Err(io::Error::other(
-            if matches!(pattern, Pattern::Regex { .. }) {
-                "ripgrep could not search (check regex or directory)"
-            } else {
-                "ripgrep could not search the worktree"
-            },
-        )),
+        let (status, paths) = capture_input(
+            files
+                .current_dir(&root)
+                .args(["--no-config", "--files", "--null", "--", "."]),
+            "ripgrep",
+            MAX_OUTPUT,
+            canceled,
+            None,
+            deadline,
+        )?;
+        if !matches!(status.code(), Some(0 | 1)) {
+            return Err(io::Error::other("ripgrep could not list project files"));
+        }
+        for path in paths.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+            if buffers.is_empty() {
+                break;
+            }
+            if canceled.load(Ordering::Relaxed) {
+                return Err(io::Error::other("Picker canceled"));
+            }
+            let path = Path::new(OsStr::from_bytes(path));
+            let path = path.strip_prefix(".").unwrap_or(path);
+            if let Some(text) = buffers.remove(&root.join(path)) {
+                overrides.insert(path.to_owned(), text);
+            }
+        }
     }
+    if overrides.len() > 64 || overrides.values().map(Rope::byte_len).sum::<usize>() > MAX_OUTPUT {
+        return Err(io::Error::other(
+            "Over 64 modified files or 32 MiB; Ctrl-d for disk only",
+        ));
+    }
+    let mut candidates = Vec::new();
+    let mut remaining = MAX_OUTPUT;
+    let mut search = |input: Option<(&Path, Rope)>| -> io::Result<()> {
+        let mut command = Command::new("rg");
+        match pattern {
+            Pattern::Literal => command.arg("--fixed-strings"),
+            Pattern::Word => command.args(["--fixed-strings", "--word-regexp"]),
+            Pattern::Regex { whole_word: true } => command.arg("--word-regexp"),
+            Pattern::Regex { whole_word: false } => &mut command,
+            Pattern::Todo => command.args(["--hidden", "--no-require-git", "--glob=!.git"]),
+        };
+        command.arg(match inputs.options.case {
+            Case::Sensitive => "--case-sensitive",
+            Case::Ignore => "--ignore-case",
+            Case::Smart => "--smart-case",
+        });
+        let path = input.as_ref().map(|(path, _)| *path);
+        let (status, output) = capture_input(
+            command
+                .current_dir(&root)
+                .args([
+                    "--no-config",
+                    "--color=never",
+                    "--no-heading",
+                    "--with-filename",
+                    "--null",
+                    "--line-number",
+                    "--column",
+                    "--no-context-separator",
+                    "--sort=path",
+                    "--context",
+                ])
+                .arg(CONTEXT.to_string())
+                .args(["-e", query, "--", if path.is_some() { "-" } else { "." }]),
+            "ripgrep",
+            remaining,
+            canceled,
+            input.map(|(_, text)| text),
+            deadline,
+        )?;
+        remaining -= output.len();
+        match status.code() {
+            Some(0) => parse(&root, &output, canceled, path, &overrides, &mut candidates),
+            Some(1) => Ok(()),
+            _ => Err(io::Error::other(
+                if matches!(pattern, Pattern::Regex { .. }) {
+                    "ripgrep could not search (check regex or directory)"
+                } else {
+                    "ripgrep could not search the worktree"
+                },
+            )),
+        }
+    };
+    search(None)?;
+    for (path, text) in &overrides {
+        search(Some((path, text.clone())))?;
+    }
+    if !overrides.is_empty() {
+        candidates.sort_by(|a, b| {
+            let (Target::Grep(a), Target::Grep(b)) = (&a.target, &b.target) else {
+                unreachable!("only grep results")
+            };
+            a.file.relative.cmp(&b.file.relative)
+        });
+    }
+    Ok(super::Output::Grep(candidates.into(), overrides.len()))
 }
 
 // With --null, each path ends at NUL (even if the path contains a newline).
 // Matches then have line:column:text and context records have line-text.
-fn parse(root: Arc<Path>, mut bytes: &[u8], canceled: &AtomicBool) -> io::Result<Arc<[Candidate]>> {
+fn parse(
+    root: &Arc<Path>,
+    mut bytes: &[u8],
+    canceled: &AtomicBool,
+    buffer: Option<&Path>,
+    overrides: &BTreeMap<PathBuf, Rope>,
+    candidates: &mut Vec<Candidate>,
+) -> io::Result<()> {
     let malformed = || io::Error::other("Unexpected ripgrep output");
     let positive = |field: &[u8]| {
         std::str::from_utf8(field)
@@ -143,7 +293,6 @@ fn parse(root: Arc<Path>, mut bytes: &[u8], canceled: &AtomicBool) -> io::Result
             .filter(|&n| n > 0)
             .ok_or_else(malformed)
     };
-    let mut candidates = Vec::new();
     let mut file: Option<FileContext> = None;
     while !bytes.is_empty() {
         if canceled.load(Ordering::Relaxed) {
@@ -154,6 +303,11 @@ fn parse(root: Arc<Path>, mut bytes: &[u8], canceled: &AtomicBool) -> io::Result
         let path = path.strip_prefix(".").unwrap_or(path);
         let (record, rest) = split(rest, b'\n').ok_or_else(malformed)?;
         bytes = rest;
+        let path = match buffer {
+            Some(path) => path,
+            None if overrides.contains_key(path) => continue,
+            None => path,
+        };
         let sep = record
             .iter()
             .position(|byte| !byte.is_ascii_digit())
@@ -169,12 +323,13 @@ fn parse(root: Arc<Path>, mut bytes: &[u8], canceled: &AtomicBool) -> io::Result
         };
         if file.as_ref().is_none_or(|f| f.relative != path) {
             if let Some(file) = file.take() {
-                add_hits(&root, file, &mut candidates)?;
+                add_hits(root, file, candidates)?;
             }
             file = Some(FileContext {
                 relative: path.to_owned(),
                 label: path.to_string_lossy().into_owned(),
                 lines: Vec::new(),
+                modified: buffer.is_some(),
             });
         }
         file.as_mut().unwrap().lines.push(Line {
@@ -184,9 +339,9 @@ fn parse(root: Arc<Path>, mut bytes: &[u8], canceled: &AtomicBool) -> io::Result
         });
     }
     if let Some(file) = file {
-        add_hits(&root, file, &mut candidates)?;
+        add_hits(root, file, candidates)?;
     }
-    Ok(candidates.into())
+    Ok(())
 }
 
 fn split(bytes: &[u8], delimiter: u8) -> Option<(&[u8], &[u8])> {
@@ -215,6 +370,7 @@ fn add_hits(
                 root: root.clone(),
                 file: file.clone(),
                 index,
+                relocated: None,
             }),
         });
     }

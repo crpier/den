@@ -12,6 +12,38 @@ use tokio::{
 
 const MAX_STDERR: usize = 16 * 1024;
 
+/// Keep the recovery path next to a failed launch, including in picker rows.
+pub fn tool_start_error(tool: &str, directory: Option<&Path>, error: io::Error) -> io::Error {
+    let kind = error.kind();
+    if kind != io::ErrorKind::NotFound {
+        return io::Error::new(kind, format!("Cannot start {tool}: {error}"));
+    }
+    if let Some(dir) = directory.filter(|dir| !dir.is_dir()) {
+        return io::Error::new(
+            kind,
+            format!("Cannot start {tool} in {}: {error}", dir.display()),
+        );
+    }
+    let remedy = match tool {
+        "git" => "sF lists filesystem files",
+        "rg" => "use / in this file or :e PATH",
+        "ty" | "rust-analyzer" | "ngserver" | "typescript-language-server" | "cargo" => {
+            "Ctrl-Space in Insert completes local words"
+        }
+        "rustfmt" | "prettier" | "ruff" => "install it and retry gq",
+        "wl-paste" | "pbpaste" | "xclip" => "p puts the editor register",
+        "pi" => "install it and retry :pi",
+        "curl" => "use :e PATH for local files",
+        "gio" => "install it and retry the Trash operation",
+        "hunspell" => "install it with a dictionary and retry z=",
+        _ => return io::Error::new(kind, format!("{tool} not found on PATH")),
+    };
+    io::Error::new(
+        kind,
+        format!("{tool} not found on PATH; :health {tool}; {remedy}"),
+    )
+}
+
 /// Run a child with bounded output; the caller sets its operation's timeout.
 pub(super) async fn run(
     tool: &str,
@@ -44,13 +76,7 @@ pub(super) async fn run_with_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                format!("{tool} not found on PATH")
-            } else {
-                format!("{tool}: {error}")
-            }
-        })?;
+        .map_err(|error| tool_start_error(tool, Some(directory), error).to_string())?;
     let stdout = child
         .stdout
         .take()

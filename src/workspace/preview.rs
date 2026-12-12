@@ -101,7 +101,7 @@ impl PreviewCursor {
 impl PreviewContent {
     fn binding(&self) -> &'static [char] {
         match self {
-            Self::Diagnostics => &['d', ';'],
+            Self::Diagnostics => &['g', ';'],
             Self::Git { .. } | Self::ComparisonHunk { .. } => &['g', '/'],
             Self::Symbol(_) | Self::LinkDestination(_) => &['K'],
             Self::Blame(_) => &['g', 'l'],

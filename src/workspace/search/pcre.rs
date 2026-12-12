@@ -80,7 +80,7 @@ fn error_message(code: i32) -> String {
 fn with_matcher<T>(
     pattern: &str,
     canceled: &AtomicBool,
-    multiline: bool,
+    options: u32,
     run: impl FnOnce(&Matcher, &Budget<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     let budget = Budget {
@@ -100,15 +100,7 @@ fn with_matcher<T>(
             pcre2_compile_8(
                 source.as_ptr(),
                 source.len(),
-                PCRE2_UTF
-                    | PCRE2_UCP
-                    | if multiline {
-                        PCRE2_MULTILINE
-                    } else {
-                        PCRE2_DOLLAR_ENDONLY
-                    }
-                    | PCRE2_AUTO_CALLOUT
-                    | PCRE2_NEVER_BACKSLASH_C,
+                PCRE2_UTF | PCRE2_UCP | options | PCRE2_AUTO_CALLOUT | PCRE2_NEVER_BACKSLASH_C,
                 &mut code_error,
                 &mut error_at,
                 null_mut(),
@@ -153,39 +145,44 @@ pub(in crate::workspace) fn filter<'a>(
     texts: impl Iterator<Item = &'a str>,
     canceled: &AtomicBool,
 ) -> Result<Vec<usize>, String> {
-    with_matcher(pattern, canceled, false, |matcher, budget| {
-        let mut matches = Vec::new();
-        for (index, text) in texts.enumerate() {
+    with_matcher(
+        pattern,
+        canceled,
+        PCRE2_DOLLAR_ENDONLY,
+        |matcher, budget| {
+            let mut matches = Vec::new();
+            for (index, text) in texts.enumerate() {
+                if budget.expired() {
+                    return Err(budget.error());
+                }
+                // SAFETY: valid UTF-8 input and live handles, with a boundary at offset zero.
+                let rc = unsafe {
+                    pcre2_match_8(
+                        matcher.code,
+                        text.as_ptr(),
+                        text.len(),
+                        0,
+                        PCRE2_NO_UTF_CHECK,
+                        matcher.data,
+                        matcher.context,
+                    )
+                };
+                if rc >= 0 {
+                    matches.push(index);
+                } else if rc != PCRE2_ERROR_NOMATCH {
+                    return Err(if budget.expired() {
+                        budget.error()
+                    } else {
+                        format!("Regex filter failed: {}", error_message(rc))
+                    });
+                }
+            }
             if budget.expired() {
                 return Err(budget.error());
             }
-            // SAFETY: valid UTF-8 input and live handles, with a boundary at offset zero.
-            let rc = unsafe {
-                pcre2_match_8(
-                    matcher.code,
-                    text.as_ptr(),
-                    text.len(),
-                    0,
-                    PCRE2_NO_UTF_CHECK,
-                    matcher.data,
-                    matcher.context,
-                )
-            };
-            if rc >= 0 {
-                matches.push(index);
-            } else if rc != PCRE2_ERROR_NOMATCH {
-                return Err(if budget.expired() {
-                    budget.error()
-                } else {
-                    format!("Regex filter failed: {}", error_message(rc))
-                });
-            }
-        }
-        if budget.expired() {
-            return Err(budget.error());
-        }
-        Ok(matches)
-    })
+            Ok(matches)
+        },
+    )
 }
 
 pub(in crate::workspace) fn match_ranges(
@@ -193,8 +190,45 @@ pub(in crate::workspace) fn match_ranges(
     text: &str,
     canceled: &AtomicBool,
 ) -> Result<Vec<std::ops::Range<usize>>, String> {
-    with_matcher(pattern, canceled, true, |matcher, budget| {
-        scan(matcher, budget, text)
+    regex_ranges(pattern, text, canceled, false)
+}
+
+pub(super) fn regex_ranges(
+    pattern: &str,
+    text: &str,
+    canceled: &AtomicBool,
+    insensitive: bool,
+) -> Result<Vec<std::ops::Range<usize>>, String> {
+    let options = PCRE2_MULTILINE | if insensitive { PCRE2_CASELESS } else { 0 };
+    with_matcher(pattern, canceled, options, |matcher, budget| {
+        let mut ranges = Vec::new();
+        scan(matcher, budget, text, 0, MAX_MATCHES, false, &mut ranges)?;
+        Ok(ranges)
+    })
+}
+
+/// Each logical line is its own subject, sharing a compiled regex and budget.
+pub(super) fn line_ranges(
+    pattern: &str,
+    text: &str,
+    canceled: &AtomicBool,
+    global: bool,
+    insensitive: bool,
+    limit: usize,
+) -> Result<Vec<std::ops::Range<usize>>, String> {
+    let options = PCRE2_DOLLAR_ENDONLY | if insensitive { PCRE2_CASELESS } else { 0 };
+    with_matcher(pattern, canceled, options, |matcher, budget| {
+        let mut base = 0;
+        let mut ranges = Vec::new();
+        for row in text.split('\n') {
+            let line = row
+                .strip_suffix('\r')
+                .filter(|_| base + row.len() < text.len())
+                .unwrap_or(row);
+            scan(matcher, budget, line, base, limit, !global, &mut ranges)?;
+            base += row.len() + 1;
+        }
+        Ok(ranges)
     })
 }
 
@@ -202,8 +236,11 @@ fn scan(
     matcher: &Matcher,
     budget: &Budget<'_>,
     text: &str,
-) -> Result<Vec<std::ops::Range<usize>>, String> {
-    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    base: usize,
+    limit: usize,
+    first_only: bool,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) -> Result<(), String> {
     let mut offset = 0;
     let mut after_empty = false;
     loop {
@@ -258,13 +295,20 @@ fn scan(
         {
             return Err("Search produced an invalid match range".into());
         }
-        if let Some(last) = ranges.last_mut().filter(|last| last.start == start) {
-            last.end = end;
+        if let Some(last) = ranges.last_mut().filter(|last| last.start == base + start) {
+            last.end = base + end;
         } else {
-            if ranges.len() == MAX_MATCHES {
-                return Err("Search exceeded 250,000 matches".into());
+            if ranges.len() == limit {
+                return Err(if limit == MAX_MATCHES {
+                    "Search exceeded 250,000 matches".into()
+                } else {
+                    format!("Substitute limited to {limit} matches; narrow the range or pattern")
+                });
             }
-            ranges.push(start..end);
+            ranges.push(base + start..base + end);
+        }
+        if first_only {
+            break;
         }
         // After an empty match, let an anchored, nonempty alternative at
         // that offset consume text before advancing to the next scalar.
@@ -274,7 +318,7 @@ fn scan(
     if budget.expired() {
         return Err(budget.error());
     }
-    Ok(ranges)
+    Ok(())
 }
 
 #[cfg(test)]

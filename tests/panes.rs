@@ -65,11 +65,9 @@ fn hidden_close_choices_and_unadvertised_aliases_cannot_discard() {
     keys(&mut w, "nyS");
     assert!(w.confirming_buffer_close());
     assert!(keys(&mut w, "s").is_none());
-    assert!(
-        w.confirming_buffer_close(),
-        "failed save leaves the target visible"
-    );
-    keys(&mut w, "\x1b");
+    assert!(!w.confirming_buffer_close());
+    assert_eq!(w.prompt().unwrap().text, "w ");
+    keys(&mut w, "\x1b\x1b");
     assert_eq!(text(&w), "!draft");
 }
 
@@ -592,11 +590,13 @@ fn quit_shortcuts_close_only_the_focused_split_and_keep_its_dirty_buffer() {
         assert!(!w.should_quit);
         keys(&mut w, ":quit\n");
         assert!(!w.should_quit, "the hidden draft must still block exit");
-        keys(&mut w, "]b");
+        assert!(w.confirming_buffer_close());
+        keys(&mut w, "\n");
         assert_eq!(text(&w), "unsaved");
         assert!(w.document.is_dirty());
         keys(&mut w, quit);
-        assert_eq!(w.should_quit, quit != ":quit\n");
+        assert_eq!(w.should_quit, quit == "ZQ");
+        assert_eq!(w.confirming_buffer_close(), quit != "ZQ");
     }
 }
 
@@ -612,7 +612,8 @@ fn a_closed_panes_document_stays_loaded_and_dirty_documents_block_exit() {
     assert_eq!(text(&w), "second");
     keys(&mut w, "i!\x1b:close\n:qa\n");
     assert!(!w.should_quit);
-    assert!(w.message.contains("Hidden document"));
+    assert!(w.confirming_buffer_close());
+    keys(&mut w, "\x1b");
     assert_eq!(text(&w), "first");
     fs::write(&b, [255]).unwrap();
     open(&mut w, "sp", &b);

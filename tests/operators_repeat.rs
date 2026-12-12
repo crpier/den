@@ -465,7 +465,7 @@ fn rejected_find_count_keeps_the_previous_repeat_find() {
     keys(&mut w, "fb02d6000fc");
     assert!(w.message.contains("Count exceeds"));
     assert_eq!(text(&w), "a b c tail");
-    keys(&mut w, "d1;");
+    keys(&mut w, "d;");
     assert_eq!(text(&w), " c tail");
 }
 

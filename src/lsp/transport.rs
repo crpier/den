@@ -46,13 +46,7 @@ impl Connection {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::NotFound {
-                    io::Error::new(error.kind(), format!("{program} not found on PATH"))
-                } else {
-                    io::Error::new(error.kind(), format!("cannot start {program}: {error}"))
-                }
-            })?;
+            .map_err(|error| crate::workspace::tool_start_error(program, Some(root), error))?;
         let input = child
             .stdin
             .take()

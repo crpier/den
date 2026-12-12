@@ -1,7 +1,10 @@
 use super::{
-    Action, Applied, Change, Entry, Explorer, Identity, Kind, MAX_DEPTH, MAX_ROWS, git::GitSnapshot,
+    Action, Applied, Change, Creation, Entry, Explorer, Identity, Kind, MAX_DEPTH, MAX_ROWS,
+    git::GitSnapshot,
 };
-use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, open, renameat_with, statat};
+use rustix::fs::{
+    AtFlags, Mode, OFlags, RenameFlags, mkdirat, open, openat, renameat_with, statat,
+};
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -120,8 +123,12 @@ fn check_source(root: &Path, change: &Change) -> io::Result<()> {
             "Source parent moved or changed to a symlink",
         ));
     }
+    let identity = match &change.action {
+        Action::Create(_) => return Ok(()),
+        Action::Rename(_, identity) | Action::Trash(identity) => identity,
+    };
     let metadata = fs::symlink_metadata(&change.source)?;
-    if !metadata.is_file() || Identity::from(&metadata) != change.identity {
+    if !metadata.is_file() || Identity::from(&metadata) != *identity {
         return Err(io::Error::other("Source changed since the tree was read"));
     }
     Ok(())
@@ -131,7 +138,12 @@ fn preflight(root: &Path, changes: &[Change]) -> Result<(), String> {
     let mut destinations = BTreeSet::new();
     for change in changes {
         check_source(root, change).map_err(|error| context(change, error))?;
-        if let Action::Rename(target) = &change.action {
+        let destination = match &change.action {
+            Action::Rename(target, _) => Some(target),
+            Action::Create(_) => Some(&change.source),
+            Action::Trash(_) => None,
+        };
+        if let Some(target) = destination {
             if !destinations.insert(target) {
                 return Err(context(change, "Duplicate destination"));
             }
@@ -150,7 +162,62 @@ fn preflight(root: &Path, changes: &[Change]) -> Result<(), String> {
     Ok(())
 }
 
-fn rename(root: &Path, change: &Change, destination: &Path) -> io::Result<Entry> {
+fn create(root: &Path, target: &Path, kind: Creation) -> io::Result<Option<Entry>> {
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("Invalid creation name"))?;
+    let parent = target
+        .parent()
+        .and_then(|parent| parent.strip_prefix(root).ok())
+        .ok_or_else(|| io::Error::other("Creation outside the explorer root"))?;
+    // Resolve every component relative to an open directory, so replacing
+    // an ancestor with a symlink after preflight cannot redirect creation.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut directory = open("/", flags, Mode::empty())?;
+    for component in root.components().chain(parent.components()) {
+        match component {
+            std::path::Component::RootDir => continue,
+            std::path::Component::Normal(part) => {
+                directory = openat(&directory, part, flags, Mode::empty())?
+            }
+            _ => return Err(io::Error::other("Invalid directory component")),
+        }
+    }
+    let kind = match kind {
+        Creation::Directory => {
+            mkdirat(&directory, name, Mode::from_raw_mode(0o777))?;
+            Kind::Directory { expanded: false }
+        }
+        Creation::File => {
+            let file = openat(
+                &directory,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o666),
+            )?;
+            // Creation already succeeded. Omit the row until refresh if the
+            // descriptor cannot supply an identity for future mutations.
+            let Ok(meta) = fs::File::from(file).metadata() else {
+                return Ok(None);
+            };
+            Kind::File(Identity::from(&meta))
+        }
+    };
+    Ok(Some(Entry {
+        path: target.to_owned(),
+        name: name.into(),
+        depth: parent.components().count(),
+        kind,
+    }))
+}
+
+fn rename(
+    root: &Path,
+    change: &Change,
+    destination: &Path,
+    identity: &Identity,
+) -> io::Result<Entry> {
     let parent = change
         .source
         .parent()
@@ -173,7 +240,7 @@ fn rename(root: &Path, change: &Change, destination: &Path) -> io::Result<Entry>
     )?;
     check_source(root, change)?;
     let disk = statat(&directory, source, AtFlags::SYMLINK_NOFOLLOW)?;
-    if disk.st_dev as u64 != change.identity.dev || disk.st_ino as u64 != change.identity.ino {
+    if disk.st_dev as u64 != identity.dev || disk.st_ino as u64 != identity.ino {
         return Err(io::Error::other("Source identity changed"));
     }
     let depth = parent
@@ -192,8 +259,8 @@ fn rename(root: &Path, change: &Change, destination: &Path) -> io::Result<Entry>
     // concurrent process now removes the target before we can refresh it.
     let identity = fs::symlink_metadata(destination)
         .ok()
-        .filter(|meta| meta.dev() == change.identity.dev && meta.ino() == change.identity.ino)
-        .map_or_else(|| change.identity.clone(), |meta| Identity::from(&meta));
+        .filter(|meta| meta.dev() == identity.dev && meta.ino() == identity.ino)
+        .map_or_else(|| identity.clone(), |meta| Identity::from(&meta));
     Ok(Entry {
         path: destination.to_path_buf(),
         name: target.into(),
@@ -231,7 +298,7 @@ pub(super) async fn apply(root: PathBuf, changes: Vec<Change>) -> Applied {
     #[cfg(target_os = "linux")]
     if changes
         .iter()
-        .any(|change| matches!(change.action, Action::Trash))
+        .any(|change| matches!(change.action, Action::Trash(_)))
     {
         let check = gio(&root, &["help".as_ref(), "trash".as_ref()]).await;
         if let Err(error) = check {
@@ -243,17 +310,19 @@ pub(super) async fn apply(root: PathBuf, changes: Vec<Change>) -> Applied {
         let root = root.clone();
         let row = change.row;
         let applied = match change.action {
-            Action::Rename(ref target) => {
-                let target = target.clone();
-                tokio::task::spawn_blocking(move || {
-                    rename(&root, &change, &target)
-                        .map(Some)
-                        .map_err(|error| context(&change, error))
-                })
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()))
-            }
-            Action::Trash => trash(&root, change).await.map(|()| None),
+            Action::Trash(_) => trash(&root, change).await.map(|()| None),
+            _ => tokio::task::spawn_blocking(move || {
+                match &change.action {
+                    Action::Create(kind) => create(&root, &change.source, *kind),
+                    Action::Rename(target, identity) => {
+                        rename(&root, &change, target, identity).map(Some)
+                    }
+                    Action::Trash(_) => unreachable!("Trash uses its own worker"),
+                }
+                .map_err(|error| context(&change, error))
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string())),
         };
         match applied {
             Ok(update) => result.updates.push((row, update)),

@@ -4,8 +4,13 @@ use super::{
 };
 use crate::editing::panes::{Axis, DiffColumns, GitDiffOptions, PaneCommand, PiCommand};
 
+use std::time::{Duration, Instant};
+
+const PREFIX_PAUSE: Duration = Duration::from_millis(500);
+
 #[derive(Default)]
 pub(super) struct Coaching {
+    pub(super) last_key: Option<Instant>,
     left: Option<Position>,
     pending_tip: Option<&'static str>,
 }
@@ -19,6 +24,43 @@ struct Position {
 }
 
 impl Workspace {
+    pub(crate) fn show_startup_hint(&self) -> bool {
+        self.coaching.last_key.is_none()
+            && self.document.is_empty()
+            && !self.document.is_dirty()
+            && self.document.path().is_none()
+            && self.document.web_url().is_none()
+            && self.modal.mode() == Mode::Normal
+            && self.pane_count() == 1
+            && self.open_buffers().nth(1).is_none()
+            && !self.is_terminal_buffer(self.active_document_id())
+    }
+
+    pub(crate) fn prefix_deadline(&self) -> Option<Instant> {
+        if self.modal.pending_keys().is_empty()
+            || self.picker().is_some()
+            || self.prompt().is_some()
+            || self.history_selection.is_some()
+            || self.active_report().is_some()
+            || self.terminal_input_mode()
+            || self.quickfix_focused()
+        {
+            return None;
+        }
+        Some(self.coaching.last_key? + PREFIX_PAUSE)
+    }
+
+    pub(crate) fn prefix_suggestions(&self, now: Instant) -> Vec<String> {
+        if self.prefix_deadline().is_none_or(|at| now < at) {
+            return Vec::new();
+        }
+        super::keybindings::continuations(
+            self.buffer_keymap_scope(),
+            self.modal.mode(),
+            self.modal.pending_keys(),
+        )
+    }
+
     pub fn take_shortcut_tip(&mut self) -> Option<&'static str> {
         self.coaching.pending_tip.take()
     }
@@ -85,6 +127,7 @@ impl Workspace {
                 && self.document.web_url().is_none()
                 && !self.is_terminal_buffer(self.active_document_id())
                 && !self.is_explorer(self.active_document_id());
+            let opening_comment = matches!(command, Command::OpenComment { .. });
             let effect = self.execute(command);
             if expects_insert
                 && self.modal.mode() != Mode::Insert
@@ -92,6 +135,9 @@ impl Workspace {
                 && !self.message.is_empty()
             {
                 self.modal.reject_insert_body();
+                if opening_comment {
+                    self.modal.insert_rejection = Some(crate::editing::InsertRejection::Comment);
+                }
                 if !self.message.ends_with("; Esc") {
                     self.message.insert_str(0, "Esc: ");
                 }
@@ -128,7 +174,7 @@ fn ex_shortcut(command: &Command) -> Option<&'static str> {
         PickDocuments => "Tip: s then Space finds open buffers",
         ClearSearchHighlight => "Tip: Esc clears search highlights",
         Quit { force: false } => "Tip: Ctrl-w q closes the window or quits",
-        Quit { force: true } => "Tip: Q closes the window or quits without saving",
+        Quit { force: true } => "Tip: ZQ closes the window or quits without saving",
         CloseBuffer { force: false } => "Tip: Space bd closes the buffer",
         Pane(Split(Axis::Rows)) => "Tip: Ctrl-w s splits below",
         Pane(Split(Axis::Columns)) => "Tip: Ctrl-w v splits right",
@@ -146,6 +192,7 @@ fn ex_shortcut(command: &Command) -> Option<&'static str> {
         Pane(Explorer { left: true }) => "Tip: Space e opens Explorer on the left",
         Pane(GitDiff(GitDiffOptions {
             all: true,
+            staged: false,
             here: false,
             tree: true,
             columns: DiffColumns::Auto,
@@ -167,6 +214,48 @@ mod tests {
     use crate::editing::Modal;
 
     #[test]
+    fn prefix_help_waits_for_a_pause_and_tracks_the_current_chord() {
+        let mut w = Workspace::new(crate::document::Document::from_text(""));
+        w.handle(Input::Char('s'));
+        let first = w.prefix_deadline().unwrap();
+        assert!(
+            w.prefix_suggestions(first - Duration::from_millis(1))
+                .is_empty()
+        );
+        assert!(
+            w.prefix_suggestions(first)
+                .iter()
+                .any(|row| row.starts_with("sf "))
+        );
+        w.handle(Input::Char('g'));
+        let rows = w.prefix_suggestions(w.prefix_deadline().unwrap());
+        assert!(rows.iter().any(|row| row.starts_with("sgb ")));
+        assert!(rows.iter().all(|row| row.starts_with("sg")));
+        w.handle(Input::Escape);
+        assert!(w.prefix_deadline().is_none());
+
+        for (prefix, expected) in [(" ", "Space "), ("2d3i", "diw "), ("gg", "")] {
+            for c in prefix.chars() {
+                w.handle(Input::Char(c));
+            }
+            if expected.is_empty() {
+                assert!(w.prefix_deadline().is_none());
+            } else {
+                let rows = w.prefix_suggestions(w.prefix_deadline().unwrap());
+                assert!(rows.iter().any(|row| row.starts_with(expected)), "{rows:?}");
+            }
+            w.handle(Input::Escape);
+        }
+        w.handle(Input::Control('w'));
+        let rows = w.prefix_suggestions(w.prefix_deadline().unwrap());
+        assert!(rows.iter().any(|row| row.starts_with("Ctrl-w s ")));
+        w.handle(Input::Escape);
+        w.handle(Input::Char('i'));
+        w.handle(Input::Char('s'));
+        assert!(w.prefix_deadline().is_none());
+    }
+
+    #[test]
     fn tips_point_to_keys_that_parse_to_the_same_command() {
         use Input::{Char, Control, Escape};
         let pairs: &[(&str, &[Input])] = &[
@@ -175,7 +264,7 @@ mod tests {
             ("buffers", &[Char('s'), Char(' ')]),
             ("nohlsearch", &[Escape]),
             ("quit", &[Control('w'), Char('q')]),
-            ("quit!", &[Char('Q')]),
+            ("quit!", &[Char('Z'), Char('Q')]),
             ("bdelete", &[Char(' '), Char('b'), Char('d')]),
             ("sp", &[Control('w'), Char('s')]),
             ("vs", &[Control('w'), Char('v')]),

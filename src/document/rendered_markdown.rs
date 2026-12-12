@@ -82,7 +82,7 @@ impl Source {
 #[derive(Debug, PartialEq)]
 pub(crate) struct RenderedMarkdown {
     pub(crate) source: Source,
-    pub(crate) saved: Option<Arc<SavedMarkdown>>,
+    pub(crate) snapshot: Option<Arc<MarkdownSnapshot>>,
     pub(crate) fences: Arc<[CodeFence]>,
     pub(crate) pi_folds: Vec<(usize, u64)>,
     pub(crate) pi_blocks: Vec<(usize, PiBlock)>,
@@ -120,7 +120,7 @@ impl PiBlock {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SavedMarkdown {
+pub(crate) struct MarkdownSnapshot {
     pub(crate) text: crop::Rope,
     // Sorted unique (source line, rendered logical line) pairs. Several
     // source lines can contribute to one row, e.g. a soft-broken paragraph.
@@ -291,8 +291,24 @@ pub(crate) fn read(path: PathBuf) -> io::Result<Document> {
     if saved.len() > MAX_SOURCE_BYTES {
         return Err(io::Error::other("Markdown source exceeds 512 KiB"));
     }
-    let checkout_root = path.parent().and_then(crate::project_path::checkout);
-    let mut document = render(&saved, Source::Local(path))?;
+    render(&saved, Source::Local(path))
+}
+
+pub(crate) fn render_local(text: crop::Rope, path: PathBuf) -> io::Result<Document> {
+    if text.byte_len() > MAX_SOURCE_BYTES {
+        return Err(io::Error::other("Markdown source exceeds 512 KiB"));
+    }
+    render(&text.to_string(), Source::Local(path))
+}
+
+fn render(text: &str, source: Source) -> io::Result<Document> {
+    let checkout_root = match &source {
+        Source::Local(path) => path.parent().and_then(crate::project_path::checkout),
+        _ => None,
+    };
+    let projection = project_with_origins(text, true)?;
+    let snapshot = Arc::new(projection.source_snapshot(text));
+    let mut document = render_projection(projection, source, Some(snapshot));
     document.checkout_root = checkout_root;
     Ok(document)
 }
@@ -302,7 +318,9 @@ pub(crate) fn render_web(document: &Document, url: url::Url) -> io::Result<Docum
     if source.byte_len() > MAX_SOURCE_BYTES {
         return Err(io::Error::other("Markdown source exceeds 512 KiB"));
     }
-    render(&source.to_string(), Source::Web(url))
+    let mut rendered = render(&source.to_string(), Source::Web(url))?;
+    rendered.web_fetched_at = document.web_fetched_at;
+    Ok(rendered)
 }
 
 /// Use the same headings and labels as the reader, but keep the parser's
@@ -393,17 +411,10 @@ fn render_agent<'a>(
     Ok(render_projection(output.finish(), source, None))
 }
 
-fn render(saved: &str, source: Source) -> io::Result<Document> {
-    let local = matches!(source, Source::Local(_));
-    let projection = project_with_origins(saved, local)?;
-    let saved = local.then(|| Arc::new(projection.saved_snapshot(saved)));
-    Ok(render_projection(projection, source, saved))
-}
-
 fn render_projection(
     projection: Projection,
     source: Source,
-    saved: Option<Arc<SavedMarkdown>>,
+    snapshot: Option<Arc<MarkdownSnapshot>>,
 ) -> Document {
     let Projection {
         text,
@@ -458,7 +469,7 @@ fn render_projection(
     let mut document = Document::from_text(&text);
     document.rendered_markdown = Some(RenderedMarkdown {
         source,
-        saved,
+        snapshot,
         fences: fences.into(),
         pi_folds: pi_blocks
             .iter()
@@ -478,7 +489,7 @@ fn render_projection(
 }
 
 impl Projection {
-    fn saved_snapshot(&self, source: &str) -> SavedMarkdown {
+    fn source_snapshot(&self, source: &str) -> MarkdownSnapshot {
         fn newlines(text: &str) -> Vec<usize> {
             text.match_indices('\n').map(|(at, _)| at).collect()
         }
@@ -496,7 +507,7 @@ impl Projection {
         }
         rows.sort_unstable();
         rows.dedup();
-        SavedMarkdown {
+        MarkdownSnapshot {
             text: crop::Rope::from(source),
             rows,
         }
@@ -1096,7 +1107,7 @@ mod tests {
     fn saved_row_origins_skip_hidden_markup_and_follow_tightened_image_rows() {
         let source = "Title\r\n=====\r\n\r\nFirst\r\nsecond\r\n\r\n![Photo](missing.png)\r\n\r\n| Key | Value |\r\n| --- | ----- |\r\n| Tag | Code  |\r\n\r\n```text\r\nline one\r\n\r\nline three\r\n```\r\n";
         let projection = project_with_origins(source, true).unwrap();
-        let saved = projection.saved_snapshot(source);
+        let saved = projection.source_snapshot(source);
         let mapped: Vec<_> = saved
             .rows
             .iter()
@@ -1169,7 +1180,7 @@ A rule follows.
 And ordinary prose survives."#;
         let projection = project_with_origins(source, true).unwrap();
         let text = &projection.text;
-        let saved = projection.saved_snapshot(source);
+        let saved = projection.source_snapshot(source);
         let source_lines: Vec<_> = source.lines().collect();
         let rendered_lines: Vec<_> = text.lines().collect();
         let row_for = |prefix| {
@@ -1284,7 +1295,7 @@ And ordinary prose survives."#;
     fn projection_removes_markup_and_retains_overlapping_styles() {
         let Projection { text, spans, .. } = project("# **A _heading_**\r\n\r\nA [link](https://example.invalid)\r\nwrapped `code`.\r\n\r\n9. One\r\n10. Two\r\n").unwrap();
         let rendered = RenderedMarkdown {
-            saved: None,
+            snapshot: None,
             source: Source::Local(PathBuf::new()),
             fences: Arc::default(),
             pi_folds: Vec::new(),

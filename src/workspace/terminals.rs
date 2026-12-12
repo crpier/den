@@ -90,6 +90,14 @@ pub(super) struct TerminalBuffer {
     pub(super) history: Arc<BTreeMap<ShellViewport, ShellScreen>>,
 }
 
+impl TerminalBuffer {
+    pub(super) fn running(&self) -> bool {
+        self.screen
+            .as_ref()
+            .is_none_or(|screen| screen.state == ShellState::Running)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct TerminalBuffers {
     pub(super) buffers: BTreeMap<DocumentId, TerminalBuffer>,
@@ -219,6 +227,18 @@ impl Workspace {
         Some(format!("[{name}]"))
     }
 
+    pub(super) fn terminal_picker_label(&self, id: DocumentId, visible: bool) -> Option<String> {
+        let name = self.terminal_label(id)?;
+        let screen = self.terminal_screen(id);
+        let state = match screen.map(|screen| screen.state) {
+            Some(ShellState::Failed) => "failed",
+            Some(ShellState::Exited) => "exited",
+            _ if !visible => "hidden · running",
+            _ => "running",
+        };
+        Some(format!("{name} · {state}"))
+    }
+
     pub(super) fn terminal_project(&self) -> Option<&std::path::Path> {
         match &self
             .terminals
@@ -244,6 +264,50 @@ impl Workspace {
         self.terminals.buffers.get(&id)?.screen.as_deref()
     }
 
+    /// A new or explicitly restarted buffer has not yet received its first frame.
+    pub fn terminal_needs_start(&self, id: DocumentId) -> bool {
+        self.terminals
+            .buffers
+            .get(&id)
+            .is_some_and(|term| term.screen.is_none())
+    }
+
+    pub(super) fn restart_terminal(&mut self) {
+        let id = self.active_document_id();
+        let term = &self.terminals.buffers[&id];
+        if term.running() {
+            self.message = "Terminal is still running".into();
+            return;
+        }
+        if matches!(term.program, TerminalProgram::Project(_))
+            && self
+                .terminals
+                .buffers
+                .values()
+                .any(|other| other.program == term.program && other.running())
+        {
+            self.message = "Project shell is already running; use mg".into();
+            return;
+        }
+        let term = self
+            .terminals
+            .buffers
+            .get_mut(&id)
+            .expect("focused terminal");
+        term.screen = None;
+        term.output = None;
+        term.history = Default::default();
+        self.set_terminal_output(
+            id,
+            Arc::new(ShellOutput {
+                epoch: 0,
+                first_row: 0,
+                text: String::new(),
+            }),
+        );
+        self.enter_terminal_input();
+    }
+
     pub fn set_terminal_screen(&mut self, id: DocumentId, screen: Arc<ShellScreen>) {
         let Some(term) = self.terminals.buffers.get_mut(&id) else {
             return;
@@ -263,6 +327,9 @@ impl Workspace {
     }
 
     pub(super) fn leave_terminal_input(&mut self) {
+        if self.terminals.mode != TerminalMode::Inspect {
+            self.refresh_git_diffs();
+        }
         self.terminals.mode = TerminalMode::Inspect;
     }
 
@@ -337,7 +404,11 @@ impl Workspace {
     pub(super) fn handle_terminal_input(&mut self, input: Input) -> Option<Effect> {
         let document = self.active_document_id();
         if matches!(input, Input::Control('/' | '_')) {
-            self.inspect_terminal();
+            if self.focused_bottom_terminal() {
+                self.toggle_bottom_terminal();
+            } else {
+                self.inspect_terminal();
+            }
             return None;
         }
         // Reserve two editor chords. Double Ctrl-\ or follow it with a
@@ -418,11 +489,16 @@ impl Workspace {
                 false
             }
             Counted { command, .. } => self.route_read_only_command(command),
+            Reload {
+                discard_edits: false,
+            } if self.document.web_snapshot_url().is_some() => true,
             SoftWrap(_) | TodoJump { .. } if !terminal => true,
-            GitJump { .. } => self
-                .document
-                .rendered_markdown()
-                .is_some_and(|reader| reader.saved.is_some()),
+            GitJump { .. } => self.document.rendered_markdown().is_some_and(|reader| {
+                matches!(
+                    reader.source,
+                    crate::document::rendered_markdown::Source::Local(_)
+                )
+            }),
             HeadingJump { .. }
             | PickMarkdownHeadings
             | MediaJump { .. }
@@ -452,16 +528,20 @@ impl Workspace {
             | CloseBuffer { .. }
             | Message(_)
             | ShowUsage
-            | ShowHealth
+            | ShowMessages
+            | ShowHealth(_)
             | ShowCwd
             | RecordMacro(_)
             | PlayMacro { .. }
             | RepeatEx
             | CopyClipboard
+            | RetryCut
+            | ExportCopy(_)
             | CopyLink
             | PickDocuments
             | PickGitFiles { .. }
             | PickRecentFiles
+            | ResumePicker
             | PickProjects
             | PickBookmarks
             | VisitBookmark(_)
@@ -476,6 +556,9 @@ impl Workspace {
             | LiveGrep { .. }
             | GrepWord
             | OpenTerminal
+            | HideTerminal
+            | StopTerminal
+            | RestartTerminal
             | ProjectTerminal
             | ToggleBottomTerminal
             | LazyGit

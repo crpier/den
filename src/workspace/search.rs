@@ -1,8 +1,10 @@
 //! File-local search requests and navigation. Matching never runs on the editing thread.
 mod matching;
+pub(super) mod substitute;
+pub(super) use matching::SearchCase;
 pub(super) mod pcre;
 use matching::{Hits, Query};
-pub(crate) use matching::{SearchMode, exact_pattern};
+pub(crate) use matching::{SearchMode, exact_literal, exact_pattern};
 
 use super::{Document, DocumentView, Effect, Mode, Workspace};
 use crate::editing::{MAX_COUNT, MAX_PATTERN_BYTES, motions::word_on_line};
@@ -21,13 +23,32 @@ const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct SearchRequest {
     snapshot: Arc<Rope>,
-    pattern: Query,
+    task: SearchTask,
     canceled: Arc<AtomicBool>,
+}
+
+enum SearchTask {
+    Find(Query),
+    Substitute(substitute::Scan),
 }
 
 pub struct SearchResponse {
     token: Arc<AtomicBool>,
-    result: Result<Hits, String>,
+    result: SearchResult,
+}
+
+enum SearchResult {
+    Find(Result<Hits, String>),
+    Substitute(Result<substitute::Plan, String>),
+}
+
+impl SearchResponse {
+    fn hits(self) -> Result<Hits, String> {
+        match self.result {
+            SearchResult::Find(result) => result,
+            SearchResult::Substitute(_) => unreachable!("substitutions have their own reply token"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -44,9 +65,15 @@ impl SearchWorker {
         }
     }
 
-    fn scan(&mut self, request: &SearchRequest) -> Result<Hits, String> {
-        if request.canceled.load(Ordering::Relaxed) {
-            return Err("Search canceled".into());
+    fn scan(&mut self, request: &SearchRequest) -> SearchResult {
+        let pattern = match &request.task {
+            SearchTask::Substitute(scan) => {
+                return SearchResult::Substitute(scan.run(&request.snapshot, &request.canceled));
+            }
+            SearchTask::Find(pattern) => pattern,
+        };
+        if request.canceled() {
+            return SearchResult::Find(Err("Search canceled".into()));
         }
         let (snapshot, text) = self
             .snapshot
@@ -55,13 +82,15 @@ impl SearchWorker {
             *snapshot = Arc::clone(&request.snapshot);
             *text = request.snapshot.to_string();
         }
-        request.pattern.scan(text, &request.canceled)
+        SearchResult::Find(pattern.scan(text, &request.canceled))
     }
 }
 
 #[derive(Clone, Copy)]
 enum SearchAnchor {
     Caret,
+    Submitted,
+    Repeat,
     Word(usize),
     Selection(usize),
 }
@@ -69,13 +98,28 @@ enum SearchAnchor {
 impl SearchAnchor {
     fn offset(self) -> Option<usize> {
         match self {
-            Self::Caret => None,
+            Self::Caret | Self::Submitted | Self::Repeat => None,
             Self::Word(offset) | Self::Selection(offset) => Some(offset),
         }
     }
 }
 
+#[derive(Clone)]
+pub(super) struct RecordedSearch {
+    pattern: Query,
+    backward: bool,
+    count: usize,
+    reuse: bool,
+}
+
+impl RecordedSearch {
+    pub(super) fn bytes(&self) -> usize {
+        self.pattern.text.len()
+    }
+}
+
 struct Pending {
+    macro_frames: Vec<super::macros::Frame>,
     canceled: Arc<AtomicBool>,
     revision: u64,
     origin: usize,
@@ -106,6 +150,7 @@ struct Preview {
     reuse: bool,
     rescan: Option<Query>,
     feedback: Option<String>,
+    substitution: Option<substitute::Draft>,
 }
 
 struct Matches {
@@ -116,11 +161,11 @@ struct Matches {
     last_hit: Option<(usize, usize)>,
 }
 
-// The workspace remembers the last submitted prompt, not any view's hits.
+// Share the last deliberate query, never revision-specific hit positions.
 #[derive(Default)]
 pub(super) struct AcceptedSearch {
     query: Option<(Query, bool)>,
-    generation: u64,
+    document: Option<super::DocumentId>,
 }
 
 #[derive(Default)]
@@ -128,8 +173,6 @@ pub(super) struct Search {
     pending: Option<Pending>,
     direct_interrupted_by_reload: bool,
     query: Option<(Query, bool)>,
-    // Local `*`, `#`, and `//` lead repeats until a newer prompt is accepted.
-    query_generation: u64,
     snapshot: Option<(u64, Arc<Rope>)>,
     matches: Option<Matches>,
     highlight: bool,
@@ -157,6 +200,13 @@ impl Drop for Refresh {
 }
 
 impl Search {
+    pub(super) fn suspend_macro(&mut self, frames: Vec<super::macros::Frame>) {
+        self.pending
+            .as_mut()
+            .expect("active macro search")
+            .macro_frames = frames;
+    }
+
     pub(super) fn clear_highlight(&mut self) {
         self.highlight = false;
         self.refresh = None;
@@ -224,7 +274,7 @@ impl Search {
         };
         if self.highlight && refresh.revision == revision && self.preview.is_none() {
             // Remember an unsuccessful scan at this revision too, without interrupting editing.
-            match response.result {
+            match response.hits() {
                 Ok(hits) => {
                     self.matches = Some(Matches {
                         revision,
@@ -240,7 +290,15 @@ impl Search {
 }
 
 impl SearchRequest {
+    pub fn canceled(&self) -> bool {
+        self.canceled.load(Ordering::Relaxed)
+    }
+
     fn new(snapshot: &mut Option<(u64, Arc<Rope>)>, doc: &Document, pattern: Query) -> Self {
+        Self::for_task(snapshot, doc, SearchTask::Find(pattern))
+    }
+
+    fn for_task(snapshot: &mut Option<(u64, Arc<Rope>)>, doc: &Document, task: SearchTask) -> Self {
         let revision = doc.revision();
         let snapshot = snapshot.get_or_insert_with(|| (revision, Arc::new(doc.snapshot())));
         if snapshot.0 != revision {
@@ -248,7 +306,7 @@ impl SearchRequest {
         }
         Self {
             snapshot: Arc::clone(&snapshot.1),
-            pattern,
+            task,
             canceled: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -261,20 +319,31 @@ impl Workspace {
     }
 
     fn repeat_query(&self) -> Option<(Query, bool)> {
-        let local = &self.view.search;
-        let accepted = &self.accepted_search;
-        if self.shares_document_search()
-            && let Some(query) = &accepted.query
-            && (local.query.is_none() || local.query_generation != accepted.generation)
-        {
-            return Some(query.clone());
+        if self.shares_document_search() {
+            self.accepted_search.query.clone()
+        } else {
+            self.view.search.query.clone()
         }
-        local.query.clone()
     }
 
-    fn remember_view_search(&mut self, pattern: Query, backward: bool) {
+    fn remember_view_search(&mut self, pattern: Query, backward: bool, repeat: bool) {
+        if self.shares_document_search() {
+            let document = self.active_document_id();
+            if repeat && self.accepted_search.document != Some(document) {
+                let text = pattern.word.as_deref().unwrap_or(&pattern.text);
+                let label: String = text.chars().take(80).flat_map(char::escape_debug).collect();
+                self.message = format!("{}{}", if backward { '?' } else { '/' }, label);
+            }
+            self.accepted_search.document = Some(document);
+            self.accepted_search.query = Some((pattern.clone(), backward));
+        }
         self.view.search.query = Some((pattern, backward));
-        self.view.search.query_generation = self.accepted_search.generation;
+    }
+
+    fn draft_query(&self, mode: SearchMode, text: String) -> Query {
+        let mut query = Query::typed(mode, text);
+        query.case = self.search_case();
+        query
     }
 
     pub fn cancel_search(&mut self) {
@@ -298,6 +367,7 @@ impl Workspace {
             reuse: false,
             rescan: None,
             feedback: None,
+            substitution: None,
         });
     }
 
@@ -323,6 +393,9 @@ impl Workspace {
     }
 
     pub(super) fn reset_search_preview_after_reload(&mut self) {
+        if self.invalidate_substitution_after_reload() {
+            return;
+        }
         let pending = self.view.search.pending.take();
         if let Some(preview) = &self.view.search.preview {
             let (backward, count, reuse) = (preview.backward, preview.count, preview.reuse);
@@ -339,7 +412,7 @@ impl Workspace {
             let draft = || {
                 self.search_draft()
                     .filter(|(_, text)| !text.is_empty())
-                    .map(|(mode, text)| Query::typed(mode, text))
+                    .map(|(mode, text)| self.draft_query(mode, text))
             };
             let rescan = submitted.or_else(draft);
             self.dismiss_search_preview();
@@ -405,7 +478,7 @@ impl Workspace {
             self.restore_preview_origin();
             return None;
         }
-        self.scan_preview(Query::typed(mode, text))
+        self.scan_preview(self.draft_query(mode, text))
             .map(Effect::Search)
     }
 
@@ -417,6 +490,7 @@ impl Workspace {
         self.cancel_search();
         let request = self.scan_request(pattern.clone());
         self.view.search.pending = Some(Pending {
+            macro_frames: Vec::new(),
             canceled: Arc::clone(&request.canceled),
             revision: self.document.revision(),
             origin,
@@ -442,7 +516,7 @@ impl Workspace {
             };
             pattern
         } else {
-            Query::typed(mode, text)
+            self.draft_query(mode, text)
         };
         if self.document.len() > MAX_DOCUMENT_BYTES {
             self.report_search_error("Search: 16 MiB limit".into());
@@ -485,11 +559,15 @@ impl Workspace {
         }
         self.close_search_prompt();
         self.message.clear();
-        if self.shares_document_search() {
-            self.accepted_search.query = Some((pattern.clone(), preview.backward));
-            self.accepted_search.generation += 1;
+        if self.recording_macro().is_some() {
+            self.capture_macro_search(RecordedSearch {
+                pattern: pattern.clone(),
+                backward: preview.backward,
+                count: preview.count,
+                reuse: preview.reuse,
+            });
         }
-        self.remember_view_search(pattern, preview.backward);
+        self.remember_view_search(pattern, preview.backward, preview.reuse);
         if !preview.reuse {
             matches.last_hit = None;
         }
@@ -502,14 +580,36 @@ impl Workspace {
         );
     }
 
+    pub(super) fn replay_search(&mut self, search: RecordedSearch) -> Option<Effect> {
+        self.cancel_search();
+        self.search_from(
+            Some(search.pattern),
+            Some(search.backward),
+            false,
+            search.count,
+            if search.reuse {
+                SearchAnchor::Caret
+            } else {
+                SearchAnchor::Submitted
+            },
+        )
+    }
+
     pub(super) fn repeat_search(&mut self, reverse: bool, count: usize) -> Option<Effect> {
         if self.view.search.pending.is_some() {
             return None;
         }
-        self.search_from(None, None, reverse, count, SearchAnchor::Caret)
+        // A cross-buffer pattern reminder is interactive feedback, not a
+        // playback failure. Keep the same query and hit-ranking semantics.
+        let anchor = if self.replaying_macro() {
+            SearchAnchor::Caret
+        } else {
+            SearchAnchor::Repeat
+        };
+        self.search_from(None, None, reverse, count, anchor)
     }
 
-    pub(super) fn search_selection(&mut self) -> Option<Effect> {
+    fn selected_pattern(&mut self) -> Option<(Query, usize)> {
         let selection = self.view.selection?;
         let range = if let Some(block) = self.view.visual_block(&self.document) {
             if block.lines.start() != block.lines.end() {
@@ -528,13 +628,18 @@ impl Workspace {
             return None;
         }
         let pattern = Query::selection(self.document.slice(range.clone()));
+        Some((pattern, range.end - 1))
+    }
+
+    pub(super) fn search_selection(&mut self) -> Option<Effect> {
+        let (pattern, end) = self.selected_pattern()?;
         self.take_selection();
         self.search_from(
             Some(pattern),
             Some(false),
             false,
             1,
-            SearchAnchor::Selection(range.end - 1),
+            SearchAnchor::Selection(end),
         )
     }
 
@@ -552,7 +657,8 @@ impl Workspace {
         if keyword {
             let _ = write!(pattern, "(?<!{WORD})");
         }
-        for ch in self.document.slice(range.clone()).chars() {
+        let word = self.document.slice(range.clone());
+        for ch in word.chars() {
             if "\\.^$|?*+()[]{}".contains(ch) {
                 pattern.push('\\');
             }
@@ -561,8 +667,10 @@ impl Workspace {
         if keyword {
             let _ = write!(pattern, "(?!{WORD})");
         }
+        let mut query = Query::typed(SearchMode::Regex, pattern);
+        query.word = Some(word.into());
         self.search_from(
-            Some(Query::typed(SearchMode::Regex, pattern)),
+            Some(query),
             Some(backward),
             false,
             count,
@@ -589,12 +697,15 @@ impl Workspace {
     pub(super) fn search_prompt_input(
         &mut self,
         mode: SearchMode,
+        case: SearchCase,
         text: String,
         backward: bool,
         count: usize,
     ) -> Option<Effect> {
+        let mut query = Query::typed(mode, text);
+        query.case = case;
         self.search_from(
-            Some(Query::typed(mode, text)),
+            Some(query),
             Some(backward),
             false,
             count,
@@ -640,12 +751,13 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|m| m.revision == revision)
         {
-            self.remember_view_search(pattern, backward);
+            self.remember_view_search(pattern, backward, matches!(anchor, SearchAnchor::Repeat));
             self.jump_search(backward ^ reverse, count, anchor);
             return None;
         }
         let request = self.scan_request(pattern.clone());
         self.view.search.pending = Some(Pending {
+            macro_frames: Vec::new(),
             canceled: request.canceled.clone(),
             revision,
             origin: self.view.cursor,
@@ -707,15 +819,38 @@ impl Workspace {
         self.panes.cancel_search_refreshes();
     }
 
-    pub fn finish_search(&mut self, response: SearchResponse) {
+    /// A replay can reach another search before returning control to the frontend.
+    pub fn finish_search(&mut self, response: SearchResponse) -> Option<SearchRequest> {
+        let response = match response.result {
+            SearchResult::Substitute(result) => {
+                self.finish_substitution(&response.token, result);
+                return None;
+            }
+            SearchResult::Find(_) => response,
+        };
         if let Some(response) = self
             .view
             .search
             .finish_refresh(self.document.revision(), response)
             && let Some(response) = self.panes.finish_search_refresh(&self.document, response)
         {
+            let frames = self
+                .view
+                .search
+                .pending
+                .as_mut()
+                .filter(|pending| Arc::ptr_eq(&pending.canceled, &response.token))
+                .map(|pending| std::mem::take(&mut pending.macro_frames))
+                .unwrap_or_default();
+            if !frames.is_empty() {
+                self.message.clear();
+            }
             self.finish_search_for_target(response);
+            if !frames.is_empty() && self.message.is_empty() {
+                return self.resume_macro(frames);
+            }
         }
+        None
     }
 
     fn finish_search_for_target(&mut self, response: SearchResponse) -> bool {
@@ -757,7 +892,7 @@ impl Workspace {
             return false;
         };
         if self.view.search.preview.is_some() {
-            self.finish_search_preview(pending, response.result);
+            self.finish_search_preview(pending, response.hits());
             return true;
         }
         if pending.revision != self.document.revision()
@@ -768,9 +903,13 @@ impl Workspace {
             self.message = "Search canceled (document or cursor changed)".into();
             return true;
         }
-        match response.result {
+        match response.hits() {
             Ok(hits) => {
-                self.remember_view_search(pending.pattern.clone(), pending.backward);
+                self.remember_view_search(
+                    pending.pattern.clone(),
+                    pending.backward,
+                    matches!(pending.anchor, SearchAnchor::Repeat),
+                );
                 self.view.search.matches = Some(Matches {
                     revision: pending.revision,
                     hits,
@@ -837,7 +976,12 @@ impl Workspace {
     }
 
     fn jump_search(&mut self, backward: bool, count: usize, anchor: SearchAnchor) {
-        self.jump_search_from(backward, count, anchor, true);
+        if matches!(anchor, SearchAnchor::Submitted) {
+            self.view.forget_search_hit();
+            self.jump_search_from(backward, count, SearchAnchor::Caret, false);
+        } else {
+            self.jump_search_from(backward, count, anchor, true);
+        }
     }
 
     fn jump_search_from(
@@ -850,12 +994,16 @@ impl Workspace {
         self.view.search.highlight = true;
         let Matches { hits, last_hit, .. } = self.view.search.matches.as_ref().unwrap();
         if hits.ranges.is_empty() {
-            self.message = "Pattern not found".into();
+            if self.message.is_empty() {
+                self.message = "Pattern not found".into();
+            } else {
+                self.message.push_str(": Pattern not found");
+            }
             return;
         }
         let origin = self.current_location();
         let current = anchor.offset().unwrap_or(self.view.cursor);
-        let from_caret = matches!(anchor, SearchAnchor::Caret);
+        let from_caret = matches!(anchor, SearchAnchor::Caret | SearchAnchor::Repeat);
         let remembered = last_hit
             .filter(|&(_, cursor)| from_caret && cursor == current)
             .map(|(index, _)| index)
@@ -940,7 +1088,6 @@ impl DocumentView {
     /// revision happens to match. Keep the pattern, never its cached hits.
     pub(super) fn keep_search_query_from(&mut self, old: &mut Self) {
         self.search.query = old.search.query.take();
-        self.search.query_generation = old.search.query_generation;
         self.search.highlight = old.search.highlight;
     }
 

@@ -37,7 +37,7 @@ fn pi_draft_status_keeps_the_current_model_and_coordinates() {
             .collect()
     };
     draw(&mut terminal, &mut workspace, &mut syntax);
-    assert!(row(&terminal).contains("Pi prompt · fixture/chosen-model · Ctrl-s sends"));
+    assert!(row(&terminal).contains("Pi prompt · fixture/chosen-model · Ctrl-y sends"));
     terminal.backend_mut().resize(28, 24);
     draw(&mut terminal, &mut workspace, &mut syntax);
     let narrow = row(&terminal);
@@ -88,6 +88,68 @@ fn pi_draft_status_keeps_the_current_model_and_coordinates() {
     assert!(!disconnected.contains("chosen-model") && !disconnected.contains("ctx"));
 }
 
+#[test]
+fn pi_draft_capacity_and_dirty_reference_warning_are_visible_before_choice() {
+    use crate::workspace::{Effect, PiEvent, PiRequest, PiUpdate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.txt");
+    fs::write(&path, format!("{}\nend", "a".repeat(9000))).unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    w.layout_panes(100, 24);
+    let mut syntax = Syntax::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    let screen = |terminal: &Terminal<TestBackend>| -> String {
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(Cell::symbol)
+            .collect()
+    };
+    for key in ":pi".chars() {
+        w.handle(Input::Char(key));
+    }
+    let Some(Effect::Pi(PiRequest::Open { generation, .. })) = w.handle(Input::Enter) else {
+        panic!("expected Pi open");
+    };
+    w.finish_pi(PiUpdate {
+        generation,
+        event: PiEvent::Busy,
+    });
+    w.handle(Input::Enter);
+    w.handle(Input::Paste("b".repeat(7600)));
+    draw(&mut terminal, &mut w, &mut syntax);
+    let status = screen(&terminal);
+    assert!(status.contains("592 B left") && status.contains("Hold until idle"));
+    w.handle(Input::Escape);
+    for key in "gTix".chars() {
+        w.handle(Input::Char(key));
+    }
+    w.handle(Input::Escape);
+    for key in "ggVG pa".chars() {
+        w.handle(Input::Char(key));
+    }
+    terminal.backend_mut().resize(30, 15);
+    draw(&mut terminal, &mut w, &mut syntax);
+    let choices = screen(&terminal);
+    assert!(choices.contains("e Excerpt from start"));
+    assert!(choices.contains("r File and lines only"));
+    assert!(choices.contains("omits unsaved edits"));
+    assert!(w.handle(Input::Char('r')).is_none());
+    assert!(w.document.is_dirty());
+    for key in " pp".chars() {
+        w.handle(Input::Char(key));
+    }
+    assert!(
+        w.document
+            .snapshot()
+            .to_string()
+            .ends_with("source.txt:1-2\n")
+    );
+}
+
 fn open_status_fixture(path: &std::path::Path) -> Workspace {
     let mut workspace = Workspace::open(path).unwrap();
     // Keep the status budget independent of the platform's temp path.
@@ -120,23 +182,27 @@ fn coverage_uses_the_existing_gutter_and_status_row() {
     let gutter = viewport.gutter - 1;
     let initial = terminal.backend().buffer();
     assert_eq!(initial[(gutter, 1)].symbol(), "·");
-    let CoverageTick::Wait(deadline) = workspace.tick_coverage(Instant::now()) else {
-        panic!("expected a dwell deadline");
+    let now = Instant::now();
+    assert_eq!(workspace.tick_coverage(now), CoverageTick::Idle);
+    workspace.handle(Input::Char('j'));
+    draw(&mut terminal, &mut workspace, &mut syntax);
+    let CoverageTick::Wait(deadline) = workspace.tick_coverage(now) else {
+        panic!("expected a dwell deadline after moving");
     };
     assert_eq!(workspace.tick_coverage(deadline), CoverageTick::Changed);
     draw(&mut terminal, &mut workspace, &mut syntax);
     let settled = terminal.backend().buffer();
     assert_eq!(settled[(gutter, 1)].symbol(), " ");
-    assert_eq!(settled[(gutter, 7)].symbol(), "·");
+    assert_eq!(settled[(gutter, 8)].symbol(), "·");
     let status: String = (0..120).map(|x| settled[(x, 19)].symbol()).collect();
     assert!(
-        status.contains("Seen 5/17 lines") && status.ends_with("1:1"),
+        status.contains("Seen 6/17 lines") && status.ends_with("2:1"),
         "{status:?}"
     );
 }
 
 #[test]
-fn markdown_breadcrumbs_follow_live_source_and_the_saved_reader_independently() {
+fn markdown_breadcrumbs_follow_live_source_and_reader_independently() {
     use crate::workspace::Effect;
 
     let dir = tempfile::tempdir().unwrap();
@@ -187,8 +253,11 @@ fn markdown_breadcrumbs_follow_live_source_and_the_saved_reader_independently() 
     for (needle, trail) in [
         ("Intro", None),
         ("Install", Some("# Guide > # Install")),
-        ("Linux body", Some("# Guide > # Install > # Linux")),
-        ("# Not a section", Some("# Guide > # Install > # Linux")),
+        ("Linux body", Some("# Guide > # Install > # Linux live")),
+        (
+            "# Not a section",
+            Some("# Guide > # Install > # Linux live"),
+        ),
         ("Apple body", Some("# Guide > # Install > # macOS")),
         ("Next body", Some("# Next")),
     ] {
@@ -198,10 +267,7 @@ fn markdown_breadcrumbs_follow_live_source_and_the_saved_reader_independently() 
             .unwrap();
         let row = status(&terminal);
         assert!(row.contains("[Rendered]"), "{row}");
-        assert!(
-            !row.contains("Linux live") && !row.contains("Not a section"),
-            "{row}"
-        );
+        assert!(!row.contains("Not a section"), "{row}");
         match trail {
             Some(trail) => assert!(row.contains(trail), "{row}"),
             None => assert!(!row.contains("# Guide"), "{row}"),
@@ -1656,6 +1722,7 @@ fn completion_distinguishes_matched_characters_from_the_selected_row() {
                     frame.area(),
                     Position::new(12, 0),
                     CompletionView {
+                        tab_hint: "Tab: accept",
                         prefix: "pu".into(),
                         items: [
                             "push",
@@ -1745,6 +1812,7 @@ fn import_completion_prefers_the_use_path_to_type_detail_in_a_narrow_pane() {
                 frame.area(),
                 Position::new(8, 2),
                 CompletionView {
+                    tab_hint: "Tab: accept",
                     prefix: "HashM".into(),
                     selected: 0,
                     documentation: None,
@@ -1836,7 +1904,7 @@ fn diagnostic_errors_underline_whole_graphemes_without_recoloring_source() {
         before[(9, 0)].fg,
         theme.virtual_text.error_foreground.into()
     );
-    workspace.handle(Input::Char('d'));
+    workspace.handle(Input::Char('g'));
     workspace.handle(Input::Char(';'));
     let shown = terminal
         .draw(|frame| render_with_theme(frame, &mut workspace, &theme))

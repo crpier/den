@@ -46,25 +46,48 @@ impl PaneArea {
     }
 }
 
-#[derive(Clone)]
-pub(super) enum Tree {
-    Leaf(PaneId),
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) enum Tree<T = PaneId> {
+    Leaf(T),
     Split {
         axis: Axis,
         share: u32,
-        first: Box<Tree>,
-        second: Box<Tree>,
+        first: Box<Self>,
+        second: Box<Self>,
     },
 }
 
-impl Tree {
+impl<T> Tree<T> {
+    /// Keep surviving windows in place, collapsing a split if either side disappears.
+    pub(super) fn filter_map<U>(&self, f: &mut impl FnMut(&T) -> Option<U>) -> Option<Tree<U>> {
+        match self {
+            Self::Leaf(value) => f(value).map(Tree::Leaf),
+            Self::Split {
+                axis,
+                share,
+                first,
+                second,
+            } => match (first.filter_map(f), second.filter_map(f)) {
+                (Some(first), Some(second)) => Some(Tree::Split {
+                    axis: *axis,
+                    share: (*share).min(SCALE),
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                (first, second) => first.or(second),
+            },
+        }
+    }
+
     pub(super) fn count(&self) -> usize {
         match self {
             Self::Leaf(_) => 1,
             Self::Split { first, second, .. } => first.count() + second.count(),
         }
     }
+}
 
+impl Tree {
     pub(super) fn ids(&self, ids: &mut Vec<PaneId>) {
         match self {
             Self::Leaf(id) => ids.push(*id),

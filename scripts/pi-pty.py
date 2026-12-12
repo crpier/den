@@ -12,6 +12,11 @@ from threading import Event, Thread
 from pty_session import Session
 
 
+# The draft and model can appear before Pi is idle. Den only shows this
+# status hint when the session is idle and has no pending submission.
+PI_READY = b"Ctrl-y sends"
+
+
 def text(content):
     if isinstance(content, str):
         return content
@@ -90,6 +95,7 @@ export default (pi) => {
         assert requests.empty(), "startup must never prompt Pi"
         editor.send(b"\r")
         editor.wait_for(b"fixture/fixture-model")
+        editor.wait_for(PI_READY)
         editor.send(b"\x03 pm")
         editor.wait_for(b"fixture/fixture-model")
         editor.send(b"chosen-model")
@@ -102,6 +108,9 @@ export default (pi) => {
         editor.send(b"\r")
         editor.wait_for(b"fixture/chosen-model", since=composing)
         editor.send(b"\x1b[200~first line\nHoldFirstTurn\x1b[201~\x13")
+        editor.wait_for(b"Draft kept")
+        assert requests.empty(), "Ctrl-s must never send a prompt"
+        editor.send(b"\x19")
         request = requests.get(timeout=8)
         assert request[-1] == ("user", "first line\nHoldFirstTurn"), request
         editor.wait_for(b"StreamingPart")
@@ -109,7 +118,7 @@ export default (pi) => {
         editor.wait_for("━━ You".encode())
         middle.set()
         editor.wait_for(b"MiddleChunk")
-        editor.send(b"\rWaitingDraft\x13")
+        editor.send(b"\rWaitingDraft\x19")
         editor.wait_for(b"the draft was kept")
         assert requests.empty(), "second submit must not queue or steer"
         editor.send(b"\x03:tabnew " + str(file).encode() + b"\r")
@@ -128,7 +137,7 @@ export default (pi) => {
         editor.wait_for(b"Pi prompt", since=reopened)
         editor.send(b"\x03G")
         editor.wait_for(b"FinalAnswer")
-        editor.send(b"\r\x13")
+        editor.send(b"\r\x19")
         request = requests.get(timeout=8)
         assert request[-1][0] == "user" and request[-1][1].startswith("WaitingDraft\n\n"), request
         assert "ReferenceSource" in request[-1][1], request
@@ -139,7 +148,7 @@ export default (pi) => {
         editor.wait_for(b"R128")
         editor.wait_for(b"234.5")
         editor.drain(0.3)
-        editor.send(b"\r/hold-fixture\x13")
+        editor.send(b"\r/hold-fixture\x19")
         request = requests.get(timeout=8)
         assert request[-1] == ("user", "AbortThisTurn"), request
         editor.wait_for(b"AbortStream")
@@ -191,6 +200,7 @@ export default (pi) => {
         editor.drain(0.25)
         editor.send(b"\r")
         editor.wait_until(lambda: edge_log.exists() and f"resumed-cwd={checkout}" in edge_log.read_text(), "Pi restored the selected session's cwd")
+        editor.wait_for(PI_READY)
         editor.send(b"G")
         editor.wait_for(b"SecondAnswer")
         editor.wait_for(b"234.5")
@@ -205,7 +215,7 @@ export default (pi) => {
         editor.send(b":piprompt\r")
         editor.wait_for(b"rkedDraft123", since=closed)
         editor.send(b"\x1b")
-        editor.send(b"ggdG3iABC\x13")
+        editor.send(b"ggdG3iABC\x19")
         request = requests.get(timeout=8)
         assert request[-1] == ("user", "ABCABCABC"), request
         editor.wait_until(lambda: "ABCABCABC" in session_file.read_text(), "counted draft sent")
@@ -231,7 +241,7 @@ export default (pi) => {
         editor.wait_for(b"ReferenceSource")
         editor.send(b":pi " + str(oversized).encode() + b"\r")
         editor.wait_for(b"RPC")
-        editor.drain(0.3)
+        editor.wait_for(PI_READY)
         editor.send(b" pc")
         editor.wait_for(b"Pi session closed")
         editor.send(b":qa\r")
@@ -253,7 +263,8 @@ def tool_history(file, env, requests, binary, checkout):
         editor.wait_for(b"Pi prompt")
         editor.send(b"\r")
         editor.wait_for(b"fixture/fixture-model")
-        editor.send(b"InspectFixtureTool\x13")
+        editor.wait_for(PI_READY)
+        editor.send(b"InspectFixtureTool\x19")
         assert requests.get(timeout=8)[-1] == ("user", "InspectFixtureTool")
         role, result = requests.get(timeout=8)[-1]
         assert role == "tool" and result.strip() == "FixtureToolResultOnly", (role, result)
@@ -275,6 +286,7 @@ def tool_history(file, env, requests, binary, checkout):
         editor.send(b":pi " + str(session).encode() + b"\r")
         editor.wait_for(b"ToolHistoryAnswer")
         editor.wait_for(b"Read tool-fixture.txt")
+        editor.wait_for(PI_READY)
         editor.send(b"\x03 pt")
         editor.wait_for(b"1 command")
         editor.send(b"gg/1 command\r")
@@ -311,7 +323,7 @@ def switch_sessions(file, env, requests, binary, tools):
         editor.wait_for(b"DifferentCheckoutSource")
         editor.send(b":pi " + str(tools).encode() + b"\r")
         editor.wait_for(b"ToolHistoryAnswer")
-        editor.drain(0.25)
+        editor.wait_for(PI_READY)
         editor.send(b":pi " + str(file.parent / "missing.jsonl").encode() + b"\r")
         editor.wait_for(b"Pi session file not found")
         assert not switch_log.exists(), "invalid path must not close the attached Pi"
@@ -324,7 +336,8 @@ def switch_sessions(file, env, requests, binary, tools):
         editor.send(b"\r")
         editor.wait_for(b"SecondAnswer", since=opened)
         assert switch_log.read_text().splitlines() == ["closed"], "old Pi must exit before the selected session launches"
-        editor.drain(0.25)
+        # The old session's hint can repaint while the picker closes.
+        editor.wait_for(PI_READY, since=editor.output.index(b"SecondAnswer", opened))
 
         opened = len(editor.output)
         editor.send(b":pi " + str(tools).encode() + b"\r")
@@ -332,7 +345,7 @@ def switch_sessions(file, env, requests, binary, tools):
         assert switch_log.read_text().splitlines() == ["closed", "closed"]
         assert requests.empty(), "switching must not send prompts or replay tools"
         assert set(tools.parent.glob("*.jsonl")) == before, "switching must not create sessions"
-        editor.drain(0.25)
+        editor.wait_for(PI_READY, since=editor.output.index(b"ToolHistoryAnswer", opened))
         editor.send(b":qa\r")
         editor.finish()
     finally:
@@ -357,18 +370,18 @@ def extension_edges(file, env, requests, binary, checkout, edge_log, shutdown_lo
 
     editor = Session(file, env, binary=binary, rows=42, columns=150, cwd=checkout, argument="--agent")
     try:
-        editor.wait_for(b"fixture/fixture-model")
-        editor.send(b"\r/schedule-fixture\x13")
+        editor.wait_for(PI_READY)
+        editor.send(b"\r/schedule-fixture\x19")
         editor.wait_until(lambda: edge_log.exists() and "before-agent-start" in edge_log.read_text(), "Pi before-agent-start hook")
         assert requests.empty(), "model has not started yet"
-        editor.send(b"\r/probe-fixture\x13")
+        editor.send(b"\r/probe-fixture\x19")
         editor.wait_for(b"Draft kept")
         assert "unexpected-probe" not in edge_log.read_text(), "second slash command ran before Pi's agent_start"
         assert requests.get(timeout=8)[-1] == ("user", "DelayedTurn")
         editor.wait_for(b"SecondAnswer")
         editor.drain(0.3)
         editor.send(b"\r\x1b")
-        editor.send(b"ggdGi/slow-fixture\x13")
+        editor.send(b"ggdGi/slow-fixture\x19")
         editor.wait_until(lambda: "slow-start" in edge_log.read_text(), "start of long Pi command")
         editor.drain(5)
         editor.wait_for(b"Still waiting for Pi to acknowledge")
@@ -383,8 +396,7 @@ def extension_edges(file, env, requests, binary, checkout, edge_log, shutdown_lo
     editor = Session(file, {**env, "DEN_PI_SHUTDOWN_MS": "7000"}, binary=binary,
                      rows=34, columns=150, cwd=checkout, argument="--agent")
     try:
-        editor.wait_for(b"Pi prompt")
-        editor.drain(0.3)
+        editor.wait_for(PI_READY)
         editor.send(b":piclose\r")
         editor.wait_for(b"Pi shutdown timed out")
         assert shutdown_log.read_text() == closed, "a forced shutdown was reported as orderly"

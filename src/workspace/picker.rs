@@ -5,7 +5,7 @@ use super::{
     keybindings::{self, Context, Keymap, Scope},
     prompt::PromptEditor,
     resume::{self, BookmarkEdit},
-    search::{SearchMode, exact_pattern, pcre},
+    search::{SearchMode, exact_literal, exact_pattern, pcre},
 };
 use crate::editing::{Input, LookupKind, MAX_PATTERN_BYTES, panes::Axis};
 use nucleo_matcher::{
@@ -17,7 +17,7 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     ffi::OsStr,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -30,14 +30,16 @@ use std::{
 };
 
 mod branches;
-mod grep;
+pub(super) mod grep;
 mod paths;
 mod preview;
 mod quickfix;
+mod trail;
 pub use branches::BranchSwitch;
 pub use preview::{PickerPreviewRequest, PickerPreviewResponse};
 pub(crate) use preview::{Preview as PickerPreview, RowKind as PickerRowKind};
 pub(super) use quickfix::{EMPTY_MESSAGE as QUICKFIX_EMPTY, Quickfix};
+pub(super) use trail::LastPicker;
 #[cfg(test)]
 mod tests;
 
@@ -53,6 +55,7 @@ pub(super) enum Target {
         id: DocumentId,
         status: &'static str,
         dirty: bool,
+        tabs: Vec<(usize, bool)>,
     },
     SavedPath(PathBuf),
     ChangedPath {
@@ -181,6 +184,7 @@ impl Source {
 struct KeymapScope {
     origin: Scope,
     all: bool,
+    example: bool,
     previous: Option<Box<Picker>>,
 }
 
@@ -188,6 +192,8 @@ struct KeymapScope {
 struct Marks {
     order: Vec<usize>,
     members: BTreeSet<usize>,
+    hidden: usize,
+    counts: Option<(usize, usize)>,
 }
 
 impl Marks {
@@ -205,6 +211,7 @@ impl Marks {
         let Some(&index) = matches.get(selected) else {
             return false;
         };
+        self.counts = None;
         if self.members.remove(&index) {
             self.order.retain(|&marked| marked != index);
         } else {
@@ -225,9 +232,10 @@ impl Marks {
 
     /// Visible marks follow the picker ranking. A filter can hide a mark, but
     /// doesn't remove it or move its slot in the selection.
-    fn ranked(&self, matches: &[usize]) -> Vec<usize> {
-        if self.len() < 2 {
-            return self.order.clone();
+    fn ranked(&mut self, matches: &[usize]) -> Vec<usize> {
+        self.hidden = 0;
+        if self.is_empty() {
+            return Vec::new();
         }
         let mut visible = BTreeSet::new();
         let mut ranked = Vec::new();
@@ -240,6 +248,7 @@ impl Marks {
                 }
             }
         }
+        self.hidden = self.len() - visible.len();
         let mut ranked = ranked.into_iter();
         self.order
             .iter()
@@ -256,6 +265,7 @@ impl Marks {
     }
 
     fn remove_candidate(&mut self, removed: usize) {
+        self.counts = None;
         self.order.retain_mut(|index| {
             if *index == removed {
                 return false;
@@ -267,6 +277,12 @@ impl Marks {
     }
 }
 
+struct FilteredRows {
+    matches: Vec<usize>,
+    selected: usize,
+    first_visible: usize,
+}
+
 pub struct Picker {
     source: Source,
     mode: SearchMode,
@@ -274,6 +290,10 @@ pub struct Picker {
     candidates: Option<Arc<[Candidate]>>,
     matches: Vec<usize>,
     marked: Marks,
+    review: Option<FilteredRows>,
+    acceptance: Option<Input>,
+    scope: Option<ProjectScope>,
+    restore: Option<trail::Restored>,
     selected: usize,
     first_visible: usize,
     results_visible: bool,
@@ -284,6 +304,9 @@ pub struct Picker {
     reselect_bookmark: Option<PathBuf>,
     fixed_search: Option<(String, bool)>,
     live_whole_word: bool,
+    grep_options: grep::Options,
+    modified_count: usize,
+    offer_filesystem: bool,
     display_root: Option<String>,
     preview: preview::Selection,
     row_syntax: preview::RowSyntax,
@@ -301,6 +324,10 @@ impl Picker {
             candidates: None,
             matches: Vec::new(),
             marked: Marks::default(),
+            review: None,
+            acceptance: None,
+            scope: None,
+            restore: None,
             selected: 0,
             first_visible: 0,
             results_visible: true,
@@ -311,6 +338,9 @@ impl Picker {
             reselect_bookmark: None,
             fixed_search: None,
             live_whole_word: false,
+            grep_options: grep::Options::default(),
+            modified_count: 0,
+            offer_filesystem: false,
             display_root: std::env::current_dir()
                 .ok()
                 .map(|path| format!("{}/", path.display())),
@@ -414,18 +444,30 @@ impl Picker {
     pub(crate) fn heading(&self) -> String {
         match self.source {
             Source::Git => "Git Files".into(),
-            Source::Filesystem => "Files".into(),
+            Source::Filesystem => "Files · Filesystem".into(),
             Source::ChangedFiles => "Git Status".into(),
-            Source::Documents => "Buffers".into(),
+            Source::Documents => "Buffers · Enter here · Ctrl-o focus".into(),
             Source::Recent => "Recent".into(),
-            Source::Grep => match &self.fixed_search {
-                Some((_, true)) => "Grep Word".into(),
-                Some((query, false)) => format!("Grep: {}", preview::short_pattern(query)),
-                None => "Grep".into(),
-            },
-            Source::LiveGrep if self.live_whole_word => "Grep Word".into(),
-            Source::LiveGrep => "Grep".into(),
-            Source::Todos => "TODOs".into(),
+            Source::Grep | Source::LiveGrep | Source::Todos => {
+                let operation = match &self.fixed_search {
+                    Some((_, true)) => "Filter · Grep Word",
+                    Some(_) => "Filter · Grep",
+                    None if self.source == Source::Todos => "Filter · TODOs",
+                    None if self.live_whole_word => "Live Regex Word",
+                    None => "Live Regex",
+                };
+                let source = if self.grep_options.disk_only {
+                    "Disk only".to_owned()
+                } else if self.modified_count > 0 {
+                    format!("Disk + {} modified", self.modified_count)
+                } else {
+                    "Disk + edits".to_owned()
+                };
+                format!(
+                    "{operation} · {} · {source}",
+                    self.grep_options.case.label()
+                )
+            }
             Source::Keybindings => {
                 let scope = self.keymap_scope.as_ref().unwrap();
                 let label = if scope.all {
@@ -445,6 +487,15 @@ impl Picker {
             _ => self.title().into(),
         }
     }
+    pub(crate) fn grep_controls(&self) -> &'static str {
+        match self.source {
+            Source::Grep => "Ctrl-o edit · Ctrl-y case · Ctrl-d disk/edits",
+            Source::LiveGrep => "Ctrl-y case · Ctrl-d disk/edits",
+            Source::Todos => "Ctrl-d disk/edits",
+            _ => "",
+        }
+    }
+
     pub(crate) fn title_badge(&self) -> &'static str {
         if self.is_live_grep() {
             "󰐰"
@@ -452,8 +503,29 @@ impl Picker {
             self.mode.label()
         }
     }
-    pub(crate) fn literal_match(&self) -> Option<&str> {
-        self.fixed_search.as_ref().map(|(query, _)| query.as_str())
+    pub(crate) fn literal_hits(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+        let Some((literal, _)) = &self.fixed_search else {
+            return Vec::new();
+        };
+        let ignore_case = match self.grep_options.case {
+            grep::Case::Sensitive => false,
+            grep::Case::Ignore => true,
+            grep::Case::Smart => !literal.chars().any(char::is_uppercase),
+        };
+        if ignore_case && let Some(pattern) = exact_pattern(literal, true) {
+            // Only style the visible prefix, even for an unusually long preview line.
+            let mut end = text.len().min(4096);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut hits = Self::exact_highlights(&format!("(?i){pattern}"), &text[..end]);
+            hits.truncate(128);
+            return hits;
+        }
+        text.match_indices(literal)
+            .take(128)
+            .map(|(start, matched)| start..start + matched.len())
+            .collect()
     }
     pub(crate) fn static_pattern(&self) -> Option<String> {
         match self.source {
@@ -489,6 +561,17 @@ impl Picker {
         self.source == Source::Keybindings
     }
 
+    pub(crate) fn keymap_example(&self) -> Option<String> {
+        let scope = self.keymap_scope.as_ref().filter(|scope| scope.example)?;
+        let binding = self.keymap(self.selection())?;
+        Some(format!(
+            "Example: {}\nCtrl-c: return to {}\n{}",
+            binding.example(),
+            scope.origin.context.label(),
+            binding.description
+        ))
+    }
+
     pub fn shows_all_keymaps(&self) -> bool {
         self.keymap_scope.as_ref().is_some_and(|scope| scope.all)
     }
@@ -502,10 +585,11 @@ impl Picker {
 
     fn keymap_context(&self) -> Context {
         match self.source {
-            Source::Grep | Source::Todos => Context::SearchResults,
+            Source::Grep => Context::SearchResults,
             Source::LiveGrep => Context::LiveGrep,
             Source::Bookmarks => Context::Bookmarks,
             Source::Quickfix => Context::Quickfix,
+            Source::Documents => Context::Buffers,
             Source::Branches => Context::Branches,
             Source::Projects => Context::Projects,
             Source::MarkdownHeadings => Context::MarkdownHeadings,
@@ -547,12 +631,63 @@ impl Picker {
         self.marked.len()
     }
 
+    pub(crate) fn hidden_marks(&self) -> usize {
+        if self.review.is_some() {
+            0
+        } else if self.pending.is_some() || self.is_empty() {
+            self.marked.len()
+        } else {
+            self.marked.hidden
+        }
+    }
+
+    pub(crate) fn mark_summary(&self, width: usize) -> String {
+        let Some((files, locations)) = self.marked.counts else {
+            return String::new();
+        };
+        let opens = format!("Enter: {files} file{}", if files == 1 { "" } else { "s" });
+        if !self.source.can_pin() {
+            return opens;
+        }
+        let suffix = if locations == 1 { "" } else { "s" };
+        let full = format!("{opens} · Ctrl-q: {locations} location{suffix}");
+        if super::display_width(&full, 0) <= width {
+            full
+        } else {
+            format!("{opens} · Ctrl-q: {locations} pin{suffix}")
+        }
+    }
+
+    pub(crate) fn reviewing_marks(&self) -> bool {
+        self.review.is_some()
+    }
+
+    fn review_marks(&mut self) {
+        if let Some(filtered) = self.review.take() {
+            self.matches = filtered.matches;
+            self.selected = filtered.selected;
+            self.first_visible = filtered.first_visible;
+        } else if !self.marked.is_empty() {
+            self.review = Some(FilteredRows {
+                matches: std::mem::replace(&mut self.matches, self.marked.order.clone()),
+                selected: std::mem::take(&mut self.selected),
+                first_visible: std::mem::take(&mut self.first_visible),
+            });
+        }
+        self.preview.clear();
+        self.error = None;
+    }
+
     pub(crate) fn candidate_count(&self) -> usize {
         self.candidates.as_ref().map_or(0, |items| items.len())
     }
     pub fn filter_mode(&self) -> &'static str {
         if self.source == Source::LiveGrep {
-            "Regex · Smart case"
+            match self.grep_options.case {
+                grep::Case::Smart => "Regex · Smart case",
+                grep::Case::Sensitive => "Regex · Aa",
+                grep::Case::Ignore => "Regex · aa",
+            }
         } else {
             self.mode.label()
         }
@@ -608,7 +743,20 @@ impl Picker {
         self.matches.is_empty()
     }
     pub fn status(&self) -> Option<&str> {
+        if self.acceptance.is_some() {
+            return Some("Opening when ready · Esc cancels");
+        }
         self.error.as_deref().or_else(|| {
+            if self.review.is_some() {
+                return Some("Marked rows · Ctrl-g return · Ctrl-z clear");
+            }
+            if !self.marked.is_empty() && self.pending.is_none() {
+                return Some(if self.is_live_grep() {
+                    "Ctrl-g review · Ctrl-q pin · Ctrl-z clear to edit"
+                } else {
+                    "Ctrl-g review · Ctrl-z clear"
+                });
+            }
             if self.pending.is_none() {
                 let message = &self.query_editor().editor.message;
                 if !message.is_empty() {
@@ -724,8 +872,11 @@ impl Picker {
             token.store(true, Ordering::Relaxed);
         }
     }
-    fn request(&mut self, work: Work) -> Effect {
+    fn request(&mut self, mut work: Work) -> Effect {
         self.cancel();
+        if let Some(scope) = work.scope_mut() {
+            self.scope = Some(scope.clone());
+        }
         self.error = None;
         let token = Arc::new(AtomicBool::new(false));
         self.pending = Some(token.clone());
@@ -741,9 +892,13 @@ impl Picker {
             work,
             token,
             not_before,
+            anchors: None,
         })
     }
-    fn refresh_live_grep(&mut self, scope: ProjectScope) -> Option<Effect> {
+    fn refresh_grep(&mut self, scope: ProjectScope, inputs: grep::Inputs) -> Option<Effect> {
+        self.acceptance = None;
+        self.review = None;
+        self.modified_count = 0;
         self.cancel();
         self.preview.clear();
         self.row_syntax = preview::RowSyntax::default();
@@ -753,14 +908,26 @@ impl Picker {
         self.marked.clear();
         self.selected = 0;
         self.first_visible = 0;
-        let query = self.query().to_owned();
+        let (query, pattern) = match &self.fixed_search {
+            Some((query, true)) => (query.clone(), grep::Pattern::Word),
+            Some((query, false)) => (query.clone(), grep::Pattern::Literal),
+            None if self.source == Source::Todos => (
+                format!(r"\b({})\b", crate::syntax::TODO_TAGS),
+                grep::Pattern::Todo,
+            ),
+            None => (
+                self.query().to_owned(),
+                grep::Pattern::Regex {
+                    whole_word: self.live_whole_word,
+                },
+            ),
+        };
         (!query.is_empty()).then(|| {
             self.request(Work::Grep {
                 scope,
                 query,
-                pattern: grep::Pattern::Regex {
-                    whole_word: self.live_whole_word,
-                },
+                pattern,
+                inputs,
             })
         })
     }
@@ -789,13 +956,16 @@ pub struct PickerRequest {
     work: Work,
     token: Arc<AtomicBool>,
     not_before: Option<Instant>,
+    anchors: Option<Box<trail::Anchors>>,
 }
 
 pub struct PickerResponse {
     token: Arc<AtomicBool>,
     result: Result<Output, String>,
+    restored: Option<trail::Restored>,
 }
 
+#[derive(Clone)]
 enum ProjectScope {
     Automatic(Option<PathBuf>),
     Explicit(PathBuf),
@@ -841,6 +1011,7 @@ enum Work {
         scope: ProjectScope,
         query: String,
         pattern: grep::Pattern,
+        inputs: grep::Inputs,
     },
     Filter {
         candidates: Arc<[Candidate]>,
@@ -850,6 +1021,8 @@ enum Work {
 }
 
 enum Output {
+    OutsideGit,
+    Grep(Arc<[Candidate]>, usize),
     Candidates(Arc<[Candidate]>),
     Matches(Vec<usize>),
 }
@@ -869,11 +1042,9 @@ impl PickerRequest {
             Err("Picker canceled".into())
         } else {
             match self.work {
-                Work::Discover(scope) => scope
-                    .directory(&self.token)
-                    .and_then(|root| discover_git(root, &self.token))
-                    .map(Output::Candidates)
-                    .map_err(|err| err.to_string()),
+                Work::Discover(scope) => {
+                    paths::git_files(&scope, &self.token).map_err(|err| err.to_string())
+                }
                 Work::Filesystem(scope) => scope
                     .filesystem_directory(&self.token)
                     .and_then(|root| paths::filesystem(root, &self.token))
@@ -920,13 +1091,13 @@ impl PickerRequest {
                     scope,
                     query,
                     pattern,
+                    inputs,
                 } => (if matches!(pattern, grep::Pattern::Todo) {
                     scope.filesystem_directory(&self.token)
                 } else {
                     scope.directory(&self.token)
                 })
-                .and_then(|root| grep::discover(root, &query, pattern, &self.token))
-                .map(Output::Candidates)
+                .and_then(|root| grep::discover(root, &query, pattern, inputs, &self.token))
                 .map_err(|err| err.to_string()),
                 Work::Filter {
                     candidates,
@@ -935,9 +1106,16 @@ impl PickerRequest {
                 } => filter(&candidates, &query, mode, &self.token).map(Output::Matches),
             }
         };
+        let restored = match (&result, self.anchors) {
+            (Ok(Output::Candidates(rows) | Output::Grep(rows, _)), Some(anchors)) => {
+                Some(anchors.resolve(rows, &self.token))
+            }
+            _ => None,
+        };
         PickerResponse {
             token: self.token,
             result,
+            restored,
         }
     }
 }
@@ -950,11 +1128,14 @@ fn git(dir: &Path, args: &[&str], limit: usize, canceled: &AtomicBool) -> io::Re
         canceled,
     )?;
     if !status.success() {
-        return Err(io::Error::other(if args[0] == "rev-parse" {
-            "No Git worktree found for the current document or directory"
+        return Err(if args[0] == "rev-parse" {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "No Git worktree found for the current document or directory",
+            )
         } else {
-            "Git could not list files"
-        }));
+            io::Error::other("Git could not list files")
+        });
     }
     Ok(output)
 }
@@ -965,17 +1146,61 @@ fn capture(
     limit: usize,
     canceled: &AtomicBool,
 ) -> io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    capture_input(
+        command,
+        name,
+        limit,
+        canceled,
+        None,
+        Instant::now() + Duration::from_secs(5),
+    )
+}
+
+fn capture_input(
+    command: &mut Command,
+    name: &str,
+    limit: usize,
+    canceled: &AtomicBool,
+    input: Option<crop::Rope>,
+    deadline: Instant,
+) -> io::Result<(std::process::ExitStatus, Vec<u8>)> {
     if canceled.load(Ordering::Relaxed) {
         return Err(io::Error::other("Picker canceled"));
     }
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|err| io::Error::other(format!("Could not start {name}: {err}")))?;
+        .map_err(|error| {
+            let tool = command.get_program().to_str().unwrap_or(name);
+            super::tool_start_error(tool, command.get_current_dir(), error)
+        })?;
     let mut pipe = child.stdout.take().expect("piped stdout");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Drain stdout concurrently with feeding a buffer: both pipes can fill.
+    // On cancellation, killing the reader also releases a blocked writer.
+    let writer = if let Some(text) = input {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        match thread::Builder::new().spawn(move || {
+            for chunk in text.chunks() {
+                stdin.write_all(chunk.as_bytes())?;
+            }
+            Ok::<_, io::Error>(())
+        }) {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let check_budget = || {
         if canceled.load(Ordering::Relaxed) {
             Err(io::Error::other("Picker canceled"))
@@ -1027,6 +1252,17 @@ fn capture(
     if status.is_err() {
         let _ = child.kill();
         let _ = child.wait();
+    }
+    if let Some(writer) = writer {
+        let written = writer
+            .join()
+            .map_err(|_| io::Error::other("Picker input failed"))?;
+        if status
+            .as_ref()
+            .is_ok_and(|s| matches!(s.code(), Some(0 | 1)))
+        {
+            written?;
+        }
     }
     Ok((status?, output))
 }
@@ -1097,6 +1333,51 @@ fn filter(
     if query.is_empty() {
         return Ok((0..candidates.len()).collect());
     }
+    let mut matches = filter_matches(candidates, query, mode, canceled)?;
+    if mode != SearchMode::Regex
+        && candidates
+            .first()
+            .is_some_and(|item| matches!(item.target, Target::Keybinding(..)))
+    {
+        let (literal, insensitive) = match mode {
+            SearchMode::Exact => exact_literal(query, false),
+            _ => (query, !query.chars().any(char::is_uppercase)),
+        };
+        let starts_with = |text: &str| {
+            if insensitive {
+                text.get(..literal.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(literal))
+            } else {
+                text.starts_with(literal)
+            }
+        };
+        // Keep the original ranking within each tier. A literal key wins,
+        // followed by action prefixes, then matches anywhere else.
+        matches.sort_by_key(|&index| {
+            let Target::Keybinding(binding, _) = &candidates[index].target else {
+                return 2;
+            };
+            if binding.mapping == literal {
+                0
+            } else if starts_with(binding.mapping)
+                || starts_with(binding.alias)
+                || starts_with(binding.description)
+            {
+                1
+            } else {
+                2
+            }
+        });
+    }
+    Ok(matches)
+}
+
+fn filter_matches(
+    candidates: &[Candidate],
+    query: &str,
+    mode: SearchMode,
+    canceled: &AtomicBool,
+) -> Result<Vec<usize>, String> {
     if mode != SearchMode::Fuzzy {
         let exact;
         let query = if mode == SearchMode::Exact {
@@ -1155,6 +1436,11 @@ impl Workspace {
     }
 
     pub(crate) fn picker_mut(&mut self) -> Option<&mut Picker> {
+        let picker = self.picker.as_ref()?;
+        if !picker.marked.is_empty() && picker.marked.counts.is_none() {
+            let counts = picker.mark_counts(self);
+            self.picker.as_mut()?.marked.counts = Some(counts);
+        }
         self.picker.as_mut()
     }
 
@@ -1197,6 +1483,10 @@ impl Workspace {
             .or(self.launch_directory.as_deref())
     }
 
+    pub(crate) fn pinned_project(&self) -> Option<&Path> {
+        self.project_root.as_deref()
+    }
+
     pub(crate) fn status_file_path(&self) -> Option<String> {
         let path = self.document.local_source_path()?;
         let root = self
@@ -1216,7 +1506,7 @@ impl Workspace {
             Some(root) => ProjectScope::Explicit(root.to_path_buf()),
             None => ProjectScope::Automatic(
                 self.document
-                    .path()
+                    .local_source_path()
                     .and_then(Path::parent)
                     .map(Path::to_path_buf),
             ),
@@ -1295,17 +1585,24 @@ impl Workspace {
     }
 
     pub(super) fn start_todo_picker(&mut self) -> Option<Effect> {
-        self.start_picker_work(
-            Source::Todos,
-            Work::Grep {
-                scope: self.project_scope(),
-                query: format!(r"\b({})\b", crate::syntax::TODO_TAGS),
-                pattern: grep::Pattern::Todo,
-            },
-        )
+        self.start_todo_search(grep::Options::default())
+    }
+
+    fn start_todo_search(&mut self, options: grep::Options) -> Option<Effect> {
+        self.cancel_open();
+        self.cancel_clipboard_paste();
+        let mut picker = Picker::new(Source::Todos);
+        picker.grep_options = options;
+        let effect = picker.refresh_grep(self.project_scope(), grep::Inputs::new(self, options));
+        self.picker = Some(picker);
+        effect
     }
 
     pub(super) fn start_buffer_keymaps(&mut self) {
+        self.start_keymaps(self.buffer_keymap_scope());
+    }
+
+    pub(super) fn buffer_keymap_scope(&self) -> Scope {
         let mut origin = Scope::new(Context::File);
         if self.is_terminal_buffer(self.active_document_id()) {
             origin.context = Context::Terminal;
@@ -1343,7 +1640,7 @@ impl Workspace {
                 _ => None,
             };
         }
-        self.start_keymaps(origin);
+        origin
     }
 
     pub(super) fn start_keymaps(&mut self, origin: Scope) {
@@ -1352,6 +1649,7 @@ impl Workspace {
         let scope = KeymapScope {
             origin,
             all: false,
+            example: false,
             previous: self.picker.take().map(Box::new),
         };
         let mut picker =
@@ -1404,8 +1702,8 @@ impl Workspace {
                 return None;
             }
         };
-        self.project_root = Some(root);
-        self.start_picker(Some(""))
+        // Visiting a checkout scopes this picker, not subsequent commands.
+        self.start_picker_work(Source::Git, Work::Discover(ProjectScope::Explicit(root)))
     }
 
     fn bookmark_candidates(&self, root: &Path) -> Arc<[Candidate]> {
@@ -1473,6 +1771,7 @@ impl Workspace {
         self.cancel_clipboard_paste();
         let mut picker = Picker::new(Source::LiveGrep);
         picker.live_whole_word = whole_word;
+        picker.grep_options.case = grep::Case::Smart;
         self.picker = Some(picker);
     }
 
@@ -1488,36 +1787,49 @@ impl Workspace {
             self.message = "Search limited to 4 KiB patterns".into();
             return None;
         }
-        self.start_fixed_grep(self.document.slice(range), grep::Pattern::Word)
+        self.start_grep(self.document.slice(range), true, grep::Options::default())
     }
 
-    pub(super) fn start_grep(&mut self, literal: String, whole_word: bool) -> Option<Effect> {
-        self.start_fixed_grep(
-            literal,
-            if whole_word {
-                grep::Pattern::Word
-            } else {
-                grep::Pattern::Literal
-            },
-        )
+    pub(super) fn start_grep(
+        &mut self,
+        query: String,
+        whole_word: bool,
+        options: grep::Options,
+    ) -> Option<Effect> {
+        self.submit_grep_prompt(query, whole_word, options, None)
     }
 
-    fn start_fixed_grep(&mut self, query: String, pattern: grep::Pattern) -> Option<Effect> {
+    pub(super) fn restore_grep_edit(&mut self, previous: LastPicker) -> Option<Effect> {
+        self.last_picker = Some(previous);
+        self.resume_picker()
+    }
+
+    pub(super) fn submit_grep_prompt(
+        &mut self,
+        query: String,
+        whole_word: bool,
+        options: grep::Options,
+        previous: Option<LastPicker>,
+    ) -> Option<Effect> {
         if query.is_empty() {
-            return None;
+            return previous.and_then(|previous| self.restore_grep_edit(previous));
         }
-        self.invalidate_macro_recording();
+        let scope = previous
+            .as_ref()
+            .and_then(LastPicker::scope)
+            .unwrap_or_else(|| self.project_scope());
+        if let Some(previous) = previous {
+            self.last_picker = Some(previous);
+        }
+        self.stop_recording("project search not supported");
         self.cancel_open();
         self.cancel_clipboard_paste();
         let mut picker = Picker::new(Source::Grep);
-        picker.fixed_search = Some((query.clone(), matches!(pattern, grep::Pattern::Word)));
-        let effect = picker.request(Work::Grep {
-            scope: self.project_scope(),
-            query,
-            pattern,
-        });
+        picker.fixed_search = Some((query, whole_word));
+        picker.grep_options = options;
+        let effect = picker.refresh_grep(scope, grep::Inputs::new(self, options));
         self.picker = Some(picker);
-        Some(effect)
+        effect
     }
 
     pub(super) fn start_pi_models_picker(&mut self) {
@@ -1610,7 +1922,11 @@ impl Workspace {
                 return picker.source.can_pin()
                     && (!picker.is_empty() || !picker.marked.is_empty());
             }
+            Input::Enter | Input::Control('s' | 'v') if picker.acceptance.is_some() => {
+                return false;
+            }
             Input::Enter | Input::Control('s') => {}
+            Input::Control('o') if picker.source == Source::Documents => {}
             Input::Control('v') if editor.modal.mode() == Mode::Insert => {}
             _ => return false,
         }
@@ -1640,11 +1956,27 @@ impl Workspace {
             return None;
         }
         let picker = self.picker.as_mut()?;
+        // Never carry an acceptance across a query edit, mode/context change,
+        // or cancellation. Repeated accepts don't stack or change the split.
+        if picker.acceptance.is_some() {
+            if matches!(input, Input::Enter | Input::Control('s' | 'v')) {
+                return None;
+            }
+            picker.acceptance = None;
+            if matches!(input, Input::Escape | Input::Control('c')) {
+                return None;
+            }
+        }
         let editor = &mut picker.query_editor_mut().editor;
         if editor.discard_rejected_insert_input(&input) {
             self.message.clone_from(&editor.message);
             return None;
         }
+        if picker.review.is_some() && input == Input::Escape {
+            picker.review_marks();
+            return None;
+        }
+        let editor = &picker.query_editor().editor;
         let closes_window = input == Input::Char('Q')
             && editor.modal.mode() == Mode::Normal
             && editor.prompt.is_none();
@@ -1657,6 +1989,9 @@ impl Workspace {
                         Source::NestSessions | Source::NestBranches | Source::NestFork
                     ))
         {
+            if let Some(last) = LastPicker::capture(picker) {
+                self.last_picker = Some(last);
+            }
             self.picker = picker
                 .keymap_scope
                 .as_mut()
@@ -1666,8 +2001,10 @@ impl Workspace {
             return None;
         }
         if picker.query_editor().editor.prompt.is_none() {
-            if picker.is_keymaps() {
+            if let Some(scope) = &mut picker.keymap_scope {
                 if input == Input::Enter {
+                    scope.example = !scope.example;
+                    self.record_usage_key("Picker", &input);
                     return None;
                 }
                 if input == Input::Control('g') {
@@ -1685,12 +2022,68 @@ impl Workspace {
             }
         }
         let editing_query = picker.query_editor().editor.prompt.is_none();
+        if editing_query && picker.source.can_mark() && matches!(input, Input::Control('g' | 'z')) {
+            picker.remove_pending = false;
+            if picker.pending.is_some() {
+                picker.error = Some("Wait for picker results".into());
+            } else if input == Input::Control('z') {
+                if picker.review.is_some() {
+                    picker.review_marks();
+                }
+                picker.marked.clear();
+                picker.error = None;
+            } else {
+                picker.review_marks();
+            }
+            return None;
+        }
+        if editing_query && picker.offer_filesystem && input == Input::Control('f') {
+            picker.source = Source::Filesystem;
+            picker.offer_filesystem = false;
+            picker.acceptance = None;
+            let scope = picker.scope.clone()?;
+            return Some(picker.request(Work::Filesystem(scope)));
+        }
+        if editing_query
+            && (matches!(picker.source, Source::Grep | Source::LiveGrep)
+                || picker.source == Source::Todos && input == Input::Control('d'))
+        {
+            if !picker.marked.is_empty()
+                && (matches!(input, Input::Control('y' | 'd'))
+                    || input == Input::Control('o') && picker.fixed_search.is_some())
+            {
+                self.message =
+                    "Ctrl-q to pin or Ctrl-z to clear marks before searching again".into();
+                return None;
+            }
+            if input == Input::Control('o')
+                && let Some((query, word)) = &picker.fixed_search
+            {
+                let (query, word) = (query.clone(), *word);
+                let options = picker.grep_options;
+                let previous = LastPicker::capture(picker)?;
+                self.picker = None;
+                self.edit_grep_prompt(&query, word, options, previous);
+                return None;
+            }
+            if matches!(input, Input::Control('y' | 'd')) {
+                if input == Input::Control('y') {
+                    picker.grep_options.case.toggle();
+                } else {
+                    picker.grep_options.disk_only = !picker.grep_options.disk_only;
+                }
+                return self.rerun_grep();
+            }
+        }
         if editing_query && input == Input::Control('q') {
             picker.remove_pending = false;
             if picker.source.can_pin() {
                 if !picker.results_visible {
                     self.message = "Resize to view results".into();
                     return None;
+                }
+                if let Some(last) = LastPicker::capture(picker) {
+                    self.last_picker = Some(last);
                 }
                 self.record_usage_key("Picker", &input);
                 self.pin_quickfix();
@@ -1713,9 +2106,29 @@ impl Workspace {
                     return None;
                 }
                 picker.error = None;
-                picker.selected = (picker.selected + 1) % picker.len();
+                if let Some(filtered) = &picker.review {
+                    let removed = picker.matches.remove(picker.selected);
+                    if !filtered.matches.contains(&removed) {
+                        picker.marked.hidden = picker.marked.hidden.saturating_sub(1);
+                    }
+                    if picker.is_empty() {
+                        picker.review_marks();
+                    } else {
+                        picker.selected %= picker.len();
+                    }
+                } else {
+                    picker.selected = (picker.selected + 1) % picker.len();
+                }
                 self.record_usage_key("Picker", &input);
             }
+            return None;
+        }
+        if picker.review.is_some()
+            && !matches!(
+                input,
+                Input::Enter | Input::Up | Input::Down | Input::Control('j' | 'k' | 's' | 'v')
+            )
+        {
             return None;
         }
         if matches!(picker.source, Source::Bookmarks | Source::Quickfix)
@@ -1766,7 +2179,9 @@ impl Workspace {
         let editor = &picker.query_editor().editor;
         let editing_query = editor.prompt.is_none();
         let inserting = editing_query && editor.modal.mode() == Mode::Insert;
-        let accepting = matches!(input, Input::Enter | Input::Control('s'))
+        let existing_window = picker.source == Source::Documents && input == Input::Control('o');
+        let accepting = existing_window
+            || matches!(input, Input::Enter | Input::Control('s'))
             || inserting && input == Input::Control('v');
         let navigating = matches!(input, Input::Up | Input::Down | Input::Control('j' | 'k'));
         if editing_query && (accepting || navigating) {
@@ -1776,10 +2191,37 @@ impl Workspace {
                 return None;
             }
             if picker.pending.is_some() {
-                picker.error = Some("Wait for picker results".into());
-                self.record_usage_key("Picker", &input);
+                if accepting
+                    && (picker.source.can_mark()
+                        || input == Input::Enter && picker.source != Source::Keybindings)
+                {
+                    picker.error = None;
+                    picker.acceptance = Some(input);
+                } else {
+                    picker.error = Some("Wait for picker results".into());
+                    self.record_usage_key("Picker", &input);
+                }
                 return None;
             }
+        }
+        if editing_query && existing_window {
+            if !picker.marked.is_empty() {
+                self.message = "Clear marks to focus a single window".into();
+                return None;
+            }
+            let Target::Document { id, .. } = picker.target(picker.selection())? else {
+                return None;
+            };
+            let id = *id;
+            let last = LastPicker::capture(picker);
+            self.record_usage_key("Picker", &input);
+            if self.focus_buffer_window(id) {
+                self.picker = None;
+                self.last_picker = last;
+            } else {
+                self.message = "Buffer has no window; Enter shows it here".into();
+            }
+            return None;
         }
         if editing_query
             && matches!(
@@ -1818,7 +2260,16 @@ impl Workspace {
                 if editing_query && (input == Input::Control('t') || inserting) =>
             {
                 picker.query_editor_mut().editor.cancel_search();
-                picker.mode = picker.mode.next();
+                let next = picker.mode.next();
+                let target = &picker.queries[next.index()];
+                if target.editor.document.revision() == 0
+                    && target.editor.modal.mode() == Mode::Insert
+                    && target.text() != picker.query()
+                {
+                    picker.queries[next.index()] =
+                        PromptEditor::new(picker.query(), MAX_PATTERN_BYTES);
+                }
+                picker.mode = next;
                 picker.refresh()
             }
             Input::Up | Input::Control('k') if editing_query => {
@@ -1840,6 +2291,9 @@ impl Workspace {
                     Input::Control('v') => Some(Axis::Columns),
                     _ => None,
                 };
+                if let Some(last) = LastPicker::capture(picker) {
+                    self.last_picker = Some(last);
+                }
                 if !picker.marked.is_empty() {
                     let picker = self.picker.take()?;
                     let effect = picker.candidates.as_ref().and_then(|candidates| {
@@ -1870,6 +2324,13 @@ impl Workspace {
                 effect
             }
             input => {
+                if picker.review.is_some()
+                    || live && !picker.marked.is_empty() && input != Input::Escape
+                {
+                    // Changing live grep replaces the source, not just its filter.
+                    // Give the user a chance to pin the batch before replacing it.
+                    return None;
+                }
                 let (effect, changed) =
                     picker
                         .query_editor_mut()
@@ -1880,8 +2341,7 @@ impl Workspace {
                 }
                 let counts = editor.take_usage_delta();
                 let effect = if changed && live {
-                    let scope = self.project_scope();
-                    self.picker.as_mut()?.refresh_live_grep(scope)
+                    self.rerun_grep()
                 } else if changed {
                     picker.refresh()
                 } else {
@@ -1893,15 +2353,56 @@ impl Workspace {
         }
     }
 
+    fn rerun_grep(&mut self) -> Option<Effect> {
+        let picker = self.picker.as_ref()?;
+        let scope = picker.scope.clone().unwrap_or_else(|| self.project_scope());
+        let inputs = grep::Inputs::new(self, picker.grep_options);
+        self.picker.as_mut()?.refresh_grep(scope, inputs)
+    }
+
     pub fn finish_picker(&mut self, response: PickerResponse) -> Option<Effect> {
+        if let Some(effect) = self.apply_picker_response(response) {
+            return Some(effect);
+        }
+        let accept = self.take_picker_acceptance()?;
+        self.picker_input(accept)
+    }
+
+    pub fn picker_acceptance_ready(&self) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|picker| picker.pending.is_none() && picker.acceptance.is_some())
+    }
+
+    pub fn take_picker_acceptance(&mut self) -> Option<Input> {
+        if !self.picker_acceptance_ready() {
+            return None;
+        }
+        self.picker.as_mut()?.acceptance.take()
+    }
+
+    /// The terminal uses the two phases separately so it can fence buffered
+    /// input before a synchronous acceptance transfers focus to a document.
+    pub fn apply_picker_response(&mut self, response: PickerResponse) -> Option<Effect> {
         let picker = self.picker.as_mut()?.find_pending(&response.token)?;
         picker.pending = None;
         picker.error = None;
+        if let Ok(Output::Grep(_, count)) = &response.result {
+            picker.modified_count = *count;
+        }
         match response.result {
-            Ok(Output::Candidates(candidates)) => {
+            Ok(Output::OutsideGit) => {
+                picker.offer_filesystem = true;
+                picker.acceptance = None;
+                picker.error = Some("No Git worktree · Ctrl-f: search filesystem (sF)".into());
+                None
+            }
+            Ok(Output::Candidates(candidates) | Output::Grep(candidates, _)) => {
+                picker.restore = response.restored;
                 if picker.source == Source::LiveGrep {
                     picker.matches = (0..candidates.len()).collect();
                     picker.candidates = Some(candidates);
+                    picker.finish_ranking();
                     None
                 } else {
                     picker.candidates = Some(candidates);
@@ -1909,10 +2410,8 @@ impl Workspace {
                 }
             }
             Ok(Output::Matches(matches)) => {
-                if picker.marked.len() > 1 {
-                    picker.marked.order = picker.marked.ranked(&matches);
-                }
                 picker.matches = matches;
+                picker.finish_ranking();
                 if let Some(path) = picker.reselect_bookmark.take()
                     && let Some(index) = (0..picker.len()).find(|&row| matches!(picker.target(row), Some(Target::SavedPath(candidate)) if *candidate == path))
                 {
@@ -1921,6 +2420,8 @@ impl Workspace {
                 None
             }
             Err(error) => {
+                picker.acceptance = None;
+                self.usage.remember_feedback(&error);
                 picker.error = Some(error);
                 None
             }

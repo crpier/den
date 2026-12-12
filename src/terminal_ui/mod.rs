@@ -40,8 +40,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 mod buffer_row;
 mod completion;
+mod coverage;
 mod diagnostics;
 mod git_diff;
+mod history;
 mod indent_guides;
 mod picker;
 mod preview;
@@ -57,8 +59,8 @@ pub type AppTerminal = Terminal<TerminaBackend<PlatformTerminal>>;
 
 mod pictures;
 
-const SETUP: &[u8] = b"\x1b[?1049h\x1b[H\x1b[2J\x1b[?2004h\x1b[>1u";
-const CLEANUP: &[u8] = b"\x1b[<u\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l\x1b[0 q";
+const SETUP: &[u8] = b"\x1b[?1049h\x1b[H\x1b[2J\x1b[?2004h\x1b[?1004h\x1b[>1u";
+const CLEANUP: &[u8] = b"\x1b[<u\x1b[?1004l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l\x1b[0 q";
 
 /// Restores the terminal state, including the cursor style, on errors too.
 pub struct TerminalSession {
@@ -106,6 +108,12 @@ impl TerminalSession {
             Instant::now(),
             lifetime,
         ));
+    }
+
+    /// Retire the displayed notice before dispatching fresh input. Feedback
+    /// produced by that input is still collected on the next draw.
+    pub fn dismiss_toast(&mut self) {
+        self.toast = None;
     }
 
     /// Submit text to the outer terminal's clipboard; Termina discards OSC 5522 replies.
@@ -156,7 +164,7 @@ impl TerminalSession {
             self.cursor_style = cursor_style;
         }
         let now = Instant::now();
-        let feedback = std::mem::take(&mut workspace.message);
+        let feedback = workspace.take_feedback();
         if workspace.search_prompt_feedback().is_some()
             && self
                 .toast
@@ -173,10 +181,11 @@ impl TerminalSession {
                 Duration::from_secs(4),
             ));
         }
-        if self
-            .toast_deadline()
-            .is_some_and(|deadline| deadline <= now)
-        {
+        if self.toast.as_ref().is_some_and(|toast| {
+            toast.text_at(now).is_none_or(|text| {
+                toast.kind == toast::Kind::Feedback && workspace.coverage_feedback_stale(text)
+            })
+        }) {
             self.toast = None;
         }
         let toast = self
@@ -210,6 +219,7 @@ impl TerminalSession {
         Ok(progress
             .and_then(|p| progress::deadline(p, now))
             .into_iter()
+            .chain(workspace.prefix_deadline().filter(|at| *at > now))
             .chain(self.active_guide.deadline())
             .chain(next_frame)
             .min())
@@ -250,6 +260,7 @@ fn active_cursor_style(workspace: &Workspace) -> CursorStyle {
     let (mode, pending) = workspace
         .picker()
         .map(|picker| picker.query_view())
+        .or_else(|| workspace.exploration_menu()?.input())
         .or_else(|| workspace.prompt())
         .map_or_else(
             || {
@@ -269,6 +280,7 @@ fn active_cursor_style(workspace: &Workspace) -> CursorStyle {
 
 pub enum FrontendEvent {
     Input(Input),
+    FocusIn,
     Resize,
 }
 pub fn is_key_repeat(event: &Event) -> bool {
@@ -279,6 +291,7 @@ pub fn translate(event: Event) -> Option<FrontendEvent> {
     use Input as K;
     let input = match event {
         Event::WindowResized(_) => return Some(FrontendEvent::Resize),
+        Event::FocusIn => return Some(FrontendEvent::FocusIn),
         Event::Paste(text) => K::Paste(text),
         Event::Key(key) if key.kind != KeyEventKind::Release => {
             let unsupported =
@@ -290,6 +303,7 @@ pub fn translate(event: Event) -> Option<FrontendEvent> {
                 match key.code {
                     // Ctrl-6 and Ctrl-^ share legacy byte 0x1e. Preserve that byte in shells.
                     KeyCode::Char('6') => K::Control('^'),
+                    KeyCode::Enter => K::Control('\r'),
                     // Termina represents legacy 0x1f (Ctrl-/ or Ctrl-_) as Ctrl-7.
                     KeyCode::Char('7') => K::Control('_'),
                     KeyCode::Char(c) => K::Control(c.to_ascii_lowercase()),
@@ -375,6 +389,7 @@ fn render_frame_with_decorations(
     }: FrameDecorations<'_>,
 ) {
     let area = frame.area();
+    workspace.set_exploration_confirmation_visible(false);
     if area.width == 0 || area.height == 0 {
         if let Some((guide, _)) = active_guide {
             guide.finish_frame();
@@ -392,6 +407,7 @@ fn render_frame_with_decorations(
         area.height - 1 - buffer_row,
     );
     let panes = workspace.layout_panes(body.width, body.height);
+    workspace.layout_report(usize::from(body.width));
     frame.buffer_mut().set_style(
         area,
         Style::default()
@@ -415,7 +431,8 @@ fn render_frame_with_decorations(
     let bracket_mode = (report_label.is_none()
         && history.is_none()
         && workspace.prompt().is_none()
-        && workspace.picker().is_none())
+        && workspace.picker().is_none()
+        && !workspace.coverage_menu_open())
     .then_some(mode);
     let project_prompt =
         mode == Mode::Command && matches!(workspace.modal.prompt_prefix(), '*' | '+');
@@ -436,18 +453,26 @@ fn render_frame_with_decorations(
     let status_width = position.as_ref().map_or(area.width, |at| {
         area.width.saturating_sub(at.len() as u16 + 1)
     });
+    let grep_label;
     let label = if shell_input {
         "TERMINAL INPUT"
     } else if let Some(picker) = workspace.picker() {
         input_mode_label(picker.query_view().mode, status_width)
+    } else if let Some(menu) = workspace.exploration_menu() {
+        menu.input().map_or("EXPLORATION", |prompt| {
+            input_mode_label(prompt.mode, status_width)
+        })
     } else if let Some(label) = report_label {
         label
     } else if history.is_some() {
         "HISTORY"
     } else if project_prompt {
-        "PROJECT SEARCH"
+        grep_label = workspace.grep_prompt_label();
+        &grep_label
     } else if tree_search {
         "TREE SEARCH"
+    } else if workspace.reviewing_substitution() {
+        "SUBSTITUTE"
     } else if search_prompt {
         "SEARCH"
     } else if quickfix {
@@ -491,6 +516,8 @@ fn render_frame_with_decorations(
     };
     let recording = if let Some(picker) = workspace.picker() {
         picker.query_view().recording_macro
+    } else if let Some(menu) = workspace.exploration_menu() {
+        menu.input().and_then(|prompt| prompt.recording_macro)
     } else if let Some(prompt) = workspace.prompt() {
         prompt.recording_macro
     } else if report_label.is_none()
@@ -512,17 +539,26 @@ fn render_frame_with_decorations(
     } else {
         label
     };
-    let rejecting_insert = if let Some(picker) = workspace.picker() {
-        picker.query_view().rejecting_insert
+    let rejection = if let Some(picker) = workspace.picker() {
+        picker.query_view().insert_rejection
+    } else if let Some(menu) = workspace.exploration_menu() {
+        menu.input().and_then(|prompt| prompt.insert_rejection)
     } else if let Some(prompt) = workspace.prompt() {
-        prompt.rejecting_insert
+        prompt.insert_rejection
     } else if let Some(buffer) = workspace.quickfix_buffer() {
-        buffer.modal.rejecting_insert()
+        buffer.modal.insert_rejection
     } else {
-        workspace.modal.rejecting_insert()
+        workspace.modal.insert_rejection
     };
-    if rejecting_insert {
-        label = "Insert canceled (Esc)".into();
+    if let Some(rejection) = rejection {
+        use crate::editing::InsertRejection;
+        label = match rejection {
+            InsertRejection::Comment if status_width >= 37 => "Can't comment here · Esc to resume",
+            InsertRejection::Comment if status_width >= 18 => "Esc · No comment",
+            InsertRejection::Comment => "Esc",
+            InsertRejection::Canceled => "Insert canceled (Esc)",
+        }
+        .into();
     } else if mode == Mode::Normal && !shell_input && !quickfix && !reading_diff {
         if workspace.modal.awaiting_replacement() {
             label.push_str(" · replace");
@@ -543,6 +579,7 @@ fn render_frame_with_decorations(
     workspace.begin_terminal_layout();
     let separator = Style::default().fg(theme.pane_separator.into());
     let argument = workspace.selected_argument();
+    let mut substitution_target = false;
     for (id, pane) in panes {
         let rect = Rect::new(body.x + pane.x, body.y + pane.y, pane.width, pane.height);
         if workspace.is_quickfix_window(id) {
@@ -560,10 +597,14 @@ fn render_frame_with_decorations(
             let git = workspace.git_pane_changes(document_id);
             let spelling = workspace.spelling_marks(id);
             let diff = workspace.diff_viewer(id);
+            let coverage = diff.map_or_else(
+                || workspace.coverage_file(id),
+                |viewer| workspace.diff_coverage_file(viewer),
+            );
             let pos = if rect.is_empty() {
                 None
             } else if let Some(viewer) = diff.filter(|viewer| !viewer.editable) {
-                git_diff::paint(frame.buffer_mut(), rect, viewer, focused, theme)
+                git_diff::paint(frame.buffer_mut(), rect, viewer, coverage, focused, theme)
             } else if workspace.is_terminal_buffer(document_id) {
                 if focused && shell_input {
                     paint_shell(frame, rect, workspace.terminal_screen(document_id), theme)
@@ -612,11 +653,16 @@ fn render_frame_with_decorations(
                 } else {
                     None
                 };
+                let substitute_hit = focused.then(|| workspace.substitute_hit()).flatten();
+                let projection = focused
+                    .then(|| workspace.substitution_projection())
+                    .flatten();
+                substitution_target |= substitute_hit.is_some() || projection.is_some();
                 let colors = DocumentStyle {
                     theme,
                     highlights,
                     git: git.as_deref(),
-                    coverage: workspace.coverage_file(id),
+                    coverage,
                     spelling: spelling.as_deref().unwrap_or_default(),
                     occurrences: if focused {
                         workspace.occurrence_highlights()
@@ -630,8 +676,42 @@ fn render_frame_with_decorations(
                     argument: if focused { argument.clone() } else { None },
                     yank: if focused { yank.as_ref() } else { None },
                     surround: if focused { surround.as_ref() } else { None },
+                    substitution: substitute_hit.map(std::slice::from_ref),
                 };
-                if let Some(viewer) = diff.filter(|_| history.is_none()) {
+                if let Some((projected, projected_view, ranges)) = projection.as_ref()
+                    && let Some(viewport) = projected_view.viewport()
+                {
+                    let colors = DocumentStyle {
+                        highlights: syntax::Layers::default(),
+                        spelling: &[],
+                        occurrences: &[],
+                        coverage: None,
+                        guide: None,
+                        substitution: Some(ranges),
+                        ..colors
+                    };
+                    if let Some(viewer) = diff {
+                        git_diff::paint_working(
+                            frame,
+                            rect,
+                            viewer,
+                            projected,
+                            projected_view,
+                            viewport,
+                            colors,
+                        )
+                    } else {
+                        paint_pane(
+                            frame,
+                            rect,
+                            projected,
+                            projected_view,
+                            viewport,
+                            None,
+                            colors,
+                        )
+                    }
+                } else if let Some(viewer) = diff.filter(|_| history.is_none()) {
                     git_diff::paint_working(frame, rect, viewer, document, view, viewport, colors)
                 } else {
                     paint_pane(frame, rect, document, view, viewport, history, colors)
@@ -673,10 +753,12 @@ fn render_frame_with_decorations(
         .unwrap_or(workspace);
     let suggestion_rows = prompt_owner
         .prompt_suggestions()
-        .map_or(0, |list| list.rows.len().min(6) as u16);
-    let search_rect = search_prompt.then(|| {
+        .map_or(u16::from(workspace.reviewing_substitution()), |list| {
+            list.rows.len().min(6) as u16
+        });
+    let search_rect = (search_prompt || substitution_target).then(|| {
         let target = cursor.and_then(|caret| {
-            if tree_search || quickfix_search {
+            if tree_search || quickfix_search || substitution_target {
                 Some(Rect::new(focused_rect.x, caret.y, focused_rect.width, 1))
             } else {
                 search_hit_row(workspace, focused_rect, caret)
@@ -689,11 +771,15 @@ fn render_frame_with_decorations(
         let terminal = workspace.terminal_label(document);
         let pi_draft = workspace.document.is_pi_draft();
         let pi_transcript = workspace.document.is_pi();
-        let path = if pi_draft {
+        let capacity = workspace
+            .draft_capacity()
+            .filter(|&room| room <= 1024)
+            .map_or_else(String::new, |room| format!(" · {room} B left"));
+        let file_path = if pi_draft {
             "Pi prompt".into()
         } else if workspace.document.is_nest_draft() {
             format!(
-                "Nest {} · Ctrl-s follow-up · Ctrl-g steer",
+                "Nest {}{capacity} · Ctrl-y queue follow-up · Ctrl-g steer",
                 workspace.nest_identity()
             )
         } else if workspace.document.is_nest() && !workspace.nest_identity().is_empty() {
@@ -701,12 +787,30 @@ fn render_frame_with_decorations(
         } else {
             workspace.item_label(document).unwrap_or_else(|| {
                 let document = &workspace.document;
-                if let Some(url) = document.web_label() {
-                    return url.into();
+                if let Some(url) = document.web_snapshot_url() {
+                    let url = &url[..url::Position::AfterPath];
+                    let reader = if document.rendered_markdown().is_some() {
+                        workspace.reader_label()
+                    } else {
+                        ""
+                    };
+                    let mut label = format!("{url}{reader}");
+                    if let Some(time) = document.web_fetched_at()
+                        && let Ok(elapsed) = time.duration_since(std::time::UNIX_EPOCH)
+                    {
+                        let seconds = elapsed.as_secs();
+                        label.push_str(&format!(
+                            " · fetched {:02}:{:02}:{:02} UTC",
+                            seconds / 3600 % 24,
+                            seconds / 60 % 60,
+                            seconds % 60
+                        ));
+                    }
+                    return label;
                 }
                 if let Some(mut path) = workspace.status_file_path() {
                     if document.rendered_markdown().is_some() {
-                        path.push_str(" [Rendered]");
+                        path.push_str(workspace.reader_label());
                     }
                     return path;
                 }
@@ -715,6 +819,13 @@ fn render_frame_with_decorations(
                     .unwrap_or_else(|| "[No Name]".into())
             })
         };
+        let pin = workspace
+            .pinned_project()
+            .map(|root| safe_text(&root.to_string_lossy()));
+        let pinned_path = pin
+            .as_ref()
+            .map(|root| format!("[pin: {root}] {file_path}"));
+        let path = pinned_path.as_deref().unwrap_or(&file_path);
         let modified = if workspace.document.is_dirty() {
             " [+]"
         } else {
@@ -753,12 +864,15 @@ fn render_frame_with_decorations(
             || workspace.confirming_buffer_close()
             || workspace.reviewing_refactor()
             || workspace.explorer_review().is_some()
+            || workspace.reviewing_git_stage()
             || search_owner.direct_search_feedback().is_some()
             || search_owner.search_submission_pending()
         {
             ""
         } else if let Some(picker) = workspace.picker() {
             picker.query_view().pending_keys
+        } else if let Some(menu) = workspace.exploration_menu() {
+            menu.input().map_or("", |prompt| prompt.pending_keys)
         } else if let Some(prompt) = workspace.prompt() {
             prompt.pending_keys
         } else {
@@ -780,12 +894,16 @@ fn render_frame_with_decorations(
             }
         }
         let mut path_status = false;
-        let status = if workspace.picker_opening() || workspace.command_opening() {
+        let status = if workspace.comparison_pending() {
+            "Comparing with disk… Esc cancels".into()
+        } else if workspace.picker_opening() || workspace.command_opening() {
             "Esc: cancel open".into()
         } else if workspace.diff_tree_loading() {
             "Esc: cancel diff load".into()
         } else if tree_search && !workspace.diff_tree_visible() {
             "Resize or Ctrl-c".into()
+        } else if let Some(feedback) = workspace.substitution_feedback() {
+            feedback
         } else if let Some(feedback) = search_owner.direct_search_feedback() {
             feedback.into()
         } else if search_owner.search_submission_pending() {
@@ -806,7 +924,8 @@ fn render_frame_with_decorations(
             } else {
                 full
             }
-        } else if search_rect.is_some_and(|rect| rect.height < 3 || rect.width < 8) {
+        } else if search_prompt && search_rect.is_some_and(|rect| rect.height < 3 || rect.width < 8)
+        {
             let mode = workspace
                 .prompt()
                 .map_or("", |prompt| input_mode_label(prompt.mode, status_width));
@@ -823,21 +942,43 @@ fn render_frame_with_decorations(
                 .terminal_screen(document)
                 .and_then(|screen| screen.status.as_deref())
         {
-            format!(" {label}  {path}  {status}")
+            let fixed = display_width(&format!(" {label}    {status}"), 0);
+            let budget = usize::from(left.width).saturating_sub(fixed);
+            if budget == 0 {
+                format!(" {label}  {status}")
+            } else {
+                let name = buffer_row::identity_suffix(&safe_text(path), budget);
+                format!(" {label}  {name}  {status}")
+            }
         } else if diff_tree && !workspace.diff_tree_visible() {
             "Ctrl-l: comparison · tree hidden".into()
         } else if diff_tree && !tree_search {
+            let pin = if pin.is_some() { "[pin]  " } else { "" };
+            let prefix = format!(" {label}  {pin}Space E Explorer · ");
             let path = workspace.diff_tree_selected_path().map(|path| {
-                let width = usize::from(area.width).saturating_sub(label.len() + 3);
+                let width = usize::from(left.width).saturating_sub(display_width(&prefix, 0));
                 buffer_row::identity_suffix(&safe_text(&path.to_string_lossy()), width)
             });
-            format!(" {label}  {}", path.as_deref().unwrap_or_default())
+            format!("{prefix}{}", path.as_deref().unwrap_or_default())
+        } else if workspace.is_explorer(document) && !quickfix {
+            let switch = if workspace.tab_diff_pane().is_some() {
+                "Space e Changes · "
+            } else {
+                ""
+            };
+            let plan = if workspace.document.is_dirty() {
+                "Plan · :w review · u undo · "
+            } else {
+                ""
+            };
+            format!(" {label}  {switch}{plan}{path}{modified}")
         } else if quickfix {
             format!(" {label}  [Quickfix List] [-]")
-        } else if shell_input || reading_diff {
+        } else if shell_input {
             format!(" {label}  {path}")
         } else {
             path_status = true;
+            let modified = if reading_diff { "" } else { modified };
             format!(" {label}  {path}{modified}")
         };
         let search = (!shell_input && !diff_tree)
@@ -854,7 +995,7 @@ fn render_frame_with_decorations(
         // Search feedback may use spare room before the coordinates, never after them.
         if let Some(search) = search {
             let width = display_width(&search, 0) as u16;
-            let minimum = if path_status || quickfix && !search_prompt {
+            let minimum = if path_status && !reading_diff || quickfix && !search_prompt {
                 display_width(&label, 0) + 2
             } else {
                 display_width(&status, 0)
@@ -875,33 +1016,47 @@ fn render_frame_with_decorations(
                 let pi = pi_status_label(workspace, width.saturating_sub(fixed), pi_draft);
                 status = format!(" {label}  {pi}{modified}");
             }
-            let mut occupied = display_width(&status, 0);
-            if occupied > width
-                && !workspace.nest_identity().is_empty()
-                && (workspace.document.is_nest() || workspace.document.is_nest_draft())
-            {
+            let modified = if reading_diff { "" } else { modified };
+            let occupied = display_width(&status, 0);
+            let nest = !workspace.nest_identity().is_empty()
+                && (workspace.document.is_nest() || workspace.document.is_nest_draft());
+            let fixed = display_width(&format!(" {label}  {modified}"), 0);
+            let coverage =
+                if pi_draft || pi_transcript || reading_diff && workspace.coverage_menu_open() {
+                    None
+                } else {
+                    // Prefer the full path over optional counts. If only a percentage
+                    // fits, allow path clipping but leave room for its ending and [+].
+                    let name = file_path.rsplit('/').next().unwrap_or(&file_path);
+                    let minimum = if nest {
+                        occupied
+                    } else {
+                        fixed + display_width(name, 0).min(8)
+                    };
+                    coverage::status(workspace, width, occupied, minimum)
+                };
+            let path_width = width.saturating_sub(
+                coverage
+                    .as_ref()
+                    .map_or(0, |label| 2 + display_width(label, 0)),
+            );
+            if occupied > path_width && nest {
                 let id = workspace
                     .nest_identity()
                     .split_whitespace()
                     .next()
                     .unwrap_or_default();
-                status = format!(" {id} {label}");
-                occupied = display_width(&status, 0);
-            } else if !pi_draft && !pi_transcript && occupied > width {
-                let fixed = display_width(&format!(" {label}  {modified}"), 0);
-                status = if width <= fixed {
+                status = format!(" {id} {label}{capacity}");
+            } else if !pi_draft && !pi_transcript && occupied > path_width {
+                status = if path_width <= fixed {
                     format!(" {label}{modified}")
                 } else {
-                    let path = buffer_row::identity_suffix(&safe_text(&path), width - fixed);
+                    let path = clipped_status_path(&file_path, pin.as_deref(), path_width - fixed);
                     format!(" {label}  {path}{modified}")
                 };
-                occupied = display_width(&status, 0);
             }
-            if !pi_draft
-                && !pi_transcript
-                && let Some(coverage) = workspace.coverage_status()
-                && occupied + 2 + display_width(&coverage, 0) <= width
-            {
+            let mut occupied = display_width(&status, 0);
+            if let Some(coverage) = coverage {
                 status.push_str("  ");
                 status.push_str(&coverage);
                 occupied += 2 + display_width(&coverage, 0);
@@ -917,13 +1072,44 @@ fn render_frame_with_decorations(
                 status.push_str("  ");
                 status.push_str(&crumbs);
             }
+        } else if reading_diff && !workspace.coverage_menu_open() {
+            let occupied = display_width(&status, 0);
+            if let Some(coverage) =
+                coverage::status(workspace, usize::from(left.width), occupied, occupied)
+            {
+                status.push_str("  ");
+                status.push_str(&coverage);
+            }
         }
         frame.render_widget(Paragraph::new(status).style(style), left);
+    }
+    const STARTUP_HINT: &str = "sk  Find a shortcut";
+    if body.height >= 4
+        && usize::from(body.width) >= STARTUP_HINT.len() + 6
+        && workspace.show_startup_hint()
+    {
+        let x = body.x + (body.width - STARTUP_HINT.len() as u16) / 2;
+        frame.buffer_mut().set_string(
+            x,
+            body.y + body.height / 2,
+            STARTUP_HINT,
+            Style::default().fg(theme.overlay_muted.into()),
+        );
     }
     let mut protected = None;
     let mut command_prompt = None;
     let mut editing_caret = cursor;
-    if let Some((changes, offset)) = workspace.explorer_review() {
+    if let Some((rows, offset)) = workspace.git_stage_review() {
+        protected = Some(git_diff::stage_review(
+            frame,
+            overlay_area,
+            theme,
+            rows,
+            offset,
+            workspace.git_stage_review_fits(),
+        ));
+        editing_caret = None;
+    } else if let Some((changes, offset)) = workspace.explorer_review() {
         let width = overlay_area.width.min(96);
         let height = overlay_area.height.min(22).min(
             u16::try_from(
@@ -945,11 +1131,26 @@ fn render_frame_with_decorations(
             height,
         );
         clear_overlay(frame, rect, theme);
-        let rows = std::iter::once(Line::from("Enter Apply · Esc Cancel"))
+        let fits = workspace.explorer_review_fits();
+        let (title, actions) = if !fits {
+            (" Resize or Esc ".into(), "Resize or Esc")
+        } else {
+            let actions = if width >= 55 {
+                "Enter Apply · Esc Cancel · j/k Scroll · g Go to row"
+            } else {
+                "Enter Apply · Esc Cancel"
+            };
+            (
+                format!(" Apply {} filesystem changes ", changes.len()),
+                actions,
+            )
+        };
+        let rows = std::iter::once(Line::from(actions))
             .chain(
                 changes
                     .iter()
                     .skip(offset)
+                    .filter(|_| fits)
                     .map(|row| Line::from(safe_text(row))),
             )
             .take(usize::from(height))
@@ -960,23 +1161,151 @@ fn render_frame_with_decorations(
                 .block(
                     Block::bordered()
                         .border_style(Style::default().fg(theme.overlay_border.into()))
-                        .title(format!(" Apply {} filesystem changes ", changes.len())),
+                        .title(title),
                 ),
             rect,
         );
         protected = Some(rect);
         editing_caret = None;
-    } else if workspace.confirming_buffer_close() {
-        let tab_close = workspace.tab_close_prompt();
-        let (id, name, saving, title) = if let Some((id, name, saving)) = tab_close {
-            (id, name, saving, "Close tab:")
+    } else if let Some(rows) = workspace.agent_choice_rows() {
+        let width = overlay_area.width.min(42);
+        let height = overlay_area.height.min(rows.len() as u16 + 2);
+        let rect = Rect::new(
+            overlay_area.x + (overlay_area.width - width) / 2,
+            overlay_area.y + (overlay_area.height - height) / 4,
+            width,
+            height,
+        );
+        let visible = !workspace.close_warming_up()
+            && height >= rows.len() as u16 + 2
+            && rows.iter().all(|row| row.len() + 2 <= usize::from(width));
+        workspace.set_close_choices_visible(visible);
+        let rows = if visible {
+            rows
         } else {
-            let (id, name) = workspace.buffer_close_target().unwrap_or_default();
-            (id, name, false, "Close buffer:")
+            vec!["Esc Cancel · Resize"]
         };
-        let width = overlay_area.width.min(56);
-        let bordered = width >= 34 && overlay_area.height >= 4;
-        let height = overlay_area.height.min(if bordered { 4 } else { 3 });
+        clear_overlay(frame, rect, theme);
+        frame.render_widget(
+            Paragraph::new(rows.into_iter().map(Line::from).collect::<Vec<_>>()).block(
+                Block::bordered().border_style(Style::default().fg(theme.overlay_border.into())),
+            ),
+            rect,
+        );
+        protected = Some(rect);
+        editing_caret = None;
+    } else if let Some(review) = workspace.disk_comparison() {
+        let width = overlay_area.width.min(136);
+        let info = format!(
+            "Change {}/{} · {}",
+            review.selected + 1,
+            review.total,
+            review.decision
+        );
+        let footer = if width >= 65 {
+            vec![
+                Line::from(format!("{info} · [ ] select · hjkl scroll")),
+                Line::from("m Keep mine · t Take disk · Enter Apply · Esc Cancel"),
+            ]
+        } else if width >= 39 {
+            vec![
+                Line::from(info),
+                Line::from("m Keep mine · t Take disk · [ ] select"),
+                Line::from("Enter Apply · Esc Cancel · hjkl scroll"),
+            ]
+        } else {
+            vec![
+                Line::from(info),
+                Line::from("m Mine · t Disk · [ ]"),
+                Line::from("Enter Apply · Esc Cancel"),
+            ]
+        };
+        let footer_height = footer.len() as u16;
+        if width < 24 || overlay_area.height < footer_height + 3 {
+            let rect = Rect {
+                width,
+                height: 1,
+                ..overlay_area
+            };
+            clear_overlay(frame, rect, theme);
+            frame.render_widget(Paragraph::new("Esc Cancel · Resize"), rect);
+            protected = Some(rect);
+        } else {
+            let height = (review.change.rows.min(usize::from(u16::MAX)) as u16)
+                .saturating_add(2)
+                .min(overlay_area.height - footer_height);
+            let area = Rect::new(
+                overlay_area.x + (overlay_area.width - width) / 2,
+                overlay_area.y + (overlay_area.height - height - footer_height) / 3,
+                width,
+                height + footer_height,
+            );
+            clear_overlay(frame, area, theme);
+            let half = width / 2;
+            for (x, width, label, start, content) in [
+                (
+                    area.x,
+                    half,
+                    "Mine",
+                    review.change.line,
+                    &review.change.mine,
+                ),
+                (
+                    area.x + half,
+                    width - half,
+                    "Disk",
+                    review.change.disk_line,
+                    &review.change.theirs,
+                ),
+            ] {
+                let mut rows: Vec<_> = content
+                    .split_inclusive('\n')
+                    .skip(review.scroll)
+                    .take(usize::from(height - 2))
+                    .map(|line| disk_comparison_line(line, review.column, usize::from(width - 2)))
+                    .collect();
+                if content.is_empty() {
+                    rows.push(Line::from("∅"));
+                }
+                frame.render_widget(
+                    Paragraph::new(rows).block(
+                        Block::bordered()
+                            .border_style(Style::default().fg(theme.overlay_border.into()))
+                            .title(format!(" {label} · line {} ", start + review.scroll)),
+                    ),
+                    Rect::new(x, area.y, width, height),
+                );
+            }
+            frame.render_widget(
+                Paragraph::new(footer),
+                Rect::new(area.x, area.y + height, width, footer_height),
+            );
+            protected = Some(area);
+        }
+        editing_caret = None;
+    } else if workspace.confirming_buffer_close() {
+        let pending = workspace.close_rows();
+        let tab_close = workspace.tab_close_prompt();
+        let title = if workspace.reviewing_quit() {
+            "Unsaved changes:"
+        } else if tab_close.is_some() {
+            "Close tab:"
+        } else {
+            "Close buffer:"
+        };
+        let width = overlay_area
+            .width
+            .min(if tab_close.is_some() { 80 } else { 56 });
+        let bordered =
+            width >= 34 && overlay_area.height >= if tab_close.is_some() { 5 } else { 4 };
+        let list = !pending.is_empty() && width >= 24 && overlay_area.height >= 3;
+        let height = overlay_area.height.min(if list {
+            2 + u16::from(bordered) * 2 + pending.len().min(16) as u16
+        } else if bordered {
+            4
+        } else {
+            3
+        });
         let rect = Rect::new(
             overlay_area.x + (overlay_area.width - width) / 2,
             overlay_area.y + (overlay_area.height - height) / 4,
@@ -993,37 +1322,86 @@ fn render_frame_with_decorations(
             content = block.inner(rect);
             frame.render_widget(block, rect);
         }
+        let saving = tab_close.is_some_and(|(_, saving)| saving);
         let choices_visible = !workspace.close_warming_up()
             && !saving
-            && (bordered || content.height >= 3 && content.width >= 19);
+            && if tab_close.is_some() {
+                list
+            } else {
+                bordered || content.height >= 3 && content.width >= 19
+            };
         workspace.set_close_choices_visible(choices_visible);
-        let tag = if bordered {
-            format!("Buffer #{id} ")
-        } else {
-            format!("Buf #{id} ")
-        };
-        let name = buffer_row::identity_suffix(
-            &safe_text(&name),
-            usize::from(content.width).saturating_sub(tag.len()),
-        );
-        let mut rows = if content.height >= 2 {
-            vec![Line::from(format!("{tag}{name}"))]
-        } else {
-            Vec::new()
-        };
-        if choices_visible && bordered {
-            rows.push(Line::from("Esc Cancel · s Save · d Discard"));
+        let mut rows = Vec::new();
+        if let Some((id, _)) = tab_close {
+            let selected = pending
+                .iter()
+                .position(|row| row.id == id)
+                .unwrap_or_default();
+            let count = if list {
+                usize::from(content.height - 2)
+            } else {
+                usize::from(content.height >= 2)
+            };
+            let start = selected
+                .saturating_sub(count / 2)
+                .min(pending.len().saturating_sub(count));
+            for entry in pending.iter().skip(start).take(count) {
+                let tag = format!("Tab {} · ", entry.tabs);
+                let budget = usize::from(content.width).saturating_sub(display_width(&tag, 0));
+                let label = if entry.scratch {
+                    // The beginning of the first line identifies a scratch buffer.
+                    safe_text(&entry.name)
+                } else if entry.name.starts_with('/') {
+                    buffer_row::identity_suffix(&safe_text(&entry.name), budget)
+                } else {
+                    history_label(&entry.name, budget)
+                };
+                let mut row = Line::from(format!("{tag}{label}"));
+                if entry.id == id {
+                    row = row.style(Style::default().bg(theme.picker_selection.into()).bold());
+                }
+                rows.push(row);
+            }
+            if choices_visible {
+                let navigation = format!(
+                    "j/k {}/{} · Enter Visit · a Save all",
+                    selected + 1,
+                    pending.len()
+                );
+                rows.push(Line::from(
+                    if display_width(&navigation, 0) <= usize::from(content.width) {
+                        navigation
+                    } else {
+                        "j/k Enter Visit · a All".into()
+                    },
+                ));
+            }
+        } else if content.height >= 2 {
+            let (id, name) = workspace.buffer_close_target().unwrap_or_default();
+            let tag = format!("Buffer #{id} ");
+            let name = buffer_row::identity_suffix(
+                &safe_text(&name),
+                usize::from(content.width).saturating_sub(tag.len()),
+            );
+            rows.push(Line::from(format!("{tag}{name}")));
+        }
+        if choices_visible {
+            if content.width >= 31 {
+                rows.push(Line::from("Esc Cancel · s Save · d Discard"));
+            } else if list {
+                rows.push(Line::from("Esc · s Save · d Drop"));
+            } else {
+                rows.push(Line::from("Esc Cancel"));
+                rows.push(Line::from("s Save · d Discard"));
+            }
         } else {
             rows.push(Line::from(if saving {
                 "Esc Cancel · Saving…"
-            } else if !choices_visible && !workspace.close_warming_up() && content.width >= 20 {
+            } else if !workspace.close_warming_up() && content.width >= 20 {
                 "Esc Cancel · Resize"
             } else {
                 "Esc Cancel"
             }));
-            if choices_visible {
-                rows.push(Line::from("s Save · d Discard"));
-            }
         }
         frame.render_widget(Paragraph::new(rows), content);
         protected = Some(rect);
@@ -1045,6 +1423,9 @@ fn render_frame_with_decorations(
             .collect();
         frame.render_widget(Paragraph::new(lines), body);
         editing_caret = None;
+    } else if let Some(rect) = coverage::paint(frame, body, workspace, theme) {
+        protected = Some(rect);
+        editing_caret = None;
     } else if let Some(picker) = workspace.picker_mut() {
         protected = Some(picker::paint(frame, overlay_area, picker, theme));
         editing_caret = None;
@@ -1058,16 +1439,35 @@ fn render_frame_with_decorations(
             search_rect.unwrap_or_else(|| command_prompt_area(overlay_area, suggestion_rows));
         protected = Some(rect);
         command_prompt = (prompt.prefix == ':').then_some(rect);
+        let badge = prompt_owner.search_mode_label().map(|mode| {
+            match prompt_owner.search_case_label(rect.width < 40) {
+                Some(case) if rect.width >= 49 => format!("{mode} · {case} · Ctrl-y"),
+                Some(case) if rect.width >= 23 => format!("{mode} · {case}"),
+                _ => mode.to_owned(),
+            }
+        });
         paint_command_prompt(
             frame,
             rect,
             prompt,
-            prompt_owner
-                .search_mode_label()
+            badge
+                .as_deref()
                 .map(|mode| (if tree_search { "Tree search" } else { "Search" }, mode)),
             suggestions,
+            prompt_owner.choosing_save_path(),
             theme,
         );
+        if rect.height >= 4
+            && let Some(preview) = workspace.substitute_review_detail()
+        {
+            frame.buffer_mut().set_stringn(
+                rect.x + 1,
+                rect.y + 2,
+                safe_text(&preview),
+                usize::from(rect.width.saturating_sub(2)),
+                Style::default().fg(theme.picker_accent.into()),
+            );
+        }
         if let Some(buffer) = workspace
             .quickfix_buffer_mut()
             .filter(|buffer| buffer.prompt().is_some())
@@ -1075,6 +1475,11 @@ fn render_frame_with_decorations(
             buffer.set_prompt_suggestion_visibility(rect.height > 3);
         } else {
             workspace.set_prompt_suggestion_visibility(rect.height > 3);
+        }
+        if workspace.reviewing_substitution()
+            && let Some(cursor) = cursor
+        {
+            frame.set_cursor_position(cursor);
         }
         editing_caret = None;
     } else if shell_input || quickfix {
@@ -1097,20 +1502,7 @@ fn render_frame_with_decorations(
             width: focused_rect.width.saturating_sub(inset),
             ..focused_rect
         };
-        let stale = workspace.preview_origin_changed();
-        if let Some(preview) = workspace.preview.as_mut()
-            && let PreviewContent::ComparisonHunk { index, total, hunk } = &preview.content
-        {
-            protected = preview::paint_comparison_hunk(
-                frame,
-                comparison,
-                cursor,
-                (*index, *total, hunk),
-                stale,
-                &mut preview.cursor,
-                theme,
-            );
-        }
+        protected = git_diff::paint_reader(frame, comparison, cursor, workspace, theme);
     } else if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
         protected = if let Some(menu) = workspace.spell_menu() {
@@ -1121,8 +1513,15 @@ fn render_frame_with_decorations(
                 workspace.clamp_completion_docs(offset);
             }
             painted.map(|(rect, _)| rect)
-        } else if let Some(signature) = workspace.call_signature() {
-            completion::paint_signature(frame, focused_rect, cursor, signature, theme)
+        } else if let Some(action) = workspace.call_tab_action() {
+            completion::paint_signature(
+                frame,
+                focused_rect,
+                cursor,
+                workspace.call_signature(),
+                action.hint(),
+                theme,
+            )
         } else if workspace.preview().is_some() {
             let preview = workspace.preview.as_mut().unwrap();
             match &preview.content {
@@ -1176,11 +1575,16 @@ fn render_frame_with_decorations(
             None
         };
     }
+    // Reports own the full body, including the newest message in row one.
+    if report_label.is_some() {
+        return;
+    }
     let mut progress = progress.and_then(|(work, now)| {
         progress::Toast::layout(work, now, body, editing_caret, protected, theme)
     });
     if let Some((text, kind)) = toast
         && !((search_prompt
+            || workspace.substitution_feedback().is_some()
             || workspace.direct_search_feedback().is_some()
             || workspace.picker_opening()
             || workspace.command_opening())
@@ -1225,6 +1629,22 @@ fn render_frame_with_decorations(
             frame.render_widget(Paragraph::new(status_text).style(style), status);
         }
     }
+    if toast.is_none() && protected.is_none() {
+        let rows = workspace.prefix_suggestions(Instant::now());
+        if !rows.is_empty() {
+            let text = rows.join("\n");
+            let pictures = pictures.as_deref().map_or(&[][..], Vec::as_slice);
+            if let Some(rect) = toast::area(
+                body,
+                editing_caret,
+                [progress.as_ref().map(|toast| toast.rect), None],
+                &text,
+                pictures,
+            ) {
+                toast::paint(frame, rect, &text, theme);
+            }
+        }
+    }
     if let Some(progress) = progress {
         progress.paint(frame, theme);
     }
@@ -1239,15 +1659,26 @@ fn paint_refactor(
     if rect.width < 3 || rect.height < 3 {
         return None;
     }
-    let stride = if rect.height >= 5 { 3 } else { 1 };
+    let applied_rename = workspace.reviewing_rename_files();
+    let stride = if rect.height >= 5 && !applied_rename {
+        3
+    } else {
+        1
+    };
     let review = workspace.refactor_review(usize::from((rect.height - 2) / stride))?;
     let height = (review.rows.len().max(1) as u16 * stride + 2).min(rect.height);
     rect.y += (rect.height - height) / 2;
     rect.height = height;
     clear_overlay(frame, rect, theme);
+    let footer = if applied_rename && usize::from(rect.width - 2) < display_width(review.footer, 0)
+    {
+        "s Save · u Undo · ↵ Visit · Esc"
+    } else {
+        review.footer
+    };
     let block = Block::bordered()
         .title(review.title)
-        .title_bottom(review.footer)
+        .title_bottom(footer)
         .border_style(Style::default().fg(theme.overlay_border.into()));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -1666,12 +2097,39 @@ fn explorer_git_mark(
     }
 }
 
+fn disk_comparison_line(line: &str, column: usize, width: usize) -> Line<'static> {
+    let (text, ending) = if let Some(text) = line.strip_suffix("\r\n") {
+        (text, " ␍↵")
+    } else if let Some(text) = line.strip_suffix('\n') {
+        (text, " ↵")
+    } else {
+        (line, " ⟨EOF⟩")
+    };
+    let mut rendered = String::new();
+    let mut cells = 0;
+    for grapheme in text
+        .graphemes(true)
+        .skip(column)
+        .chain(ending.graphemes(true))
+    {
+        let grapheme = safe_text(grapheme);
+        cells += display_width(&grapheme, 0);
+        if cells >= width {
+            rendered.push('…');
+            break;
+        }
+        rendered.push_str(&grapheme);
+    }
+    Line::from(rendered)
+}
+
 fn paint_command_prompt(
     frame: &mut Frame,
     rect: Rect,
     prompt: PromptView<'_>,
     search_mode: Option<(&str, &str)>,
     suggestions: Option<crate::workspace::PromptSuggestions<'_>>,
+    save_path: bool,
     theme: &Theme,
 ) {
     clear_overlay(frame, rect, theme);
@@ -1712,22 +2170,62 @@ fn paint_command_prompt(
             .selected
             .map_or(0, |index| (index + 1).saturating_sub(visible));
         let buffer = frame.buffer_mut();
-        if visible > 0 && !list.rows.is_empty() && body.width >= 32 && search_mode.is_none() {
-            let hint = if body.width >= 44 {
-                " ↑↓ browse · Tab copy · Enter runs input "
+        let hints: &[&str] = if save_path && rect.height >= 3 {
+            if list.selected.is_some() {
+                &[
+                    " Save as · Esc restore · Tab keep ",
+                    " Save as · Esc restore ",
+                    " Save as ",
+                ]
             } else {
-                " Tab copy · Enter runs input "
-            };
+                &[
+                    " Save as · Enter writes · Ctrl-c cancel ",
+                    " Save as · Ctrl-c cancel ",
+                    " Save as ",
+                ]
+            }
+        } else if visible == 0 || list.rows.is_empty() || search_mode.is_some() {
+            &[]
+        } else if prefix == ':' {
+            if list.selected.is_some() {
+                &[
+                    " Esc restore · Tab keep · Enter runs input ",
+                    " Esc restore · Tab keep · Enter runs ",
+                    " Esc restore · Tab keep ",
+                    " Esc restore ",
+                ]
+            } else if list.tab_fills() {
+                &[
+                    " ↑↓ preview · Tab fill · Enter runs input ",
+                    " ↑↓ preview · Tab fill · Enter runs ",
+                    " ↑↓ preview · Tab fill ",
+                    " ↑↓ preview ",
+                ]
+            } else {
+                &[" ↑↓ preview · Enter runs input ", " ↑↓ preview "]
+            }
+        } else {
+            &[
+                " ↑↓ browse · Tab copy · Enter runs input ",
+                " Tab copy · Enter runs input ",
+            ]
+        };
+        if let Some(hint) = hints
+            .iter()
+            .find(|hint| display_width(hint, 0) <= usize::from(body.width))
+        {
             buffer.set_stringn(
                 body.x,
                 rect.y,
-                hint,
+                *hint,
                 usize::from(body.width),
                 Style::default().fg(theme.overlay_muted.into()),
             );
         }
+        let mut footer_x = body.x;
         if visible > 0 && list.rows.len() > visible {
             let count = format!(" {}–{} of {} ", start + 1, start + visible, list.rows.len());
+            footer_x = footer_x.saturating_add(display_width(&count, 0) as u16);
             buffer.set_stringn(
                 body.x,
                 rect.bottom() - 1,
@@ -1735,6 +2233,20 @@ fn paint_command_prompt(
                 usize::from(body.width),
                 Style::default().fg(theme.overlay_muted.into()),
             );
+        }
+        if rect.height >= 3
+            && let Some(directory) = list.path_directory()
+        {
+            let width = usize::from(body.right().saturating_sub(footer_x));
+            if width > 0 {
+                buffer.set_stringn(
+                    footer_x,
+                    rect.bottom() - 1,
+                    history_label(&directory.to_string_lossy(), width),
+                    width,
+                    Style::default().fg(theme.overlay_muted.into()),
+                );
+            }
         }
         for (offset, text) in list.rows.iter().skip(start).take(visible).enumerate() {
             let y = body.y + 1 + offset as u16;
@@ -1755,19 +2267,21 @@ fn paint_command_prompt(
             buffer.set_stringn(body.x, y, glyph.to_string(), 1, style);
             let mut width = usize::from(body.width.saturating_sub(1));
             if prefix == ':' && body.width >= 8 {
-                let built_in = list.is_completion(index);
-                let label = match (built_in, body.width >= 24) {
-                    (true, true) => "Built-in",
-                    (false, true) => "History",
-                    (true, false) => "B",
-                    (false, false) => "H",
+                let completion = list.is_completion(index);
+                let label = match (completion, list.path_completions, body.width >= 24) {
+                    (true, true, true) => "Path",
+                    (true, true, false) => "P",
+                    (true, false, true) => "Built-in",
+                    (true, false, false) => "B",
+                    (false, _, true) => "History",
+                    (false, _, false) => "H",
                 };
                 buffer.set_stringn(
                     body.right() - label.len() as u16,
                     y,
                     label,
                     label.len(),
-                    if built_in {
+                    if completion {
                         style.fg(theme.picker_accent.into())
                     } else {
                         style
@@ -1783,6 +2297,11 @@ fn paint_command_prompt(
 
 fn pi_status_label(workspace: &Workspace, width: usize, draft: bool) -> String {
     let model = workspace.pi_model();
+    let capacity = workspace
+        .draft_capacity()
+        .filter(|&room| room <= 1024)
+        .map_or_else(String::new, |room| format!("{room} B left · "));
+    let width = width.saturating_sub(display_width(&capacity, 0));
     let mut label = if draft {
         if let Some(model) = model {
             let id = safe_text(model.id());
@@ -1809,6 +2328,9 @@ fn pi_status_label(workspace: &Workspace, width: usize, draft: bool) -> String {
             label.push_str(field);
         }
     };
+    if draft {
+        append(workspace.pi_draft_hint());
+    }
     let thinking = workspace
         .pi_thinking()
         .map(|level| format!("thinking {level}"));
@@ -1852,10 +2374,7 @@ fn pi_status_label(workspace: &Workspace, width: usize, draft: bool) -> String {
     if let Some(name) = workspace.pi_session_name() {
         append(&safe_text(name));
     }
-    if draft && model.is_some() {
-        append("Ctrl-s sends");
-    }
-    label
+    format!("{capacity}{label}")
 }
 
 fn pi_token_count(count: u64) -> String {
@@ -2077,6 +2596,7 @@ struct DocumentStyle<'a> {
     argument: Option<std::ops::Range<usize>>,
     yank: Option<&'a crate::workspace::YankShape>,
     surround: Option<&'a std::ops::Range<usize>>,
+    substitution: Option<&'a [std::ops::Range<usize>]>,
 }
 
 fn paint_pane(
@@ -2090,35 +2610,7 @@ fn paint_pane(
 ) -> Option<Position> {
     let focused = colors.focused;
     if let Some(selected) = history {
-        let top = selected.saturating_sub(usize::from(area.height).saturating_sub(1));
-        for row in 0..area.height {
-            let Some(entry) = document.history_entry(top + usize::from(row)) else {
-                break;
-            };
-            let parent = entry
-                .parent
-                .map_or_else(|| "root".into(), |parent| format!("from {parent}"));
-            let preferred = entry
-                .preferred_child
-                .map_or_else(String::new, |child| format!(" → {child}"));
-            let marks = match (entry.current, entry.saved) {
-                (true, true) => " current, saved",
-                (true, false) => " current",
-                (false, true) => " saved",
-                _ => "",
-            };
-            let style = if entry.id == selected {
-                Style::default()
-                    .bg(colors.theme.picker_selection.into())
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            frame.render_widget(
-                Paragraph::new(format!(" {}  {parent}{preferred}{marks}", entry.id)).style(style),
-                Rect::new(area.x, area.y + row, area.width, 1),
-            );
-        }
+        history::paint(frame, area, document, selected, colors.theme);
     } else {
         paint_document(
             frame.buffer_mut(),
@@ -2195,10 +2687,33 @@ fn paint_quickfix(
             spelling: &[],
             occurrences: &[],
             argument: None,
-            yank: None,
+            yank: buffer.yank_shape(buffer.active_pane()).filter(|_| focused),
             surround: None,
+            substitution: None,
         },
     )
+}
+
+fn clipped_status_path(path: &str, pin: Option<&str>, width: usize) -> String {
+    let path = safe_text(path);
+    // Leave room for an ellipsis and some identity on each side of the bracket.
+    if let Some(root) = pin
+        && let Some(budget) = width.checked_sub("[pin: ] ".len()).filter(|&n| n >= 4)
+    {
+        let basename = path.rsplit('/').next().unwrap_or(&path);
+        let basename_width = display_width(basename, 0);
+        let root = buffer_row::identity_suffix(root, budget - basename_width.clamp(2, budget - 2));
+        let remaining = budget - display_width(&root, 0);
+        let file = if remaining <= basename_width {
+            basename
+        } else {
+            &path
+        };
+        let file = buffer_row::identity_suffix(file, remaining);
+        format!("[pin: {root}] {file}")
+    } else {
+        buffer_row::identity_suffix(&path, width)
+    }
 }
 
 fn safe_text(text: &str) -> String {
@@ -2307,6 +2822,7 @@ fn paint_document(
         argument,
         yank,
         surround,
+        substitution,
     }: DocumentStyle<'_>,
     projection: Option<&[git_diff::WorkingRow]>,
 ) {
@@ -2372,7 +2888,7 @@ fn paint_document(
     let before = |hit: &std::ops::Range<usize>, start| {
         hit.end < start || (hit.end == start && !hit.is_empty())
     };
-    let search_ranges = view.search_highlights(document.revision());
+    let search_ranges = substitution.unwrap_or_else(|| view.search_highlights(document.revision()));
     let preview_cursor = view
         .search_preview_hit(document.revision())
         .map(|_| view.cursor);
@@ -2401,10 +2917,13 @@ fn paint_document(
         }
         false
     };
-    let block = view.visual_block(document);
+    let block = substitution
+        .is_none()
+        .then(|| view.visual_block(document))
+        .flatten();
     let selection_range = view
         .selection
-        .filter(|_| block.is_none())
+        .filter(|_| block.is_none() && substitution.is_none())
         .map(|selection| selection.range(document, view.cursor))
         .or_else(|| surround.cloned())
         .or(argument);
@@ -2586,9 +3105,12 @@ fn paint_document(
                     Style::default().fg(theme.overlay_border.into()),
                 ),
                 RowKind::Trash => ("×", Style::default().fg(theme.git.deleted.into())),
+                RowKind::NewFile => ("+", Style::default().fg(theme.git.added.into())),
+                RowKind::NewDirectory => ("⊞", Style::default().fg(theme.git.added.into())),
                 RowKind::File | RowKind::Rename => picker::icon(row.name, theme),
             };
             let color = match row.kind {
+                RowKind::NewFile | RowKind::NewDirectory => Some(theme.git.added),
                 RowKind::Rename => Some(theme.git.changed),
                 RowKind::Trash => Some(theme.git.deleted),
                 _ => row.git.map(|mark| explorer_git_mark(mark, theme).1),

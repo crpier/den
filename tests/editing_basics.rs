@@ -446,19 +446,101 @@ fn macro_budget_abort_closes_insert_without_running_the_remaining_body() {
 }
 
 #[test]
-fn search_in_a_recording_does_not_store_a_macro_missing_its_navigation() {
+fn unsupported_macro_action_reports_both_the_stop_and_the_command_error() {
+    let mut w = workspace("abc");
+    keys(&mut w, "qaxquqag;");
+    assert_eq!(w.recording_macro(), None);
+    assert!(w.message.contains("Recording a stopped"));
+    assert!(w.message.contains("previous a kept"));
+    assert!(w.message.contains("No diagnostics"));
+    keys(&mut w, "@a");
+    assert_eq!(text(&w), "bc");
+}
+
+#[test]
+fn macro_word_search_waits_for_the_new_snapshot_before_editing() {
     let mut w = workspace("foo a foo b foo");
+    let mut worker = den::workspace::SearchWorker::default();
     keys(&mut w, "qa");
     let Some(Effect::Search(request)) = w.handle(Input::Char('*')) else {
         panic!("expected search");
     };
-    w.finish_search(den::workspace::SearchWorker::default().run(request));
-    keys(&mut w, "ciwX\x1bq");
-    assert!(w.message.contains("recording discarded"));
+    w.finish_search(worker.run(request));
+    keys(&mut w, "ciwX\x1bq0@");
     assert_eq!(text(&w), "foo a X b foo");
-    keys(&mut w, "0@a");
+    let Some(Effect::Search(request)) = w.handle(Input::Char('a')) else {
+        panic!("expected a fresh search on replay");
+    };
     assert_eq!(text(&w), "foo a X b foo");
-    assert!(w.message.contains("empty"));
+    assert!(w.finish_search(worker.run(request)).is_none());
+    assert_eq!(text(&w), "foo a X b X");
+}
+
+#[test]
+fn counted_macro_replays_an_accepted_regex_and_stops_before_a_suffix_on_no_match() {
+    let mut w = workspace("start a1 a2 a3");
+    let mut worker = den::workspace::SearchWorker::default();
+    keys(&mut w, "qa/");
+    w.handle(Input::Control('t'));
+    w.handle(Input::Control('t'));
+    let Some(Effect::Search(request)) = w.handle(Input::Paste("a[0-9]".into())) else {
+        panic!("expected preview");
+    };
+    w.finish_search(worker.run(request));
+    w.handle(Input::Enter);
+    keys(&mut w, "ciwX\x1bq03@");
+    let Some(Effect::Search(request)) = w.handle(Input::Char('a')) else {
+        panic!("expected macro search");
+    };
+    let mut pending = Some(request);
+    while let Some(request) = pending {
+        pending = w.finish_search(worker.run(request));
+    }
+    assert_eq!(text(&w), "start X X X");
+    assert_eq!(w.message, "Pattern not found");
+    assert_eq!(w.modal.mode(), Mode::Normal);
+}
+
+#[test]
+fn nested_macro_resumes_both_frames_after_search() {
+    let mut w = workspace("a hit b hit c hit");
+    let mut worker = den::workspace::SearchWorker::default();
+    keys(&mut w, "qa/");
+    let Some(Effect::Search(request)) = w.handle(Input::Paste("hit".into())) else {
+        panic!("expected preview");
+    };
+    w.finish_search(worker.run(request));
+    keys(&mut w, "\nxqqb@");
+    let Some(Effect::Search(request)) = w.handle(Input::Char('a')) else {
+        panic!("expected nested recording search");
+    };
+    w.finish_search(worker.run(request));
+    keys(&mut w, "r!q@");
+    let Some(Effect::Search(request)) = w.handle(Input::Char('b')) else {
+        panic!("expected nested playback search");
+    };
+    assert!(w.finish_search(worker.run(request)).is_none());
+    assert_eq!(text(&w), "a it b !t c !t");
+}
+
+#[test]
+fn cancel_drops_the_search_macro_suffix_even_if_the_worker_already_finished() {
+    let mut w = workspace("foo foo foo");
+    let mut worker = den::workspace::SearchWorker::default();
+    keys(&mut w, "qa");
+    let Some(Effect::Search(request)) = w.handle(Input::Char('*')) else {
+        panic!("expected search");
+    };
+    w.finish_search(worker.run(request));
+    keys(&mut w, "xq0@");
+    let Some(Effect::Search(request)) = w.handle(Input::Char('a')) else {
+        panic!("expected macro search");
+    };
+    let late = worker.run(request);
+    w.handle(Input::Escape);
+    assert!(w.finish_search(late).is_none());
+    assert_eq!(text(&w), "foo oo foo");
+    assert_eq!(w.view.cursor, 0);
 }
 
 #[test]
@@ -469,9 +551,10 @@ fn clipboard_change_does_not_record_an_orphaned_insert_session() {
         w.handle(Input::Char('w')),
         Some(Effect::Clipboard { copy: Some(_) })
     ));
+    assert_eq!(w.recording_macro(), None);
+    assert!(w.message.contains("Recording a stopped"));
     w.finish_clipboard(Ok(None));
-    keys(&mut w, "Z\x1blxq");
-    assert!(w.message.contains("recording discarded"));
+    keys(&mut w, "Z\x1blx");
     let edited = text(&w);
     keys(&mut w, "0@a");
     assert_eq!(text(&w), edited);

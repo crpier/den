@@ -1,6 +1,12 @@
 //! A prompt is an ephemeral editing target, not a second modal engine.
 use super::{
-    Effect, Workspace, macros::Macros, panes::git_diff::TreeSearchOrigin, search::SearchMode,
+    Effect, Workspace,
+    macros::Macros,
+    panes::git_diff::TreeSearchOrigin,
+    search::{
+        SearchCase, SearchMode,
+        substitute::{VISUAL_RANGE, is_substitution},
+    },
 };
 use crate::{
     document::{Document, Transaction},
@@ -12,8 +18,16 @@ use crate::{
 use std::{mem, ops::Range};
 
 mod commands;
+mod paths;
+use commands::LastEx;
 pub(super) use commands::PromptHistories;
 pub use commands::{MAX_COMMAND_BYTES, PROMPT_HISTORY_LIMIT, PromptSuggestions};
+
+impl PromptSuggestions<'_> {
+    pub(crate) fn tab_fills(&self) -> bool {
+        self.selected.is_none() && self.accepted().is_some()
+    }
+}
 
 pub struct PromptView<'a> {
     pub prefix: char,
@@ -21,7 +35,7 @@ pub struct PromptView<'a> {
     pub cursor: usize,
     pub mode: Mode,
     pub(crate) awaits_motion_or_replacement: bool,
-    pub(crate) rejecting_insert: bool,
+    pub(crate) insert_rejection: Option<crate::editing::InsertRejection>,
     pub(crate) recording_macro: Option<char>,
     pub(crate) pending_keys: &'a str,
     pub selection: Option<Range<usize>>,
@@ -31,16 +45,22 @@ pub struct PromptView<'a> {
 pub(super) struct SearchDrafts {
     mode: SearchMode,
     parked: [Option<PromptEditor>; SearchMode::COUNT],
+    cases: [SearchCase; SearchMode::COUNT],
 }
 
 pub(super) struct PromptEditor {
     pub(super) editor: Box<Workspace>,
     text: String,
     history_selection: Option<usize>,
+    command_preview: Option<String>,
+    paths: paths::CommandPaths,
     suggestion_rows_visible: bool,
     tree_search: Option<TreeSearchOrigin>,
-    visual_origin: Option<SelectionKind>,
+    pub(super) visual_origin: Option<SelectionKind>,
     tree_feedback: Option<&'static str>,
+    grep_options: super::picker::grep::Options,
+    previous_grep: Option<Box<super::picker::LastPicker>>,
+    pub(super) destination: Option<(super::DocumentId, super::panes::SaveIntent)>,
 }
 
 impl PromptEditor {
@@ -53,15 +73,22 @@ impl PromptEditor {
             editor,
             text: text.into(),
             history_selection: None,
+            command_preview: None,
+            paths: paths::CommandPaths::default(),
             suggestion_rows_visible: true,
             tree_search: None,
             visual_origin: None,
             tree_feedback: None,
+            grep_options: Default::default(),
+            previous_grep: None,
+            destination: None,
         }
     }
 
-    fn recall(&mut self, text: String) {
+    pub(super) fn recall(&mut self, text: String) {
         self.history_selection = None;
+        self.command_preview = None;
+        self.paths = paths::CommandPaths::default();
         let editor = &mut self.editor;
         let after = text.len();
         if text != self.text {
@@ -86,11 +113,14 @@ impl PromptEditor {
     pub(super) fn view(&self, prefix: char) -> PromptView<'_> {
         self.editor.prompt().unwrap_or_else(|| PromptView {
             prefix,
-            text: &self.text,
-            cursor: self.editor.view.cursor,
+            text: self.command_preview.as_deref().unwrap_or(&self.text),
+            cursor: self
+                .command_preview
+                .as_ref()
+                .map_or(self.editor.view.cursor, String::len),
             mode: self.editor.modal.mode(),
             awaits_motion_or_replacement: self.editor.modal.awaits_motion_or_replacement(),
-            rejecting_insert: self.editor.modal.rejecting_insert(),
+            insert_rejection: self.editor.modal.insert_rejection,
             recording_macro: self.editor.recording_macro(),
             pending_keys: self.editor.modal.pending_keys(),
             selection: self
@@ -129,6 +159,7 @@ impl PromptEditor {
         mem::swap(registers, &mut self.editor.registers);
         let changed = revision != self.editor.document.revision();
         if changed {
+            self.paths = paths::CommandPaths::default();
             self.text = self.editor.document.snapshot().to_string();
         }
         if changed || self.editor.modal.mode() != Mode::Insert {
@@ -156,15 +187,16 @@ impl Workspace {
             self.message = "No previous colon command".into();
             return None;
         };
-        if !self.ex_allowed(&command, false) {
-            return None;
+        match command {
+            LastEx::Command(command) if self.ex_allowed(&command, false) => self.execute(command),
+            LastEx::Substitute(text) => self.repeat_substitution(text),
+            _ => None,
         }
-        self.execute(command)
     }
 
     fn ex_allowed(&mut self, command: &Command, visual: bool) -> bool {
         if visual && !matches!(command, Command::CopyLink) {
-            self.message = "Only :copylink is available from a Visual selection".into();
+            self.message = "Use :copylink or :s from a Visual selection".into();
             return false;
         }
         if self.quickfix_focused()
@@ -174,13 +206,19 @@ impl Workspace {
                     | Command::QuitAll { .. }
                     | Command::Pane(
                         PaneCommand::Close
+                            | PaneCommand::SwapQuickfix
+                            | PaneCommand::CycleQuickfix { .. }
                             | PaneCommand::Coverage(
                                 super::CoverageCommand::Quickfix
+                                    | super::CoverageCommand::Previous
                                     | super::CoverageCommand::Status
-                                    | super::CoverageCommand::Stop,
+                                    | super::CoverageCommand::Stop
+                                    | super::CoverageCommand::Pause
+                                    | super::CoverageCommand::Refresh,
                             )
                     )
-                    | Command::ShowHealth
+                    | Command::ShowMessages
+                    | Command::ShowHealth(_)
                     | Command::ShowUsage
             )
         {
@@ -221,14 +259,50 @@ impl Workspace {
             self.begin_search_preview(prefix == '?', count);
         }
         self.search_drafts = (search && tree_search.is_none()).then(SearchDrafts::default);
-        let mut prompt = PromptEditor::new("", limit);
+        let mut prompt = PromptEditor::new(
+            if visual_origin.is_some() {
+                VISUAL_RANGE
+            } else {
+                ""
+            },
+            limit,
+        );
         prompt.tree_search = tree_search;
         prompt.visual_origin = visual_origin;
         prompt.editor.prompt_depth = self.prompt_depth + 1;
         self.prompt = Some(prompt);
     }
 
-    fn restore_prompt_mode(&mut self, visual_origin: Option<SelectionKind>) {
+    pub(super) fn edit_grep_prompt(
+        &mut self,
+        query: &str,
+        word: bool,
+        options: super::picker::grep::Options,
+        previous: super::picker::LastPicker,
+    ) {
+        self.open_prompt(if word { '+' } else { '*' }, 1);
+        if let Some(prompt) = &mut self.prompt {
+            prompt.recall(query.to_owned());
+            prompt.grep_options = options;
+            prompt.previous_grep = Some(Box::new(previous));
+        }
+    }
+
+    pub(crate) fn grep_prompt_label(&self) -> String {
+        let options = self
+            .prompt
+            .as_ref()
+            .map(|p| p.grep_options)
+            .unwrap_or_default();
+        let source = if options.disk_only {
+            "Disk only"
+        } else {
+            "Disk + edits"
+        };
+        format!("Grep · literal · {} · {source}", options.case.label())
+    }
+
+    pub(super) fn restore_prompt_mode(&mut self, visual_origin: Option<SelectionKind>) {
         self.modal.dismiss_prompt();
         if let Some(kind) = visual_origin {
             self.modal.enter_visual(kind);
@@ -276,6 +350,31 @@ impl Workspace {
         }
     }
 
+    pub(super) fn search_case(&self) -> SearchCase {
+        self.search_drafts
+            .as_ref()
+            .map_or(SearchCase::Default, |drafts| {
+                drafts.cases[drafts.mode.index()]
+            })
+    }
+
+    pub(crate) fn search_case_label(&self, compact: bool) -> Option<&'static str> {
+        let mode = self.search_drafts.as_ref()?.mode;
+        let text = self.prompt.as_ref()?.text();
+        let case = self.search_case();
+        let smart = case == SearchCase::Default
+            && mode != SearchMode::Regex
+            && !(mode == SearchMode::Exact && text.starts_with(r"\C"));
+        Some(match (compact, smart, case.insensitive(mode, text)) {
+            (true, _, true) => "aa",
+            (true, _, false) => "Aa",
+            (false, true, true) => "smart · ignore case",
+            (false, true, false) => "smart · match case",
+            (false, false, true) => "ignore case",
+            (false, false, false) => "match case",
+        })
+    }
+
     pub fn search_mode_label(&self) -> Option<&'static str> {
         if self.tree_search_prompt() {
             return Some("Exact");
@@ -289,9 +388,17 @@ impl Workspace {
         self.prompt_histories.local[mode.index()].remember(text);
     }
 
+    pub(crate) fn choosing_save_path(&self) -> bool {
+        self.prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.destination.is_some())
+    }
+
     pub fn prompt_suggestions(&self) -> Option<PromptSuggestions<'_>> {
         let prompt = self.prompt.as_ref()?;
         if self.prompt_limit.is_some()
+            || self.reviewing_substitution()
+            || self.substitution_submission_pending()
             || prompt.editor.prompt.is_some()
             || prompt.editor.modal.mode() != Mode::Insert
         {
@@ -299,11 +406,16 @@ impl Workspace {
         }
         let prefix = self.modal.prompt_prefix();
         if prefix == ':' {
-            return Some(self.prompt_histories.commands.command_suggestions(
+            let mut list = self.prompt_histories.commands.command_suggestions(
                 prompt.text().trim_start(),
                 prompt.history_selection,
                 prompt.visual_origin.is_some(),
-            ));
+                &prompt.paths.rows,
+            );
+            let visible = prompt.command_preview.as_deref().unwrap_or(prompt.text());
+            list.directory = paths::argument(visible, self.launch_directory.as_deref())
+                .map(|path| path.directory);
+            return Some(list);
         }
         let history = match prefix {
             '/' | '?' if prompt.tree_search.is_some() => &self.prompt_histories.tree,
@@ -317,7 +429,7 @@ impl Workspace {
     pub(crate) fn set_prompt_suggestion_visibility(&mut self, visible: bool) {
         if let Some(prompt) = &mut self.prompt {
             prompt.suggestion_rows_visible = visible;
-            if !visible {
+            if !visible && prompt.command_preview.is_none() {
                 prompt.history_selection = None;
             }
         }
@@ -345,7 +457,7 @@ impl Workspace {
             } else if let Some(drafts) = &self.search_drafts {
                 return Some(self.update_search_preview(drafts.mode, text));
             }
-            return Some(None);
+            return Some(self.update_substitution(text, false));
         }
         let selection = if *input == Input::Up {
             suggestions
@@ -355,12 +467,31 @@ impl Workspace {
         } else {
             suggestions.selected.map_or(0, |i| (i + 1) % len)
         };
-        self.prompt.as_mut()?.history_selection = Some(selection);
+        let preview =
+            (self.modal.prompt_prefix() == ':').then(|| suggestions.rows[selection].to_owned());
+        let prompt = self.prompt.as_mut()?;
+        prompt.command_preview.clone_from(&preview);
+        prompt.history_selection = Some(selection);
         self.record_usage_key("Prompt", input);
-        Some(None)
+        Some(preview.and_then(|text| self.update_substitution(text, false)))
+    }
+
+    pub(super) fn remember_substitution(&mut self, text: String) {
+        self.invalidate_macro_recording();
+        self.record_usage(":s".into());
+        self.remember_ex(text, LastEx::Substitute);
+    }
+
+    fn remember_ex(&mut self, text: String, command: impl FnOnce(String) -> LastEx) {
+        self.prompt_histories.last_ex = Some(command(text.clone()));
+        self.prompt_histories.commands.remember(text.clone());
+        self.prompt_histories.submitted_commands.remember(text);
     }
 
     pub(super) fn handle_prompt(&mut self, input: Input) -> Option<Effect> {
+        if self.handle_substitution_input(&input) {
+            return None;
+        }
         if self.search_submission_pending() {
             if matches!(input, Input::Escape | Input::Control('c')) {
                 self.dismiss_search_preview();
@@ -377,6 +508,18 @@ impl Workspace {
             return effect;
         }
         let prompt = self.prompt.as_mut()?;
+        // Browsing never mutates the prompt editor: Escape restores even its
+        // original cursor and undo group. Submission and editing use visible text.
+        if let Some(preview) = prompt.command_preview.take() {
+            if input == Input::Escape {
+                prompt.history_selection = None;
+                let text = prompt.text().to_owned();
+                return self.update_substitution(text, false);
+            }
+            if input != Input::Control('c') {
+                prompt.recall(preview);
+            }
+        }
         let mode = self.search_drafts.as_ref().map(|drafts| drafts.mode);
         if self.prompt_limit.is_none()
             && prompt.editor.prompt.is_none()
@@ -391,22 +534,57 @@ impl Workspace {
             self.start_keymaps(Scope::new(context));
             return None;
         }
+        if matches!(self.modal.prompt_prefix(), '*' | '+') && prompt.editor.prompt.is_none() {
+            match input {
+                Input::Control('y') => {
+                    prompt.grep_options.case.toggle();
+                    return None;
+                }
+                Input::Control('d') => {
+                    prompt.grep_options.disk_only = !prompt.grep_options.disk_only;
+                    return None;
+                }
+                _ => {}
+            }
+        }
         let tree_search = prompt.tree_search.is_some();
         let live_search = self.prompt_limit.is_none() && mode.is_some();
         if tree_search && input == Input::Control('t') && prompt.editor.prompt.is_none() {
             prompt.tree_feedback = Some("Tree search is Exact");
             return None;
         }
+        if input == Input::Control('y')
+            && prompt.editor.prompt.is_none()
+            && let Some(drafts) = &mut self.search_drafts
+        {
+            let mode = drafts.mode;
+            let case = &mut drafts.cases[mode.index()];
+            let query = prompt.text().to_owned();
+            *case = if case.insensitive(mode, &query) {
+                SearchCase::Sensitive
+            } else {
+                SearchCase::Insensitive
+            };
+            self.record_usage_key("Prompt", &input);
+            return self.update_search_preview(mode, query);
+        }
         if input == Input::Control('t')
             && prompt.editor.prompt.is_none()
             && let Some(drafts) = &mut self.search_drafts
         {
             let next = drafts.mode.next();
-            let target = drafts.parked[next.index()].take().unwrap_or_else(|| {
-                let mut editor = PromptEditor::new("", MAX_PATTERN_BYTES);
-                editor.editor.prompt_depth = self.prompt_depth + 1;
-                editor
-            });
+            // A seed isn't an edit. Re-seed on reentry until the user actually
+            // edits that mode, even if they later undo back to an empty draft.
+            let target = drafts.parked[next.index()]
+                .take()
+                .filter(|target| {
+                    target.editor.document.revision() != 0 || target.text() == prompt.text()
+                })
+                .unwrap_or_else(|| {
+                    let mut editor = PromptEditor::new(prompt.text(), MAX_PATTERN_BYTES);
+                    editor.editor.prompt_depth = self.prompt_depth + 1;
+                    editor
+                });
             let query = target.text().to_owned();
             prompt.editor.cancel_search();
             drafts.parked[drafts.mode.index()] = self.prompt.replace(target);
@@ -419,16 +597,18 @@ impl Workspace {
             };
         }
         if prompt.dismisses(&input) {
-            let visual_origin = prompt.visual_origin;
-            if let Some(origin) = self.prompt.take().and_then(|prompt| prompt.tree_search) {
+            let prompt = self.prompt.take()?;
+            if let Some(origin) = prompt.tree_search {
                 self.restore_diff_tree_search(&origin);
             } else {
                 self.dismiss_search_preview();
             }
             self.search_drafts = None;
             self.record_usage_key("Prompt", &input);
-            self.restore_prompt_mode(visual_origin);
-            return None;
+            self.restore_prompt_mode(prompt.visual_origin);
+            return prompt
+                .previous_grep
+                .and_then(|previous| self.restore_grep_edit(*previous));
         }
         if input == Input::Enter && prompt.editor.prompt.is_none() {
             if tree_search {
@@ -440,15 +620,36 @@ impl Workspace {
             if live_search && let Some(mode) = mode {
                 let text = prompt.text().to_owned();
                 self.record_usage_key("Prompt", &input);
-                self.invalidate_macro_recording();
                 return self.submit_search_preview(mode, text);
             }
             let prefix = self.modal.prompt_prefix();
+            let text = prompt.text().to_owned();
+            if prefix == ':'
+                && self.prompt_limit.is_none()
+                && prompt.destination.is_none()
+                && is_substitution(&text)
+            {
+                self.record_usage_key("Prompt", &input);
+                return self.update_substitution(text, true);
+            }
             let command = if matches!(prefix, '*' | '+') {
                 None
             } else {
-                self.modal.parse_prompt(prompt.text())
+                let parse = if prompt.visual_origin.is_some() {
+                    text.strip_prefix(VISUAL_RANGE)
+                        .filter(|rest| rest.trim() == "copylink")
+                        .unwrap_or(&text)
+                } else {
+                    &text
+                };
+                self.modal.parse_prompt(parse)
             };
+            if prompt.destination.is_some()
+                && !matches!(command, Some(Command::Pane(PaneCommand::Write(_))))
+            {
+                self.message = "Enter w PATH or cancel with Ctrl-c".into();
+                return None;
+            }
             if prefix == ':' {
                 let visual = prompt.visual_origin.is_some();
                 if let Some(Command::Message(error)) = command {
@@ -463,12 +664,28 @@ impl Workspace {
             }
             let prompt = self.prompt.take().unwrap();
             let text = prompt.text;
+            let case = self.search_case();
             self.search_drafts = None;
             self.record_usage_key("Prompt", &input);
             self.restore_prompt_mode(prompt.visual_origin);
+            if let Some((id, intent)) = prompt.destination {
+                if id != self.active_document_id() {
+                    self.message = "Save canceled: buffer changed".into();
+                    return None;
+                }
+                if let Some(Command::Pane(PaneCommand::Write(path))) = command {
+                    return self.write_destination(path, intent);
+                }
+                return None;
+            }
             if matches!(prefix, '*' | '+') {
-                let effect = self.start_grep(text.clone(), prefix == '+');
-                if effect.is_some() {
+                let effect = self.submit_grep_prompt(
+                    text.clone(),
+                    prefix == '+',
+                    prompt.grep_options,
+                    prompt.previous_grep.map(|previous| *previous),
+                );
+                if effect.is_some() && !text.is_empty() {
                     self.prompt_histories.project.remember(text);
                 }
                 return effect;
@@ -476,6 +693,8 @@ impl Workspace {
             let command = command?;
             if prefix == ':' {
                 if let Some(name) = text
+                    .strip_prefix(VISUAL_RANGE)
+                    .unwrap_or(&text)
                     .split_whitespace()
                     .next()
                     .filter(|name| crate::editing::usage::EX_NAMES.contains(name))
@@ -483,10 +702,17 @@ impl Workspace {
                     self.record_usage(format!(":{name}"));
                 }
                 if self.prompt_limit.is_none() {
-                    self.prompt_histories.last_ex = Some(command.clone());
-                    let text = text.trim().to_owned();
-                    self.prompt_histories.commands.remember(text.clone());
-                    self.prompt_histories.submitted_commands.remember(text);
+                    // A Visual copylink still recalls the same plain command;
+                    // only substitution interprets the prefilled addresses.
+                    let history = if matches!(command, Command::CopyLink) {
+                        text.trim()
+                            .strip_prefix(VISUAL_RANGE)
+                            .unwrap_or(text.trim())
+                            .trim_start()
+                    } else {
+                        text.trim()
+                    };
+                    self.remember_ex(history.to_owned(), |_| LastEx::Command(command.clone()));
                 }
             }
             if let Some(mode) = mode
@@ -497,7 +723,7 @@ impl Workspace {
                 } = command
             {
                 self.invalidate_macro_recording();
-                return self.search_prompt_input(mode, pattern, backward, count);
+                return self.search_prompt_input(mode, case, pattern, backward, count);
             }
             return if prefix == ':' {
                 self.execute_ex_with_coaching(command)
@@ -509,6 +735,7 @@ impl Workspace {
         self.message.clone_from(&prompt.editor.message);
         let counts = prompt.editor.take_usage_delta();
         let pattern = (live_search && changed).then(|| prompt.text().to_owned());
+        let ex = (changed && self.modal.prompt_prefix() == ':').then(|| prompt.text().to_owned());
         self.absorb_usage(counts);
         if tree_search && changed {
             self.update_tree_search(false);
@@ -516,6 +743,8 @@ impl Workspace {
         }
         if let Some(pattern) = pattern {
             self.update_search_preview(mode.unwrap(), pattern)
+        } else if let Some(text) = ex {
+            self.update_substitution(text, false).or(effect)
         } else {
             if live_search && !self.message.is_empty() {
                 self.report_search_error(self.message.clone());

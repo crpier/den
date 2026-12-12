@@ -58,6 +58,220 @@ fn open_keymaps(w: &mut Workspace) {
 }
 
 #[test]
+fn pending_acceptance_follows_discovery_and_filter_once_with_the_requested_split() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    let origin = dir.path().join("a.txt");
+    let target = dir.path().join("target.txt");
+    fs::write(&origin, "origin").unwrap();
+    fs::write(&target, "destination").unwrap();
+    let mut w = Workspace::open(&origin).unwrap();
+    w.layout_panes(100, 30);
+    let discovery = request(keys(&mut w, ":files"));
+    assert!(w.handle(Input::Paste("target".into())).is_none());
+    input(&mut w, Input::Control('v'));
+    input(&mut w, Input::Enter);
+    assert!(
+        w.picker()
+            .unwrap()
+            .status()
+            .unwrap()
+            .contains("Opening when ready")
+    );
+    let filter = request(w.finish_picker(discovery.run()));
+    let Some(Effect::Open(open)) = w.finish_picker(filter.run()) else {
+        panic!("queued split should open after filtering");
+    };
+    assert!(w.picker_opening());
+    for key in "ddQ".chars() {
+        assert!(w.handle(Input::Char(key)).is_none());
+    }
+    w.finish_open(open.read(None));
+    assert_eq!(w.document.path(), Some(target.as_path()));
+    assert_eq!(w.pane_count(), 2);
+    assert_eq!(w.document.snapshot().to_string(), "destination");
+    assert!(!w.should_quit);
+}
+
+#[test]
+fn query_edits_escape_empty_results_and_terminal_handoff_invalidate_pending_acceptance() {
+    let mut w = Workspace::new(Document::from_text("origin"));
+    let initial = request(keys(&mut w, ":buffers"));
+    input(&mut w, Input::Enter);
+    let revised = request(w.handle(Input::Paste("Name".into())));
+    assert!(w.finish_picker(initial.run()).is_none());
+    assert!(w.finish_picker(revised.run()).is_none());
+    assert_eq!(w.picker().unwrap().len(), 1);
+    let empty = request(w.handle(Input::Paste("no-match".into())));
+    input(&mut w, Input::Enter);
+    assert!(w.finish_picker(empty.run()).is_none());
+    assert!(!w.picker_acceptance_ready());
+    let restored = request(w.handle(Input::Control('u')));
+    input(&mut w, Input::Enter);
+    input(&mut w, Input::Escape);
+    assert!(w.finish_picker(restored.run()).is_none());
+    assert_eq!(w.picker().unwrap().len(), 1);
+    let filter = request(w.handle(Input::Paste("Name".into())));
+    input(&mut w, Input::Enter);
+    assert!(w.apply_picker_response(filter.run()).is_none());
+    assert!(w.picker_acceptance_ready());
+    // Buffered typing arrives before the terminal's input fence.
+    input(&mut w, Input::Char('x'));
+    assert!(w.take_picker_acceptance().is_none());
+    assert_eq!(w.picker().unwrap().query(), "Namex");
+    assert_eq!(w.document.snapshot().to_string(), "origin");
+}
+
+#[test]
+fn resume_reranks_by_identity_reviews_hidden_marks_and_skips_missing_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["origin", "mark-a.txt", "mark-b.txt", "mark-c.txt"] {
+        fs::write(dir.path().join(file), file).unwrap();
+    }
+    let mut w = Workspace::open(&dir.path().join("origin")).unwrap();
+    mark_file_pair(&mut w);
+    input(&mut w, Input::Down);
+    input(&mut w, Input::Control('c'));
+    fs::write(dir.path().join("mark-0.txt"), "new").unwrap();
+    input(&mut w, Input::Char('s'));
+    input(&mut w, Input::Char('r'));
+    let picker = w.picker().unwrap();
+    assert_eq!(picker.query(), "mark-");
+    assert_eq!(picker.label(picker.selection()), Some("mark-b.txt"));
+    input(&mut w, Input::Char('c'));
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| terminal_ui::render(frame, &mut w))
+        .unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("2 marked · 1 hidden"), "{screen}");
+    assert!(screen.contains("Enter: 2 files · Ctrl-q: 2 locations"));
+    input(&mut w, Input::Control('g'));
+    assert_eq!(labels(&w), ["mark-a.txt", "mark-c.txt"]);
+    input(&mut w, Input::Control('g'));
+    assert_eq!(labels(&w), ["mark-c.txt"]);
+    input(&mut w, Input::Control('c'));
+    fs::remove_file(dir.path().join("mark-c.txt")).unwrap();
+    input(&mut w, Input::Char('s'));
+    let refresh = w.handle(Input::Char('r'));
+    input(&mut w, Input::Enter);
+    complete(&mut w, refresh);
+    assert!(w.picker().unwrap().status().unwrap().contains("changed"));
+    input(&mut w, Input::Control('g'));
+    assert_eq!(labels(&w), ["mark-a.txt"]);
+    input(&mut w, Input::Control('z'));
+    assert!(labels(&w).is_empty());
+    assert!(w.handle(Input::Enter).is_none());
+    assert!(!w.picker_opening());
+}
+
+#[test]
+fn compact_picker_shows_mark_outcomes_and_review_exit_with_one_result_row() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["origin", "mark-a.txt", "mark-b.txt", "mark-c.txt"] {
+        fs::write(dir.path().join(file), file).unwrap();
+    }
+    let mut w = Workspace::open(&dir.path().join("origin")).unwrap();
+    mark_file_pair(&mut w);
+    input(&mut w, Input::Paste("missing".into()));
+    let mut terminal = Terminal::new(TestBackend::new(38, 8)).unwrap();
+    let mut draw = |w: &mut Workspace| {
+        terminal
+            .draw(|frame| terminal_ui::render(frame, w))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    let filtered = draw(&mut w);
+    assert!(filtered.contains("2 marked · 2 hidden"), "{filtered}");
+    assert!(
+        filtered.contains("Enter: 2 files · Ctrl-q: 2 pins"),
+        "{filtered}"
+    );
+
+    input(&mut w, Input::Control('g'));
+    let review = draw(&mut w);
+    assert!(review.contains("Ctrl-g back · Tab unmark"), "{review}");
+    assert!(review.contains("mark-a.txt"), "{review}");
+    input(&mut w, Input::Control('g'));
+    assert!(labels(&w).is_empty());
+}
+
+#[test]
+fn resume_refetches_grep_and_does_not_transfer_marks_to_changed_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    let file = dir.path().join("hits.txt");
+    fs::write(&file, "one hit\ntwo hits\n").unwrap();
+    let mut w = Workspace::open(&file).unwrap();
+    input(&mut w, Input::Char('s'));
+    input(&mut w, Input::Char('/'));
+    input(&mut w, Input::Paste("hit".into()));
+    input(&mut w, Input::Enter);
+    input(&mut w, Input::Tab);
+    input(&mut w, Input::Control('t'));
+    input(&mut w, Input::Paste("two".into()));
+    input(&mut w, Input::Control('c'));
+    fs::write(&file, "new hit\ntwo hits\ntwo more hits\n").unwrap();
+    input(&mut w, Input::Char('s'));
+    input(&mut w, Input::Char('r'));
+    assert_eq!(w.picker().unwrap().query(), "two");
+    assert_eq!(w.picker().unwrap().filter_mode(), "Regex");
+    assert_eq!(labels(&w), ["hits.txt:2", "hits.txt:3"]);
+    assert!(w.picker().unwrap().status().unwrap().contains("changed"));
+    input(&mut w, Input::Control('g'));
+    assert_eq!(labels(&w), ["hits.txt:2", "hits.txt:3"]);
+}
+
+#[test]
+fn live_grep_marks_protect_hits_until_review_pin_or_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    let file = dir.path().join("hits.txt");
+    fs::write(&file, "one hit\ntwo hits\n").unwrap();
+    let mut w = Workspace::open(&file).unwrap();
+    input(&mut w, Input::Char('s'));
+    input(&mut w, Input::Char('l'));
+    input(&mut w, Input::Paste("hit".into()));
+    input(&mut w, Input::Tab);
+    input(&mut w, Input::Tab);
+    input(&mut w, Input::Char('s'));
+    assert_eq!(w.picker().unwrap().query(), "hit");
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| terminal_ui::render(frame, &mut w))
+        .unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(
+        screen.contains("Enter: 1 file · Ctrl-q: 2 locations"),
+        "{screen}"
+    );
+    input(&mut w, Input::Control('g'));
+    input(&mut w, Input::Tab);
+    assert_eq!(labels(&w), ["hits.txt:2"]);
+    input(&mut w, Input::Control('z'));
+    input(&mut w, Input::Char('s'));
+    assert_eq!(labels(&w), ["hits.txt:2"]);
+}
+
+#[test]
 fn picker_refuses_blind_acceptance_after_shrinking_and_keeps_keymap_details_readable() {
     let mut w = Workspace::new(Document::from_text("origin"));
     open_keymaps(&mut w);
@@ -487,7 +701,37 @@ fn failed_loaded_buffer_split_keeps_picker_in_control() {
 }
 
 #[test]
-fn keymaps_scope_switch_keeps_filter_and_enter_does_nothing() {
+fn keymaps_rank_literal_actions_without_changing_regex_or_empty_order() {
+    let mut w = Workspace::new(Document::from_text(""));
+    open_keymaps(&mut w);
+    let original: Vec<_> = labels(&w).into_iter().map(str::to_owned).collect();
+
+    input(&mut w, Input::Paste("save".into()));
+    assert_eq!(labels(&w)[0], ":w");
+    let rows = labels(&w);
+    assert!(rows.contains(&":pi") && rows.contains(&":renamereview"));
+
+    input(&mut w, Input::Control('u'));
+    assert_eq!(labels(&w), original);
+    input(&mut w, Input::Paste(":w".into()));
+    assert_eq!(labels(&w)[0], ":w");
+
+    input(&mut w, Input::Control('t'));
+    assert_eq!(w.picker().unwrap().filter_mode(), "Regex");
+    input(&mut w, Input::Control('u'));
+    input(&mut w, Input::Paste("^:pi$|^:w$".into()));
+    assert_eq!(labels(&w), [":pi", ":w"]);
+
+    input(&mut w, Input::Control('t'));
+    assert_eq!(w.picker().unwrap().filter_mode(), "Exact");
+    input(&mut w, Input::Control('u'));
+    assert_eq!(labels(&w), original);
+    input(&mut w, Input::Paste("save".into()));
+    assert_eq!(labels(&w)[0], ":w");
+}
+
+#[test]
+fn keymaps_scope_switch_keeps_filter_and_enter_never_executes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note.txt");
     fs::write(&path, "first\nsecond").unwrap();
@@ -513,6 +757,11 @@ fn keymaps_scope_switch_keeps_filter_and_enter_does_nothing() {
     input(&mut w, Input::Escape);
     input(&mut w, Input::Control('g'));
     assert!(!w.picker().unwrap().shows_all_keymaps());
+    assert!(keymap_rows(&w).all(|row| row.0 == "File buffer"));
+    input(&mut w, Input::Control('c'));
+    input(&mut w, Input::Char('s'));
+    input(&mut w, Input::Char('r'));
+    assert_eq!(w.picker().unwrap().query(), "Down Arrow");
     assert!(keymap_rows(&w).all(|row| row.0 == "File buffer"));
 }
 
@@ -552,6 +801,64 @@ fn keymaps_from_terminal_and_search_restore_the_invoking_input() {
 }
 
 #[test]
+fn open_buffers_shows_membership_and_distinguishes_focus_from_show_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.txt");
+    let second = dir.path().join("second.txt");
+    fs::write(&first, "one\ntwo\n").unwrap();
+    fs::write(&second, "other").unwrap();
+    let mut w = Workspace::open(&first).unwrap();
+    let first_window = w.active_pane();
+    input(&mut w, Input::Char('j'));
+    let Some(Effect::Open(request)) = keys(&mut w, &format!(":tabnew {}", second.display())) else {
+        panic!("expected tab open");
+    };
+    w.finish_open(request.read(None));
+    let second_window = w.active_pane();
+    let show = |w: &mut Workspace| {
+        let effect = keys(w, ":buffers");
+        complete(w, effect);
+    };
+    show(&mut w);
+    assert_eq!(w.picker().unwrap().len(), 2);
+    input(&mut w, Input::Paste("first.txt".into()));
+    assert!(w.picker_accepts_synchronously(&Input::Control('o')));
+    input(&mut w, Input::Control('o'));
+    assert_eq!(w.active_pane(), first_window);
+    assert_eq!(w.cursor_line(), 1);
+    assert!(w.picker().is_none());
+    input(&mut w, Input::Char('g'));
+    input(&mut w, Input::Char('t'));
+    assert_eq!(w.active_pane(), second_window);
+    input(&mut w, Input::Char(']'));
+    input(&mut w, Input::Char('b'));
+    assert_eq!(w.document.path(), Some(second.as_path()));
+    show(&mut w);
+    input(&mut w, Input::Paste("first.txt".into()));
+    input(&mut w, Input::Enter);
+    assert_eq!(w.active_pane(), second_window);
+    assert_eq!(w.document.path(), Some(first.as_path()));
+    show(&mut w);
+    let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    terminal.draw(|f| terminal_ui::render(f, &mut w)).unwrap();
+    let frame: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(frame.contains("[1*,2*]"), "{frame}");
+    assert!(frame.contains("[2]"));
+    input(&mut w, Input::Paste("second.txt".into()));
+    input(&mut w, Input::Control('o'));
+    assert!(w.message.contains("no window"));
+    assert!(w.picker().is_some());
+    input(&mut w, Input::Enter);
+    assert_eq!(w.document.path(), Some(second.as_path()));
+}
+
+#[test]
 fn keymaps_park_picker_query_selection_and_in_flight_filter() {
     let mut w = Workspace::new(Document::from_text("first\nsecond"));
     input(&mut w, Input::Char('s'));
@@ -559,7 +866,8 @@ fn keymaps_park_picker_query_selection_and_in_flight_filter() {
     let pending = request(w.handle(Input::Paste("No Name".into())));
     input(&mut w, Input::Escape);
     open_keymaps(&mut w);
-    assert!(keymap_rows(&w).all(|row| row.0 == "Picker"));
+    assert!(keymap_rows(&w).all(|row| matches!(row.0, "Picker" | "Open buffers")));
+    assert!(keymap_rows(&w).any(|row| row.0 == "Open buffers" && row.2 == "Ctrl-o"));
     assert!(keymap_rows(&w).any(|row| row.2 == "Ctrl-j"));
     assert!(!keymap_rows(&w).any(|row| row.2 == "sf"));
     assert!(w.finish_picker(pending.run()).is_none());
@@ -593,6 +901,12 @@ fn keymap_headers_show_context_only_in_all_view_and_fit_tiny_frames() {
             .join("\n")
     };
     let local = draw(&mut terminal, &mut w);
+    input(&mut w, Input::Enter);
+    let example = draw(&mut terminal, &mut w);
+    assert!(example.contains("Example: Normal"));
+    assert!(example.contains("Ctrl-c: return to File buffer"));
+    input(&mut w, Input::Enter);
+    assert!(!draw(&mut terminal, &mut w).contains("Example:"));
     let title = local
         .lines()
         .find(|line| line.contains("Keymaps:"))
@@ -671,7 +985,8 @@ fn git_index_and_visible_untracked_files_use_one_snapshot_and_open_original_path
     input(&mut w, Input::Paste(".py$ !hidden".into()));
     assert_eq!(labels(&w), ["new.py"]);
     input(&mut w, Input::Control('r'));
-    assert_eq!(w.picker().unwrap().query(), "");
+    assert_eq!(w.picker().unwrap().query(), ".py$ !hidden");
+    input(&mut w, Input::Control('u'));
     input(&mut w, Input::Paste("[".into()));
     assert!(
         w.picker()
@@ -739,9 +1054,13 @@ fn exact_picker_filter_is_literal_and_uses_smart_case_with_an_override() {
     input(&mut w, Input::Paste(r"\Cfoo.bar".into()));
     assert_eq!(labels(&w), ["foo.bar"]);
     input(&mut w, Input::Control('t'));
+    assert_eq!(w.picker().unwrap().query(), r"\Cfoo.bar");
+    input(&mut w, Input::Control('u'));
     input(&mut w, Input::Paste("fbar".into()));
     assert_eq!(labels(&w).len(), 3);
     input(&mut w, Input::Control('t'));
+    assert_eq!(w.picker().unwrap().query(), "fbar");
+    input(&mut w, Input::Control('u'));
     input(&mut w, Input::Paste(r"(?i)^foo.bar$".into()));
     assert_eq!(labels(&w), ["foo.bar", "fooXbar"]);
     input(&mut w, Input::Control('t'));
@@ -811,6 +1130,8 @@ fn picker_query_editing_refilters_only_on_text_changes_and_restores_each_cursor(
     assert!(w.handle(Input::Control('a')).is_none());
     assert_eq!(labels(&w).len(), 1);
     input(&mut w, Input::Control('t'));
+    assert_eq!(w.picker().unwrap().query(), "Name ");
+    input(&mut w, Input::Control('u'));
     input(&mut w, Input::Paste("Name$".into()));
     input(&mut w, Input::Control('t'));
     input(&mut w, Input::Control('t'));

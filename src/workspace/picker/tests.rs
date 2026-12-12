@@ -12,6 +12,35 @@ fn diagnostic(range: std::ops::Range<usize>, line: usize, message: &str) -> Diag
 }
 
 #[test]
+fn resume_restores_the_top_row_and_selection_after_a_successful_open() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 1..=12 {
+        std::fs::write(dir.path().join(format!("f{i:02}")), "content").unwrap();
+    }
+    let mut w = Workspace::open(&dir.path().join("f01")).unwrap();
+    let mut work = w.start_filesystem_picker();
+    while let Some(Effect::Picker(request)) = work {
+        work = w.finish_picker(request.run());
+    }
+    let picker = w.picker.as_mut().unwrap();
+    picker.selected = 9;
+    assert_eq!(picker.first_visible_row(4), 6);
+    picker.selected = 7;
+    let Some(Effect::Open(open)) = w.handle(Input::Enter) else {
+        panic!("expected file open");
+    };
+    w.finish_open(open.read(None));
+    std::fs::write(dir.path().join("f00"), "new").unwrap();
+    let mut work = w.resume_picker();
+    while let Some(Effect::Picker(request)) = work {
+        work = w.finish_picker(request.run());
+    }
+    let picker = w.picker.as_mut().unwrap();
+    assert_eq!(picker.label(picker.selection()), Some("f08"));
+    assert_eq!(picker.first_visible_row(4), 7);
+}
+
+#[test]
 fn diagnostics_picker_includes_hidden_buffers_and_lands_on_exact_current_issue() {
     let dir = tempfile::tempdir().unwrap();
     let hidden = dir.path().join("hidden.rs");

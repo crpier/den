@@ -472,11 +472,6 @@ fn accepted_search_repeats_in_another_file_with_its_mode_case_and_direction() {
     let canceled = request(keys(&mut w, "/foo12\n"));
     keys(&mut w, "\x1b");
     w.finish_search(worker.run(canceled));
-    // Word search still owns repeats in this view, but is not exported to another file.
-    deliver_search(&mut w, &mut worker, "3G*");
-    assert_eq!(w.cursor_line(), 2);
-    keys(&mut w, "ggn");
-    assert_eq!(w.cursor_line(), 2);
     edit_file(&mut w, &other);
     assert_eq!((w.view.cursor, w.view.top_line), (0, 0));
     deliver_search(&mut w, &mut worker, "n");
@@ -504,6 +499,24 @@ fn accepted_search_repeats_in_another_file_with_its_mode_case_and_direction() {
     assert_eq!((w.cursor_line(), w.cursor_column()), (4, 2));
     keys(&mut w, "n");
     assert_eq!((w.cursor_line(), w.cursor_column()), (7, 2));
+}
+
+#[test]
+fn words_and_visual_search_supersede_cached_queries_across_buffers() {
+    for (input, expected) in [("*", 2), ("#", 3), ("viw//", 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other.txt");
+        std::fs::write(&other, "stale\nfood\nfoo\nfoo").unwrap();
+        let mut w = Workspace::new(Document::from_text("foo foo"));
+        let mut worker = SearchWorker::default();
+        deliver_search(&mut w, &mut worker, input);
+        edit_file(&mut w, &other);
+        deliver_search(&mut w, &mut worker, "n");
+        assert_eq!(w.cursor_line(), expected);
+        assert!(w.message.ends_with("foo"), "{}", w.message);
+        keys(&mut w, "n");
+        assert!(w.message.is_empty());
+    }
 }
 
 #[test]
@@ -785,8 +798,8 @@ fn local_fuzzy_ranks_distinct_hits_and_search_drafts_are_modal_and_temporary() {
     deliver_search(&mut w, &mut worker, "/ab");
     keys(&mut w, "\x1b0v");
     assert!(matches!(w.prompt().unwrap().mode, Mode::Visual(_)));
-    assert!(keys(&mut w, "\x14").is_none());
-    deliver_search(&mut w, &mut worker, "ab");
+    deliver_search(&mut w, &mut worker, "\x14");
+    assert_eq!(w.prompt().unwrap().text, "ab");
     assert_eq!(
         w.view.search_position(w.document.revision()),
         Some((Some(1), 2))
@@ -798,7 +811,9 @@ fn local_fuzzy_ranks_distinct_hits_and_search_drafts_are_modal_and_temporary() {
         Some((Some(1), 3))
     );
     assert_eq!(w.cursor_line(), 2);
-    assert!(keys(&mut w, "\x14").is_none());
+    deliver_search(&mut w, &mut worker, "\x14");
+    assert_eq!(w.prompt().unwrap().text, "fb");
+    w.handle(Input::Control('u'));
     deliver_search(&mut w, &mut worker, "^fb");
     deliver_search(&mut w, &mut worker, "\x14");
     assert_eq!(w.prompt().unwrap().text, "ab");
@@ -820,6 +835,35 @@ fn local_fuzzy_ranks_distinct_hits_and_search_drafts_are_modal_and_temporary() {
     assert_eq!(w.prompt().unwrap().text, "");
     keys(&mut w, "\x1b\x1bn");
     assert_eq!(w.cursor_line(), 0);
+}
+
+#[test]
+fn untouched_modes_keep_following_text_until_edited_even_when_cleared() {
+    let mut w = Workspace::new(Document::from_text("a ab"));
+    keys(&mut w, "/a\x14\x14b\x14");
+    assert_eq!(w.prompt().unwrap().text, "a");
+    keys(&mut w, "c\x14");
+    assert_eq!(w.prompt().unwrap().text, "ac");
+    w.handle(Input::Control('u'));
+    keys(&mut w, "\x14");
+    assert_eq!(w.prompt().unwrap().text, "ab");
+    keys(&mut w, "\x14\x14");
+    assert_eq!(w.prompt().unwrap().text, "");
+}
+
+#[test]
+fn case_toggle_rescans_all_modes_and_survives_repeat_after_edits() {
+    for (prefix, pattern, count) in [("/", "ä", 1), ("/\x14", "ä", 1), ("/\x14\x14", "Ä", 2)] {
+        let mut w = Workspace::new(Document::from_text("ä Ä"));
+        let mut worker = SearchWorker::default();
+        keys(&mut w, &format!("{prefix}{pattern}"));
+        let scan = request(w.handle(Input::Control('y')));
+        w.finish_search(worker.run(scan));
+        assert_eq!(w.view.search_highlights(w.document.revision()).len(), count);
+        keys(&mut w, "\nA!\x1b");
+        deliver_search(&mut w, &mut worker, "n");
+        assert_eq!(w.view.search_highlights(w.document.revision()).len(), count);
+    }
 }
 
 #[test]

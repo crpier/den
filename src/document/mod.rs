@@ -3,6 +3,7 @@ use crop::Rope;
 use serde::{Deserialize, Serialize};
 
 mod diagnostics;
+mod history_preview;
 mod indentation;
 mod persistence;
 mod virtual_text;
@@ -121,6 +122,7 @@ pub struct Document {
     path: Option<PathBuf>,
     checkout_root: Option<PathBuf>,
     web_url: Option<url::Url>,
+    web_fetched_at: Option<std::time::SystemTime>,
     nest_draft: bool,
     pi_draft: bool,
     rendered_markdown: Option<rendered_markdown::RenderedMarkdown>,
@@ -152,6 +154,9 @@ pub struct SaveRequest {
 }
 
 pub struct Saved {
+    pub(crate) path: PathBuf,
+    checkout_root: Option<PathBuf>,
+    history_dir: Option<PathBuf>,
     history_id: usize,
     disk: Arc<Option<Vec<u8>>>,
     history_warning: Option<String>,
@@ -160,12 +165,14 @@ pub struct Saved {
 /// Immutable request for background disk reads. Results are rejected if editing or
 /// a successful save/reload has overtaken the request.
 pub struct FileCheck {
+    compare: Option<Rope>,
     path: PathBuf,
     revision: u64,
     expected: Arc<Option<Vec<u8>>>,
 }
 
 pub struct FileObservation {
+    pub(crate) comparison: Option<Vec<DiskChange>>,
     revision: u64,
     expected: Arc<Option<Vec<u8>>>,
     actual: Option<Vec<u8>>,
@@ -196,10 +203,87 @@ fn read_disk(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+pub(crate) struct DiskChange {
+    pub line: usize,
+    pub disk_line: usize,
+    pub rows: usize,
+    pub columns: usize,
+    pub range: Range<usize>,
+    pub mine: String,
+    pub theirs: String,
+}
+
+fn compare_disk(snapshot: Rope, disk: Option<&[u8]>) -> io::Result<Vec<DiskChange>> {
+    use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
+    use std::time::{Duration, Instant};
+    use unicode_segmentation::UnicodeSegmentation;
+    let disk = disk.ok_or_else(|| io::Error::other("File removed · :recreate or :w PATH"))?;
+    if snapshot.byte_len().max(disk.len()) > 4 * 1024 * 1024 {
+        return Err(io::Error::other(
+            "Comparison limited to 4 MiB · :w PATH to save a copy",
+        ));
+    }
+    let text = snapshot.to_string();
+    let mine: Vec<_> = text.split_inclusive('\n').collect();
+    let theirs: Vec<_> = std::str::from_utf8(disk)
+        .map_err(io::Error::other)?
+        .split_inclusive('\n')
+        .collect();
+    if mine.len().max(theirs.len()) > 100_000 {
+        return Err(io::Error::other(
+            "Comparison limited to 100,000 lines · :w PATH",
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut changes = Vec::new();
+    let mut start = 0;
+    for op in capture_diff_slices_deadline(Algorithm::Myers, &mine, &theirs, Some(deadline)) {
+        let old = &mine[op.old_range()];
+        let end = start + old.iter().map(|s| s.len()).sum::<usize>();
+        if op.tag() != DiffTag::Equal {
+            let new = &theirs[op.new_range()];
+            let columns = old
+                .iter()
+                .chain(new)
+                .map(|line| {
+                    line.lines()
+                        .next()
+                        .unwrap_or_default()
+                        .graphemes(true)
+                        .count()
+                })
+                .max()
+                .unwrap_or_default();
+            changes.push(DiskChange {
+                line: op.old_range().start + 1,
+                disk_line: op.new_range().start + 1,
+                rows: old.len().max(new.len()),
+                columns,
+                range: start..end,
+                mine: old.concat(),
+                theirs: new.concat(),
+            });
+        }
+        start = end;
+    }
+    Ok(changes)
+}
+
 impl FileCheck {
+    pub(crate) fn comparing(mut self, snapshot: Rope) -> Self {
+        self.compare = Some(snapshot);
+        self
+    }
+
     pub fn read(self) -> io::Result<FileObservation> {
+        let actual = read_disk(&self.path)?;
+        let comparison = self
+            .compare
+            .map(|text| compare_disk(text, actual.as_deref()))
+            .transpose()?;
         Ok(FileObservation {
-            actual: read_disk(&self.path)?,
+            comparison,
+            actual,
             revision: self.revision,
             expected: self.expected,
         })
@@ -232,23 +316,40 @@ impl SaveRequest {
             temp.persist(&self.path).map_err(|e| e.error)?;
         }
         let bytes = self.text.to_string().into_bytes();
+        let history_dir = self.history.as_ref().map(|(dir, _)| dir.clone());
         let history_warning = self.history.and_then(|(dir, history)| {
             persistence::save(&dir, &self.path, &bytes, self.history_id, history)
                 .err()
                 .map(|error| format!("Undo history not written: {error}"))
         });
         Ok(Saved {
+            checkout_root: self.path.parent().and_then(crate::project_path::checkout),
+            path: self.path,
+            history_dir,
             history_id: self.history_id,
             disk: Arc::new(Some(bytes)),
             history_warning,
         })
     }
 
-    fn check_disk(&self) -> io::Result<()> {
-        if read_disk(&self.path)? != *self.expected {
-            return Err(io::Error::other(
-                "File changed on disk; save refused (unsaved edits preserved)",
-            ));
+    pub(crate) fn check_disk(&self) -> io::Result<()> {
+        if self.expected.is_none() {
+            return match fs::symlink_metadata(&self.path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Destination already exists; choose another path with :w PATH",
+                )),
+            };
+        }
+        let actual = read_disk(&self.path)?;
+        if actual != *self.expected {
+            return Err(io::Error::other(if actual.is_none() {
+                "File removed; save refused · :recreate · :w PATH (copy)"
+            } else {
+                "Disk changed; save refused · :compare · :w PATH (copy) · :e! (discard)"
+            }));
         }
         Ok(())
     }
@@ -269,6 +370,7 @@ impl Document {
             path: None,
             checkout_root: None,
             web_url: None,
+            web_fetched_at: None,
             nest_draft: false,
             pi_draft: false,
             rendered_markdown: None,
@@ -398,7 +500,19 @@ impl Document {
     pub(crate) fn from_web(text: &str, url: url::Url) -> Self {
         let mut document = Self::from_text(text);
         document.web_url = Some(url);
+        document.web_fetched_at = Some(std::time::SystemTime::now());
         document
+    }
+
+    pub(crate) fn web_snapshot_url(&self) -> Option<&url::Url> {
+        match self.rendered_markdown().map(|reader| &reader.source) {
+            Some(rendered_markdown::Source::Web(url)) => Some(url),
+            _ => self.web_url(),
+        }
+    }
+
+    pub(crate) fn web_fetched_at(&self) -> Option<std::time::SystemTime> {
+        self.web_fetched_at
     }
 
     pub(crate) fn web_url(&self) -> Option<&url::Url> {
@@ -978,22 +1092,55 @@ impl Document {
             .collect()
     }
     pub fn prepare_save(&mut self, cursor: usize) -> io::Result<SaveRequest> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| io::Error::other("No file name"))?;
+        Ok(self.prepare_write(cursor, path, self.disk.clone(), self.history_dir.clone()))
+    }
+
+    /// Save a scratch document or export a copy without replacing an existing file.
+    pub(crate) fn prepare_create(
+        &mut self,
+        cursor: usize,
+        path: PathBuf,
+        scratch_history: Option<PathBuf>,
+    ) -> SaveRequest {
+        let history = if self.path.is_none() {
+            scratch_history
+        } else if self.path.as_ref() == Some(&path) {
+            self.history_dir.clone()
+        } else {
+            None
+        };
+        self.prepare_write(cursor, path, Arc::new(None), history)
+    }
+
+    fn prepare_write(
+        &mut self,
+        cursor: usize,
+        path: PathBuf,
+        expected: Arc<Option<Vec<u8>>>,
+        history_dir: Option<PathBuf>,
+    ) -> SaveRequest {
         self.end_group(cursor);
-        Ok(SaveRequest {
-            path: self
-                .path
-                .clone()
-                .ok_or_else(|| io::Error::other("No file name"))?,
+        SaveRequest {
+            path,
             text: self.snapshot(),
             history_id: self.current,
-            expected: self.disk.clone(),
-            history: self
-                .history_dir
-                .as_ref()
-                .map(|dir| (dir.clone(), self.history.clone())),
-        })
+            expected,
+            history: history_dir.map(|dir| (dir, self.history.clone())),
+        }
     }
+
     pub fn finish_save(&mut self, saved: Saved) {
+        if self.path.as_ref().is_some_and(|path| *path != saved.path) {
+            // :w PATH on an already named document exports a copy.
+            return;
+        }
+        self.path = Some(saved.path);
+        self.checkout_root = saved.checkout_root;
+        self.history_dir = saved.history_dir;
         self.saved = Some(saved.history_id);
         self.disk = saved.disk;
         self.history_warning = saved.history_warning;
@@ -1001,10 +1148,25 @@ impl Document {
 
     pub fn prepare_file_check(&self) -> Option<FileCheck> {
         Some(FileCheck {
+            compare: None,
             path: self.path.clone()?,
             revision: self.revision,
             expected: self.disk.clone(),
         })
+    }
+
+    pub(crate) fn comparison_is_current(&self, observation: &FileObservation) -> bool {
+        observation.revision == self.revision && Arc::ptr_eq(&observation.expected, &self.disk)
+    }
+
+    /// Acknowledge only the reviewed bytes. Saving must still check them again.
+    pub(crate) fn accept_comparison(&mut self, observation: FileObservation, matches_disk: bool) {
+        if matches_disk {
+            self.saved = Some(self.current);
+        } else if observation.actual != *self.disk {
+            self.saved = None;
+        }
+        self.disk = Arc::new(observation.actual);
     }
 
     pub fn observe_file(&mut self, observation: FileObservation) -> io::Result<ExternalChange> {
@@ -1036,6 +1198,7 @@ impl Document {
         let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
         let mut reloaded = Self::from_text(text);
         reloaded.path = self.path.clone();
+        reloaded.checkout_root = self.checkout_root.clone();
         reloaded.history_dir = self.history_dir.clone();
         reloaded.revision = self.revision + 1;
         reloaded.recent_edits.floor = reloaded.revision;

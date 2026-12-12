@@ -53,8 +53,9 @@ for accept in (b"\r", b"\x13", b"\x16"):
         try:
             session.wait_for(b"ORIGIN_FIRST")
             session.send(b"iDIRTY \x1b[27usF")
+            filtered = len(session.output)
             session.send(b"\x1b[200~target.txt\x1b[201~")
-            session.wait_for(b"target.txt")
+            session.wait_for(b"mtarget.txt\x1b", since=filtered)  # Wait for the styled result, not the query.
             before = len(session.output)
             session.send(accept + b"ddQ", drain=False)
             # The preview can paint TARGET_FIRST after Enter but before the
@@ -72,6 +73,29 @@ for accept in (b"\r", b"\x13", b"\x16"):
         finally:
             session.close()
 
+# Don't wait for discovery or filtering between the query and acceptance.
+# The resumed picker must also rebuild its source before accepting.
+with tempfile.TemporaryDirectory(prefix="den-picker-early-") as directory:
+    root = Path(directory)
+    origin = root / "origin.txt"
+    target = root / "target.txt"
+    origin.write_text("ORIGIN_EARLY\n")
+    target.write_text("TARGET_EARLY\n")
+    session = Session(origin, rows=9, columns=80, cwd=root)
+    try:
+        session.wait_for(b"ORIGIN_EARLY")
+        session.send(b"sFtarget.txt\r", drain=False)
+        session.wait_for(b"TARGET_EARLY")
+        before = len(session.output)
+        session.send(b":e origin.txt\r")
+        session.wait_for(b" NORMAL  origin.txt", since=before)
+        before = len(session.output)
+        session.send(b"sr\r", drain=False)
+        session.wait_for(b" NORMAL  target.txt", since=before)
+        quit_after_save(session)
+    finally:
+        session.close()
+
 with tempfile.TemporaryDirectory(prefix="den-follow-file-") as directory:
     source = Path(directory) / "source.txt"
     target = Path(directory) / "target.txt"
@@ -84,8 +108,8 @@ with tempfile.TemporaryDirectory(prefix="den-follow-file-") as directory:
         session.wait_for(b"destination")
         session.send(b"iVISIT \x1b[27u:w\r")
         session.wait_until(
-            lambda: target.read_text() == "PRELUDE\nVISIT   destination\nlast\n",
-            "save at the referenced line and column one after draining the open burst",
+            lambda: target.read_text() == "PRELUDE\n  destVISIT ination\nlast\n",
+            "save at the referenced line and column seven after draining the open burst",
         )
         before = len(session.output)
         session.send(b"\x0f")
@@ -433,7 +457,11 @@ with tempfile.TemporaryDirectory(prefix="den-smoke-") as directory:
         session.send(b"i// \x1b[27u")
         session.wait_for(b"38;2;68;85;102", since=before)  # Now the line is a comment.
         session.send(b"Q")
+        session.wait_for(b"Discard")
+        assert session.child.poll() is None
+        session.send(b"d")
         session.finish()
+        assert source.read_text() == "fn main() {}\n"
     finally:
         session.close()
 
@@ -481,7 +509,7 @@ with tempfile.TemporaryDirectory(prefix="den-smoke-") as directory:
             before = len(session.output)
             session.send(keys)
             session.wait_for(style, since=before)
-        session.send(b"Q")
+        session.send(b"ZQ")
         session.finish()
     finally:
         session.close()
@@ -568,7 +596,8 @@ with tempfile.TemporaryDirectory(prefix="den-smoke-") as directory:
         session.wait_for(b"match.txt:2")
         session.output = b""
         session.send(b"\x15[")  # Ctrl-u clears the old pattern.
-        session.wait_for(b"check regex or directory")
+        # Unchanged spaces can be encoded as cursor moves by the terminal diff.
+        session.wait_for(b"directory)")
         session.output = b""
         session.send(b"\x15X[.]b bar$")
         session.wait_for(b"match.txt:2")
@@ -766,7 +795,10 @@ with tempfile.TemporaryDirectory(prefix="den-smoke-") as directory:
         session.wait_for(b"NORMAL")
         session.send(b"j:copylink\r")
         session.wait_for(osc5522(link))
-        session.send(b"Vj:copylink\r")
+        at = len(session.output)
+        session.send(b"Vj:")
+        session.wait_for(b"'<,'>", since=at)
+        session.send(b"copylink\r")
         session.wait_for(osc5522(link + b"#L2-L3"))
         at = len(session.output)
         session.send(b"\x1b[27uggccedited\x1b[27uV:copylink\r")
@@ -792,6 +824,11 @@ with tempfile.TemporaryDirectory(prefix="den-smoke-") as directory:
         at = len(session.output)
         session.send(b'j"+dd')
         session.wait_for(b"Clipboard copy exceeds 64 KiB", since=at)
+        exported = Path(directory) / "export.txt"
+        session.send(b":copyfile " + os.fsencode(exported) + b"\r")
+        session.wait_until(lambda: exported.exists() and exported.stat().st_size == len(original) - len(maximum),
+                           "oversized clipboard export written")
+        assert exported.read_bytes() == original[len(maximum):]
         assert b"\x1b]5522;" not in session.output[at:]
         assert b"\x1b]52;" not in session.output
         session.send(b":q\r")
@@ -831,8 +868,9 @@ with tempfile.TemporaryDirectory(prefix="den-smoke-") as directory:
         session.send(b"\x1b[27u")
         session.send(b":q\r")
         session.wait_for(b"Unsaved")
+        session.wait_for(b"Discard")
         assert session.child.poll() is None
-        session.send(b":wq\r")
+        session.send(b"s")
         session.finish()
         assert path.read_bytes() == b"first\n:q!safe"
     finally:
@@ -897,11 +935,9 @@ with tempfile.TemporaryDirectory(prefix="den-command-prompt-") as directory:
         session.wait_until(lambda: path.read_text() == "FIRST_original\n", "completed :write")
         session.send(b"0iSECOND_\x1b[27u:noh\r:")
         session.wait_for(b"Enter runs input")
-        session.send(b"\x1b[A\r")  # Up wraps to :write; Enter runs the empty draft.
-        assert path.read_text() == "FIRST_original\n", "Enter ran the highlighted history item"
-        session.send(b":wri\x1b[B\x1b[9u")  # Down selects the history match, Tab only copies.
-        assert path.read_text() == "FIRST_original\n"
-        session.send(b"\r")
+        session.send(b"\x1b[A\x1b[27u\r")  # Up previews :write; Esc restores the empty draft.
+        assert path.read_text() == "FIRST_original\n", "Escape lost the draft"
+        session.send(b":wri\x1b[B\r")  # Enter runs the explicitly previewed history match.
         session.wait_until(lambda: path.read_text() == "SECOND_FIRST_original\n", "recalled :write")
         session.send(b":not-a-command\r\x03:cancelled-draft\x03")
         quit_after_save(session, b":q\r")
@@ -1043,6 +1079,34 @@ with tempfile.TemporaryDirectory(prefix="den-last-file-") as directory:
     conflict = subprocess.run([binary, "--last-file", earlier], capture_output=True, timeout=5)
     assert conflict.returncode != 0 and b"--last-file cannot be combined" in conflict.stderr
 
+with tempfile.TemporaryDirectory(prefix="den-restore-") as directory:
+    root = Path(directory).resolve()
+    first, second = root / "one.txt", root / "two.txt"
+    first.write_text("FIRST_WORKSPACE_FILE\n")
+    second.write_text("SECOND_WORKSPACE_FILE\n")
+    session = Session(root / "--restore", argument="--restore", cwd=root, columns=100)
+    try:
+        session.wait_for(b"[No Name]")
+        session.send(b":e one.txt\r")
+        session.wait_for(b"FIRST_WORKSPACE_FILE")
+        session.send(b":vs two.txt\r")
+        session.wait_for(b"SECOND_WORKSPACE_FILE")
+        session.send(b":qa\r")
+        session.finish()
+    finally:
+        session.close()
+    session = Session(root / "--restore", argument="--restore", cwd=root, columns=100)
+    try:
+        session.wait_for(b"FIRST_WORKSPACE_FILE")
+        session.wait_for(b"SECOND_WORKSPACE_FILE")
+        session.send(b":qa\r")
+        session.finish()
+    finally:
+        session.close()
+    binary = Path(Session.keywords["binary"]).resolve()
+    conflict = subprocess.run([binary, "--restore", "--agent"], capture_output=True, timeout=5)
+    assert conflict.returncode != 0 and b"--restore cannot be combined" in conflict.stderr
+
 with tempfile.TemporaryDirectory(prefix="den-buffer-row-") as directory:
     root = Path(directory)
     first, second = root / "one.txt", root / "two.txt"
@@ -1138,9 +1202,9 @@ if sys.platform == "linux" and shutil.which("gio"):
             session.wait_for(b"ANCHOR DOCUMENT")
             session.send(b" e")
             session.wait_for(b"victim.txt")
-            session.send(b"jdd:w\r")
+            session.send(b"jdd:w\r\r")
             session.wait_for(b"filesystem changes")
-            assert removed.is_file(), "review must not mutate the filesystem"
+            assert removed.is_file(), "an Enter in the opening burst must not approve Trash"
             session.send(b"\r")
             session.wait_until(lambda: not removed.exists(), "confirmed move to Trash")
             assert (data / "Trash/files/victim.txt").read_text() == "recoverable explorer fixture\n"
@@ -1178,8 +1242,15 @@ if sys.platform == "linux":
             assert victim.read_text() == "must remain in place\n"
             session.send(b"\x1b[27u:w\r")
             session.wait_for(b"1 filesystem changes")
-            session.send(b"\x1b[27u:qa!\r")
+            before_cancel = len(session.output)
+            session.send(b"\x1b[27u")
+            # The review hides the cursor; wait for its return in the Explorer.
+            session.wait_for(b"\x1b[?25h", since=before_cancel)
+            session.send(b":qa!\r")
             session.finish()
+            assert not anchor.exists()
+            assert (project / "altered.txt").read_text() == "ANCHOR DOCUMENT\n"
+            assert victim.read_text() == "must remain in place\n"
         finally:
             session.close()
 
@@ -1200,11 +1271,11 @@ with tempfile.TemporaryDirectory(prefix="den-git-diff-") as directory:
         session.wait_for(b"STAGED SOURCE")
         session.send(b"iUNSAVED_\x1b[27u:gitdiff --here --unified --no-tree\r")
         session.wait_for("Index → Live buffer".encode())
-        session.send(b" Edd:w\r", drain=False)
+        session.send(b" edd:w\r", drain=False)
         session.wait_for(b"CHANGES")
         assert source.read_text() == "STAGED SOURCE\n"
         offset = len(session.output)
-        session.send(b"\x1b[108;5uj E/UNSAVED_\r")
+        session.send(b"\x1b[108;5uj e/UNSAVED_\r")
         # The terminal may reuse unchanged cells in the rest of the feedback.
         session.wait_for(b"No matching ", since=offset)  # Only the comparison contains UNSAVED_.
         session.send(b"\x03/b.txt\r")
@@ -1255,6 +1326,9 @@ with HTTPServer(("127.0.0.1", 0), WebFixture) as server, \
         try:
             session.wait_for(b"web startup fixture")
             session.wait_for(url.encode())
+            session.wait_for(b"fetched")
+            session.wait_for(b"UTC")
+            assert b"raw=1" not in session.output and b"#fragment" not in session.output
             before_save = len(session.output)
             session.send(b":w\r")
             session.wait_for(b"documents are read-only", since=before_save)

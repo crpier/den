@@ -150,7 +150,7 @@ mod tests {
         w.handle(Input::Char('j')); // No hunk under the caret.
         refresh(&mut w).await;
         let result = request(&mut w).run().await;
-        assert_eq!(result, Ok(()));
+        assert!(result.is_ok(), "{result:?}");
         w.finish_git_stage(result);
         assert_eq!(w.message, "All buffer hunks staged");
         assert_eq!(

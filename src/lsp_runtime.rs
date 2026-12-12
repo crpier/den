@@ -381,7 +381,7 @@ impl LspRuntime {
                     matches!(
                         Language::for_path(&path),
                         Some(Language::Python | Language::Angular)
-                    ) || message.ends_with("not found on PATH")
+                    ) || message.contains("not found on PATH; :health ")
                 });
                 (client, Reply::Warmed { document, warning })
             });

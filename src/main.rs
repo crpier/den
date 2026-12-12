@@ -2,6 +2,7 @@ mod bookmark_store;
 mod clipboard;
 mod command_history_store;
 mod config;
+mod coverage_store;
 mod embedded_terminal;
 mod file_position_store;
 mod jump_store;
@@ -27,6 +28,7 @@ use den::{
 };
 use lsp_runtime::LspRuntime;
 use std::{
+    collections::VecDeque,
     io,
     path::{Path, PathBuf},
     sync::{
@@ -103,16 +105,18 @@ fn history_dir() -> Option<PathBuf> {
 }
 
 async fn restore_session_state(workspace: &mut Workspace, directory: PathBuf) -> io::Result<()> {
-    let (bookmarks, jumps, usage, commands) = tokio::task::spawn_blocking(move || {
-        (
-            bookmark_store::load(&directory.join("bookmarks")),
-            jump_store::load(&directory.join("jumps")),
-            usage_store::load(&directory.join("usage")),
-            command_history_store::load(&directory.join("prompt")),
-        )
-    })
-    .await
-    .map_err(io::Error::other)?;
+    let (bookmarks, jumps, usage, commands, explorations) =
+        tokio::task::spawn_blocking(move || {
+            (
+                bookmark_store::load(&directory.join("bookmarks")),
+                jump_store::load(&directory.join("jumps")),
+                usage_store::load(&directory.join("usage")),
+                command_history_store::load(&directory.join("prompt")),
+                coverage_store::load(&directory.join("exploration")),
+            )
+        })
+        .await
+        .map_err(io::Error::other)?;
     let mut warnings = Vec::new();
     match bookmarks {
         Ok(entries) => workspace.restore_bookmarks(entries),
@@ -130,6 +134,10 @@ async fn restore_session_state(workspace: &mut Workspace, directory: PathBuf) ->
         Ok(entries) => workspace.restore_command_history(entries),
         Err(error) => warnings.push(format!("Cannot load command history: {error}")),
     }
+    match explorations {
+        Ok(state) => workspace.restore_coverage_state(state),
+        Err(error) => warnings.push(format!("Cannot load explorations: {error}")),
+    }
     if !warnings.is_empty() {
         workspace.message = warnings.join("; ");
     }
@@ -143,9 +151,10 @@ async fn run() -> io::Result<()> {
         || first.as_deref() == Some(std::ffi::OsStr::new("-h"))
     {
         println!(
-            "Den — modal text editor\n\nUsage: den [--theme PATH] [FILE | URL | --last-file | --agent]\n\n\
+            "Den — modal text editor\n\nUsage: den [--theme PATH] [FILE | URL | --last-file | --restore | --agent]\n\n\
              URL: open an HTTP(S) document read-only, without writing a local copy\n\
              --last-file: reopen the most recent available file from Den's history\n\
+             --restore: reopen this project's file layout and remember it on quit\n\
              --agent: open a native Pi conversation in the current directory (requires pi on PATH)\n\n\
              Config: ~/.config/den/config.toml (or under $XDG_CONFIG_HOME); terminal shells default to fish, then bash\n\
              Theme: Catppuccin Macchiato by default; override with ~/.config/den/theme.json or --theme PATH\n\n\
@@ -159,19 +168,24 @@ async fn run() -> io::Result<()> {
              Macros: qa records, q stops, @a plays, @@ repeats; prefix a count to repeat\n\
              Scroll: Ctrl-d/u move half a pane, Ctrl-f/b a full page; zt/zz/zb position the cursor line\n\
              Jumps: Ctrl-o/i go back/forward; :nearback retraces routine movement\n\
-             Usage: :usage shows used and unused bindings with counts\n\
+             Reports: :usage for binding counts, :messages for feedback, :health [TOOL] for external tools\n\
              Project root: :project PATH sets an override; :project! returns to automatic scope\n\
              Search: / and ? preview matches; Ctrl-t cycles Exact, Fuzzy, Regex; Visual // finds the selection; n/N navigate\n\
+             Substitute: :s/old/new/ line, :%s/old/new/g buffer, Visual :s selected lines\n\
+               g all per line, c confirm (y/n/a; Esc cancels batch), // reuse local search\n\
              Project search: s/ literal, s? whole-word literal, sw word at caret; sl live regex, sW live whole-word regex\n\
-             Quickfix: Ctrl-q pins search results; sq opens the list; [q/]q previous/next, [Q/]Q first/last; Normal dd removes\n\
-             Resume work: so recent files; sp projects; mm bookmark, ma/ms/md/mf jump, mq manage\n\
-             Shells: :term and mg open shells in this window; Ctrl-/ toggles the bottom shell in Normal and leaves Terminal Input\n\
+             Search options: Ctrl-y changes case matching; Ctrl-d toggles disk only in project search\n\
+             Quickfix: Ctrl-q pins results; sq lists; [q/]q previous/next, [Q/]Q first/last; :qolder/:qnewer list history\n\
+             Resume work: sr last picker; so recent files; sp visits projects; mm bookmark, ma/ms/md/mf jump, mq manage\n\
+             Shells: :term and mg open shells in this window; Ctrl-/ toggles the bottom shell; Ctrl-\\ Ctrl-n inspects output\n\
              Quit from Terminal Input: Ctrl-\\ then Ctrl-q (same unsaved-file guard as :qa)\n\
              Git: ]c/[c hunk jumps, g/ preview, g. stage saved hunk, g, reset buffer hunk, gl blame, sgc changed files\n\
              More pickers: sF filesystem, sd diagnostics, sto TODOs, sk keybindings\n\
+             Review: g; diagnostic details; Space ga stages the project; :gitdiffall --staged reviews the index\n\
+             Agent drafts: Ctrl-s keeps text in memory, Ctrl-y submits, Ctrl-g steers Nest\n\
              Window options: yow toggles wrap, [ow/]ow disable/enable; yos toggles spell-check, [os/]os disable/enable\n\
              Spelling: z= suggests, zg adds a word; y! displays the working directory\n\
-             Other tools: :copypath, :copylink (GitHub), [Space/]Space blank line, grn Rust rename, gra quick fixes\n\
+             Other tools: :copypath, :copylink (GitHub), [Space/]Space blank line, grn Rust rename, :renamereview save/undo, gra quick fixes\n\
              Panes: :split [FILE], :vsplit [FILE]; Ctrl-w h/j/k/l moves, w cycles, c closes\n\
              Pickers: sf or :files for Git files, s then Space or :buffers for open documents; Ctrl-t cycles Exact, Fuzzy, Regex\n\
              Language navigation: gd definition, grr references, gri implementations, grs document symbols\n\
@@ -180,7 +194,9 @@ async fn run() -> io::Result<()> {
              Git: g> stages all hunks in the saved buffer; g< resets all unstaged hunks in the buffer only\n\
              Other edits: gs/ds/cs surrounds, visual S, gcc/visual gc, gco/gcO start comments, >>/<<, >p/<p last change\n\
              Clipboard: Space y plus a motion (or Visual selection); :copy copies the unnamed register; :paste inserts clipboard text\n\
-             File: :e FILE, :w, :q, :wq, :qa; Ctrl-s saves; Q discards and quits all\n\
+             Clipboard recovery: :putcut, :retrycut; :copyfile PATH exports oversized copies\n\
+             File: :e FILE, :w [PATH], :wq; Ctrl-s saves; :compare reviews disk changes; :recreate restores a deleted file\n\
+             Quit: Q or :q closes, :qa exits; review unsaved work first. ZQ or :q! forces a close; :qa! forces exit\n\
              Buffers: [b/]b cycle, Ctrl-6 switches to this window’s alternate; Space bd or :bd closes the buffer\n\
              Tabs: :tabnew [FILE], gt/gT switch layouts, :tabclose closes the tab\n\
              Explorer: Space e opens or focuses the left split; Space E opens in this window\n\n\
@@ -197,6 +213,7 @@ async fn run() -> io::Result<()> {
     let mut theme_path = None;
     let mut path = None;
     let mut last_file = false;
+    let mut restore_project = false;
     let mut agent = false;
     let mut options = true;
     while let Some(arg) = args.next() {
@@ -214,6 +231,10 @@ async fn run() -> io::Result<()> {
             if std::mem::replace(&mut last_file, true) {
                 return Err(io::Error::other("expected at most one --last-file"));
             }
+        } else if options && arg == "--restore" {
+            if std::mem::replace(&mut restore_project, true) {
+                return Err(io::Error::other("expected at most one --restore"));
+            }
         } else if options && arg == "--agent" {
             if std::mem::replace(&mut agent, true) {
                 return Err(io::Error::other("expected at most one --agent"));
@@ -223,6 +244,11 @@ async fn run() -> io::Result<()> {
                 "expected at most one file or URL; see --help",
             ));
         }
+    }
+    if restore_project && (agent || last_file || path.is_some()) {
+        return Err(io::Error::other(
+            "--restore cannot be combined with a file, URL, --agent, or --last-file",
+        ));
     }
     if agent && (last_file || path.is_some()) {
         return Err(io::Error::other(
@@ -278,18 +304,33 @@ async fn run() -> io::Result<()> {
     })
     .await
     .map_err(io::Error::other)??;
-    let mut workspace = if let Some(url) = web_url {
-        Workspace::open_web(&url).await.map_err(|error| {
-            io::Error::new(error.kind(), format!("Cannot open document: {error}"))
-        })?
+    let (mut workspace, project_store) = if restore_project {
+        let launch = std::env::current_dir()?;
+        let state = startup_state
+            .clone()
+            .ok_or_else(|| io::Error::other("--restore requires a state directory"))?;
+        tokio::task::spawn_blocking(move || {
+            den::workspace::ProjectWorkspace::open(&launch, &state, positions)
+        })
+        .await
+        .map_err(io::Error::other)?
     } else {
-        Workspace::new(document)
+        let mut workspace = if let Some(url) = web_url {
+            Workspace::open_web(&url).await.map_err(|error| {
+                io::Error::new(error.kind(), format!("Cannot open document: {error}"))
+            })?
+        } else {
+            Workspace::new(document)
+        };
+        workspace.restore_file_positions(positions);
+        (workspace, None)
     };
-    workspace.restore_file_positions(positions);
+    workspace.set_scratch_history_dir(history_dir());
     let bookmark_dir = startup_state.as_ref().map(|dir| dir.join("bookmarks"));
     let jump_dir = startup_state.as_ref().map(|dir| dir.join("jumps"));
     let usage_dir = startup_state.as_ref().map(|dir| dir.join("usage"));
     let command_history_dir = startup_state.as_ref().map(|dir| dir.join("prompt"));
+    let coverage_dir = startup_state.as_ref().map(|dir| dir.join("exploration"));
 
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
@@ -303,18 +344,31 @@ async fn run() -> io::Result<()> {
     let picker_fence = Arc::new(AtomicUsize::new(0));
     let reader_fence = picker_fence.clone();
     let input_worker = thread::spawn(move || {
+        // A key can request a fence, and consuming that fence can start a
+        // handoff whose reply needs another. Don't sleep through either, but
+        // return to the idle interval quickly when nothing follows the key.
+        const HANDOFF_WINDOW: Duration = Duration::from_millis(32);
+        let mut responsive_until = Instant::now();
         while !worker_stop.load(Ordering::Relaxed) {
             let fence = reader_fence.load(Ordering::Relaxed);
-            let timeout = if fence == 0 { 50 } else { 12 };
+            let timeout = if fence != 0 {
+                12 // Preserve the quiet interval that drains the accepting burst.
+            } else if Instant::now() < responsive_until {
+                4
+            } else {
+                50
+            };
             let event = match terminal_ui::poll_event(&reader, Duration::from_millis(timeout)) {
                 Ok(false) => {
                     if fence != 0
                         && reader_fence
                             .compare_exchange(fence, 0, Ordering::Relaxed, Ordering::Relaxed)
                             .is_ok()
-                        && input_tx.blocking_send((fence, None)).is_err()
                     {
-                        break;
+                        if input_tx.blocking_send((fence, None)).is_err() {
+                            break;
+                        }
+                        responsive_until = Instant::now() + HANDOFF_WINDOW;
                     }
                     continue;
                 }
@@ -322,8 +376,15 @@ async fn run() -> io::Result<()> {
                 Err(error) => Err(error),
             };
             let failed = event.is_err();
+            let user_input = matches!(
+                event,
+                Ok(terminal_ui::TerminalEvent::Key(_) | terminal_ui::TerminalEvent::Paste(_))
+            );
             if input_tx.blocking_send((0, Some(event))).is_err() || failed {
                 break;
+            }
+            if user_input {
+                responsive_until = Instant::now() + HANDOFF_WINDOW;
             }
         }
     });
@@ -334,11 +395,14 @@ async fn run() -> io::Result<()> {
     let (pi_tx, mut pi_rx) = mpsc::channel(4);
     let mut pi = pi_runtime::PiRuntime::default();
     let mut diff_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut coverage_task: Option<tokio::task::JoinHandle<den::workspace::CoverageScanReply>> =
+        None;
     let (format_tx, mut format_rx) = mpsc::channel(1);
     let mut ruff_target = None;
     let mut ruff_task: Option<tokio::task::JoinHandle<den::workspace::RuffResult>> = None;
     let mut spell = spell_runtime::SpellRuntime::new(state_dir().map(|dir| dir.join("spell")));
     let (refactor_check_tx, mut refactor_check_rx) = mpsc::channel(1);
+    let (rename_tx, mut rename_rx) = mpsc::channel(1);
     let (git_refresh_tx, mut git_refresh_rx) = mpsc::channel(1);
     let (git_stage_tx, mut git_stage_rx) = mpsc::channel(1);
     let (branch_tx, mut branch_rx) = mpsc::channel(1);
@@ -352,7 +416,7 @@ async fn run() -> io::Result<()> {
     let mut guarded_diff_reply = None;
     let mut deferred_choice = None;
     let mut draining_input = false;
-    let mut rejected_navigation = None;
+    let mut rejection_message = None;
     // One completion per saving document; apply close intents only after
     // previously queued keys have reached the window that received them.
     let mut queued_close_saves = Vec::new();
@@ -368,10 +432,11 @@ async fn run() -> io::Result<()> {
     let (clipboard_tx, mut clipboard_rx) = mpsc::channel(1);
     let (health_tx, mut health_rx) = mpsc::channel(1);
     let mut health_running = false;
-    let mut queued_health = None;
+    let mut queued_health: Option<(u64, Option<String>)> = None;
     let (search_tx, mut search_rx) = mpsc::channel(1);
     let mut search_worker = Some(SearchWorker::default());
-    let mut queued_search = None;
+    let mut queued_search = VecDeque::<den::workspace::SearchRequest>::new();
+    let mut substitution_typeahead = VecDeque::new();
     let (picker_tx, mut picker_rx) = mpsc::channel(1);
     let (picker_preview_tx, mut picker_preview_rx) = mpsc::channel(1);
     let mut picker_preview_running = false;
@@ -383,6 +448,8 @@ async fn run() -> io::Result<()> {
     // An active Keymaps filter and its parked picker can each own work.
     let mut queued_pickers = Vec::<den::workspace::PickerRequest>::new();
     let mut lsp = LspRuntime::new();
+    let (markdown_tx, mut markdown_rx) = mpsc::channel(1);
+    let mut markdown_running = false;
     let (syntax_tx, mut syntax_rx) = mpsc::channel(1);
     let mut syntax = Syntax::default();
     let mut syntax_cancel = None;
@@ -401,8 +468,31 @@ async fn run() -> io::Result<()> {
     let result: io::Result<()> = async {
         loop {
             if picker_reply.as_ref().is_some_and(|reply| !workspace.guarded_open_reply(reply)) {
-                workspace.finish_open(picker_reply.take().unwrap());
+                workspace.track_coverage_jump(|workspace| workspace.finish_open(picker_reply.take().unwrap()));
             }
+            if let Some((document, request)) = workspace.next_close_save() {
+                let pane = workspace.active_pane();
+                let tx = save_tx.clone();
+                tokio::spawn(async move {
+                    let saved = tokio::task::spawn_blocking(move || request.write()).await
+                        .map_err(io::Error::other).and_then(|r| r);
+                    let _ = tx.send((document, pane, saved, false)).await;
+                });
+            }
+            if let Some(Effect::GitDiff(request)) = workspace.next_coverage_open() {
+                if let Some(previous) = diff_task.take() { previous.abort(); }
+                let tx = diff_tx.clone();
+                diff_task = Some(tokio::spawn(async move { let _ = tx.send(request.load(history_dir()).await).await; }));
+            }
+            let coverage_scan_deadline = if coverage_task.is_none() {
+                let (request, deadline) = workspace.next_coverage_scan(Instant::now());
+                if let Some(request) = request {
+                    coverage_task = Some(tokio::spawn(request.run()));
+                }
+                deadline
+            } else {
+                None
+            };
             if let Some(request) = workspace.next_git_diff_update() {
                 if let Some(previous) = diff_task.take() { previous.abort(); }
                 let tx = diff_tx.clone();
@@ -423,6 +513,16 @@ async fn run() -> io::Result<()> {
                 pi.request(request, &pi_tx, &mut workspace);
             }
             workspace.flush_pi_view();
+            let mut markdown_deadline = None;
+            if !markdown_running {
+                let (update, deadline) = workspace.next_markdown_update(Instant::now());
+                markdown_deadline = deadline;
+                if let Some(update) = update {
+                    let tx = markdown_tx.clone();
+                    markdown_running = true;
+                    tokio::task::spawn_blocking(move || { let _ = tx.blocking_send(update.run()); });
+                }
+            }
             let draw_deadline = session.draw(&mut workspace, &theme, &mut syntax, Some(progress))?;
             let coverage_deadline = match workspace.tick_coverage(Instant::now()) {
                 den::workspace::CoverageTick::Idle => None,
@@ -490,8 +590,9 @@ async fn run() -> io::Result<()> {
                 });
             }
             // One worker, with foreground requests taking priority over highlight refresh.
+            queued_search.retain(|request| !request.canceled());
             let (search_request, search_deadline) = if search_worker.is_some() {
-                if let Some(request) = queued_search.take() { (Some(request), None) }
+                if let Some(request) = queued_search.pop_front() { (Some(request), None) }
                 else { workspace.next_search_refresh(Instant::now()) }
             } else { (None, None) };
             if let Some(request) = search_request {
@@ -516,21 +617,22 @@ async fn run() -> io::Result<()> {
                 }
             }
             if !path_running && let Some(request) = queued_path.take()
-                && workspace.completion_pending(request.id())
+                .filter(|request| workspace.completion_pending(request.id()))
+                .or_else(|| workspace.next_prompt_path_completion())
             {
                 path_running = true;
                 let tx = path_tx.clone();
                 tokio::task::spawn_blocking(move || { let _ = tx.blocking_send(request.run()); });
             }
             lsp.schedule(&mut workspace, &mut syntax, Instant::now());
-            let redraw_deadline = session.toast_deadline().into_iter().chain(draw_deadline).chain(coverage_deadline).min();
+            let redraw_deadline = session.toast_deadline().into_iter().chain(draw_deadline).chain(coverage_deadline).chain(markdown_deadline).min();
             let spell_deadline = spell.deadline();
             let yank_deadline = workspace.yank_deadline();
-            if !health_running && let Some(id) = queued_health.take() {
+            if !health_running && let Some((id, tool)) = queued_health.take() {
                 health_running = true;
                 let tx = health_tx.clone();
                 tokio::task::spawn_blocking(move || {
-                    let _ = tx.blocking_send((id, tool_health::report()));
+                    let _ = tx.blocking_send((id, tool_health::report(tool.as_deref())));
                 });
             }
             if let Some(directory) = startup_state.take() {
@@ -539,10 +641,18 @@ async fn run() -> io::Result<()> {
                 restore_session_state(&mut workspace, directory).await?;
                 if !workspace.message.is_empty() { continue; }
             }
+            let waiting_for_substitution = workspace.substitution_submission_pending();
             tokio::select! {
                 _ = async { tokio::time::sleep_until(spell_deadline.unwrap().into()).await }, if spell_deadline.is_some() => {},
                 _ = async { tokio::time::sleep_until(yank_deadline.unwrap().into()).await }, if yank_deadline.is_some() => workspace.expire_yank(Instant::now()),
                 _ = async { tokio::time::sleep_until(redraw_deadline.unwrap().into()).await }, if redraw_deadline.is_some() => {},
+                _ = async { tokio::time::sleep_until(coverage_scan_deadline.unwrap().into()).await }, if coverage_scan_deadline.is_some() => {},
+                reply = async { coverage_task.as_mut().unwrap().await }, if coverage_task.is_some() => {
+                    coverage_task = None;
+                    if let Ok(reply) = reply {
+                        workspace.finish_coverage_scan(reply, Instant::now());
+                    }
+                },
 
                 _ = async { tokio::time::sleep_until(picker_deadline.unwrap().into()).await }, if picker_deadline.is_some() => {},
                 _ = async { tokio::time::sleep_until(search_deadline.unwrap().into()).await }, if search_deadline.is_some() => {},
@@ -562,7 +672,7 @@ async fn run() -> io::Result<()> {
                         picker_reply = Some(document);
                         expected_fence = fence_picker_handoff();
                     } else {
-                        workspace.finish_open(document);
+                        workspace.track_coverage_jump(|workspace| workspace.finish_open(document));
                     }
                 },
                 Some(reply) = explorer_rx.recv() => workspace.finish_explorer(reply),
@@ -581,7 +691,7 @@ async fn run() -> io::Result<()> {
                     }
                 },
                 event = lsp.receive() => {
-                    if let Some(request) = lsp.finish(event, &mut workspace, &mut syntax, Instant::now()) {
+                    if let Some(request) = workspace.track_coverage_jump(|workspace| lsp.finish(event, workspace, &mut syntax, Instant::now())) {
                         spawn_open(request, open_tx.clone());
                     }
                 }
@@ -593,7 +703,14 @@ async fn run() -> io::Result<()> {
                 }
                 Some((worker, response)) = search_rx.recv() => {
                     search_worker = Some(worker);
-                    workspace.finish_search(response);
+                    if let Some(request) = workspace.track_coverage_jump(|workspace| workspace.finish_search(response)) {
+                        workspace.cancel_search_refreshes();
+                        queued_search.push_back(request);
+                    }
+                }
+                Some(result) = markdown_rx.recv() => {
+                    markdown_running = false;
+                    workspace.finish_markdown_update(result);
                 }
                 Some(response) = syntax_rx.recv() => {
                     syntax_cancel = None;
@@ -606,7 +723,13 @@ async fn run() -> io::Result<()> {
                     git_running = false;
                     workspace.finish_git_refresh(response);
                 }
-                Some(result) = git_stage_rx.recv() => workspace.finish_git_stage(result),
+                Some(result) = git_stage_rx.recv() => {
+                    workspace.finish_git_stage(result);
+                    if workspace.reviewing_git_stage() {
+                        draining_input = true;
+                        expected_fence = fence_picker_handoff();
+                    }
+                },
                 Some(result) = branch_rx.recv() => workspace.finish_branch_switch(result),
                 Some(response) = git_read_rx.recv() => {
                     if let Some(Effect::Clipboard { copy: Some(text) }) = workspace.finish_git_read(response) {
@@ -620,6 +743,7 @@ async fn run() -> io::Result<()> {
                 }
                 response = spell.receive() => workspace.finish_spell(response),
                 Some(response) = refactor_check_rx.recv() => workspace.finish_refactor_check(response),
+                Some(result) = rename_rx.recv() => workspace.finish_rename_save(result),
                 Some(response) = path_rx.recv() => {
                     path_running = false;
                     let _ = workspace.finish_completion(response);
@@ -631,8 +755,12 @@ async fn run() -> io::Result<()> {
                 }
                 Some(response) = picker_rx.recv() => {
                     picker_running = false;
-                    if let Some(Effect::Picker(request)) = workspace.finish_picker(response) {
+                    if let Some(Effect::Picker(request)) = workspace.apply_picker_response(response) {
                         queued_pickers.push(request);
+                    } else if workspace.picker_acceptance_ready() {
+                        // Keep the picker in charge until already-buffered query
+                        // edits and cancellations have had a chance to arrive.
+                        expected_fence = fence_picker_handoff();
                     }
                 }
                 Some((id, observation)) = check_rx.recv() => {
@@ -654,18 +782,47 @@ async fn run() -> io::Result<()> {
                         });
                     }
                 }
-                event = input_rx.recv() => {
-                    let (fence, event) = event.ok_or_else(|| io::Error::other("terminal input stopped"))?;
-                    let event = if let Some(event) = event {
-                        let event = event?;
-                        let repeat = terminal_ui::is_key_repeat(&event);
-                        let event = terminal_ui::translate(event);
+                (deferred, event) = async {
+                    if !waiting_for_substitution && let Some(input) = substitution_typeahead.pop_front() {
+                        (Some(input), None)
+                    } else {
+                        (None, input_rx.recv().await)
+                    }
+                }, if !waiting_for_substitution || substitution_typeahead.len() < 64 => {
+                    // A worker reply may arrive between any two keys. Replay
+                    // held keys first, in order, through the ordinary router.
+                    let (event, fence, repeat) = if let Some(input) = deferred {
+                        (Some(FrontendEvent::Input(input)), None, false)
+                    } else {
+                        let (fence, event) = event.ok_or_else(|| io::Error::other("terminal input stopped"))?;
+                        if let Some(event) = event {
+                            let event = event?;
+                            let repeat = terminal_ui::is_key_repeat(&event);
+                            (terminal_ui::translate(event), None, repeat)
+                        } else {
+                            (None, Some(fence), false)
+                        }
+                    };
+                    let event = if fence.is_none() {
+                        if matches!(event, Some(FrontendEvent::FocusIn)) {
+                            workspace.refresh_git_diffs();
+                        }
                         if let Some(FrontendEvent::Input(input)) = &event {
-                            if repeat && workspace.confirming_buffer_close() && matches!(input, Input::Char('s' | 'd')) {
+                            let reviewing_explorer = workspace.reviewing_explorer();
+                            if repeat && (workspace.confirming_buffer_close() || workspace.reviewing_git_stage() || reviewing_explorer) && matches!(input, Input::Char('s' | 'd' | 'a') | Input::Enter) {
                                 continue;
                             }
                             let cancel = matches!(input, Input::Escape | Input::Control('c'));
+                            if waiting_for_substitution {
+                                if cancel {
+                                    substitution_typeahead.clear();
+                                } else {
+                                    substitution_typeahead.push_back(input.clone());
+                                    continue;
+                                }
+                            }
                             let cancel_keeps_owner_until_fence = workspace.confirming_buffer_close()
+                                || workspace.reviewing_git_stage() || reviewing_explorer
                                 || workspace.picker_opening() || workspace.command_opening()
                                 || workspace.diff_tree_loading();
                             let quickfix_cancel = cancel && workspace.quickfix_cancel_needs_fence();
@@ -678,15 +835,18 @@ async fn run() -> io::Result<()> {
                                 }
                                 continue;
                             }
+                            session.dismiss_toast();
                             if quickfix_cancel && !cancel_keeps_owner_until_fence {
                                 // Cancel a search while it still owns this key, before a
                                 // ready reply can move the caret. Drop the rest of the burst.
                                 draining_input = true;
                                 expected_fence = fence_picker_handoff();
                             } else if workspace.picker_accepts_synchronously(input)
+                                || workspace.reviewing_git_stage() && matches!(input, Input::Char('s'))
+                                || reviewing_explorer && matches!(input, Input::Enter)
                                 || cancel && cancel_keeps_owner_until_fence
                                 || workspace.confirming_buffer_close() && workspace.may_choose_close()
-                                    && matches!(input, Input::Char('s' | 'd'))
+                                    && matches!(input, Input::Char('s' | 'd' | 'a') | Input::Enter)
                             {
                                 deferred_choice = Some(input.clone());
                                 expected_fence = fence_picker_handoff();
@@ -694,10 +854,10 @@ async fn run() -> io::Result<()> {
                             }
                         }
                         event
-                    } else if expected_fence == fence {
+                    } else if fence == Some(expected_fence) {
                         draining_input = false;
                         workspace.set_close_warming_up(false);
-                        if let Some(message) = rejected_navigation.take() { workspace.message = message; }
+                        if let Some(message) = rejection_message.take() { workspace.message = message; }
                         let choice = deferred_choice.take();
                         // A Cancel preceding this marker wins over I/O replies
                         // still held at the fence, even if they arrived first.
@@ -713,12 +873,12 @@ async fn run() -> io::Result<()> {
                             workspace.finish_pane_save(document, pane, saved, quit_after);
                         }
                         if let Some(reply) = picker_reply.take() {
-                            workspace.finish_open(reply);
+                            workspace.track_coverage_jump(|workspace| workspace.finish_open(reply));
                         }
                         if let Some(reply) = guarded_diff_reply.take() {
-                            workspace.finish_git_diff(reply);
+                            workspace.finish_coverage_diff_jump(reply);
                         }
-                        choice.map(FrontendEvent::Input)
+                        choice.or_else(|| workspace.take_picker_acceptance()).map(FrontendEvent::Input)
                     } else {
                         None
                     };
@@ -726,14 +886,18 @@ async fn run() -> io::Result<()> {
                         lsp.input(Instant::now());
                         spell.input();
                         let confirming = workspace.confirming_buffer_close();
+                        let reviewing_explorer = workspace.reviewing_explorer();
                         let effect = workspace.handle(input);
-                        if !confirming && workspace.confirming_buffer_close() {
-                            workspace.set_close_warming_up(true);
+                        let opened_close = !confirming && workspace.confirming_buffer_close();
+                        if opened_close || !reviewing_explorer && workspace.reviewing_explorer() {
+                            if opened_close {
+                                workspace.set_close_warming_up(true);
+                            }
                             draining_input = true;
                             expected_fence = fence_picker_handoff();
                         }
-                        if workspace.take_rejected_navigation() {
-                            rejected_navigation = Some(std::mem::take(&mut workspace.message));
+                        if workspace.take_rejected_input() {
+                            rejection_message = Some(std::mem::take(&mut workspace.message));
                             draining_input = true;
                             expected_fence = fence_picker_handoff();
                         }
@@ -776,10 +940,10 @@ async fn run() -> io::Result<()> {
                                 tokio::spawn(async move { let _ = tx.send(request.run().await).await; });
                             }
                             Effect::Spell(request) => spell.request(request),
-                            Effect::ToolHealth(id) => queued_health = Some(id),
+                            Effect::ToolHealth { id, tool } => queued_health = Some((id, tool)),
                             Effect::Search(request) => {
                                 workspace.cancel_search_refreshes();
-                                queued_search = Some(request);
+                                queued_search.push_back(request);
                             }
                             Effect::GitRead(request) => {
                                 if let Some(task) = git_read_task.take() { task.abort(); }
@@ -826,6 +990,22 @@ async fn run() -> io::Result<()> {
                             Effect::ImageClipboard(png) => {
                                 workspace.finish_clipboard(session.copy_png_to_clipboard(&png).map(|()| None));
                             }
+                            Effect::SaveRename(request) => {
+                                let tx = rename_tx.clone();
+                                tokio::spawn(async move {
+                                    let result = tokio::task::spawn_blocking(move || request.write()).await
+                                        .map_err(io::Error::other).and_then(|r| r);
+                                    let _ = tx.send(result).await;
+                                });
+                            }
+                            Effect::ExportCopy { path, text } => {
+                                let tx = clipboard_tx.clone();
+                                tokio::spawn(async move {
+                                    let result = tokio::task::spawn_blocking(move || clipboard::export(&path, &text)).await
+                                        .map_err(io::Error::other).and_then(|r| r).map(|()| None);
+                                    let _ = tx.send(result).await;
+                                });
+                            }
                             Effect::Clipboard { copy: None } => {
                                 let tx = clipboard_tx.clone();
                                 tokio::spawn(async move { let _ = tx.send(clipboard::paste().await).await; });
@@ -838,6 +1018,9 @@ async fn run() -> io::Result<()> {
         Ok(())
     }.await;
     workspace.cancel_search();
+    if let Some(task) = coverage_task {
+        task.abort();
+    }
     if let Some(cancel) = syntax_cancel {
         cancel.store(1, Ordering::Relaxed);
     }
@@ -908,6 +1091,27 @@ async fn run() -> io::Result<()> {
         {
             eprintln!("den: cannot save command history: {error}");
         }
+    }
+    if let Some(dir) = coverage_dir {
+        let changes = workspace.take_coverage_changes();
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || coverage_store::merge(&dir, changes))
+                .await
+                .map_err(io::Error::other)
+                .and_then(|result| result)
+        {
+            eprintln!("den: cannot save explorations: {error}");
+        }
+    }
+    if result.is_ok()
+        && workspace.should_quit
+        && let Some(store) = project_store
+        && let Err(error) = tokio::task::spawn_blocking(move || store.save(&workspace))
+            .await
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+    {
+        eprintln!("den: cannot save workspace: {error}");
     }
     result.and(restore)
 }

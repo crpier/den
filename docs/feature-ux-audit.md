@@ -1,0 +1,132 @@
+# Where Den gets in the way
+
+Product review of the prototype at `0046cbd`. These were **proposals at the time of review**, not reports from user testing. The findings below describe the pre-change prototype; see the accepted direction and implementation notes below. I walked through the documented interactions and checked selected behavior against the editor and its tests. The [existing usability audit](usability-audit.md) asks whether individual interactions work reliably. This review asks whether a person would want to do all those steps in the first place.
+
+The reference user knows modal editing, works quickly, uses macros, and [moves between related repositories](context.md#neovim-workflow-evidence). Keep the short paths fast. Warn at a surprising consequence, not on every command.
+
+## Accepted direction and implementation notes
+
+The user approved a pass across all 41 findings. Keep these original examples as the rationale, not a second manual. The [decision record](design.md#feature-ux-pass) identifies superseded decisions; the [README](../README.md#available-now-modal-editing-panes-and-pickers) describes commands and limits. In particular:
+
+- **Protect work:** offer save, selective reconciliation and review before loss. Project visits are not pins. Keep staging disk-only, warning about narrower scope or unsaved work; never implicitly save to stage. Agent drafts stay in memory, with `Ctrl-y` to submit instead of `Ctrl-s`.
+- **Find and return:** include eligible open edits by default, not as an opt-in. Preserve independent edited search drafts and revisit more than one previous Quickfix list. Resume ordinary pickers by identity, not stale row numbers. Transient language-server and agent choices are excluded.
+- **Edit at speed:** restore `d;` and move diagnostics to `g;`. Recall a history of feedback, not just the last error. Keep Tab stable inside calls and show blocked states until dismissed.
+- **Workspace:** `Q` protects dirty text. The bottom shell toggles directly; inspection is separate. A failed shell keeps its output. Reopening layouts is explicit, never a way to restore unsaved prose or rerun commands.
+- **Read and collaborate:** use live Markdown rather than a saved-only snapshot. Preserve independent reading positions and unaffected exploration progress. Let users compose mid-turn without autosending; offer bounded quotes or references. Missing tools get a relevant health check and a fallback or retry instruction.
+
+See the [post-implementation walkthrough](#post-implementation-walkthrough) for observations from the running editor.
+
+## First: protect work and intent
+
+1. **A scratch buffer is a dead end.** Start `den`, type notes, save. “No file name.” Even the Save choice when closing can't finish the job. Let `Ctrl-s`, `:w`, and Save on close ask for a path, with completion and the destination directory visible. Also accept `:w PATH`. Keep the same buffer, undo, and views. Cancel or a failed write should return to the notes, not close them.
+2. **A disk conflict protects both copies but gives no way forward.** Edit a file while an agent changes it. Save is refused; `:e!` sacrifices your version. Offer **Compare / Save mine as… / Reload theirs**. Compare should put the disk copy beside the editable buffer and let you bring over individual changes. If the file vanished, offer **Recreate** instead. Never silently overwrite a newer version.
+3. **Returning to a file doesn't always return to its project.** Start in A, use `sp` to investigate B, then switch back to a buffer in A. Grep and project staging can still target B, while relative `:e` and `:term` still use the launch directory. Make `sp` a visit by default; reserve pinning for `:project PATH`. Show a pin whenever it overrides the active file, with `:project!` to clear it. Show the actual destination in path prompts and shell launchers. Don't silently change a running shell's directory.
+4. **“Stage all” needn't stage what you just reviewed.** The diff includes unsaved text, `g.` refuses it, but `Space ga` stages the entire checkout from disk, even outside a scoped subdirectory. When those scopes differ, show the repo, affected paths outside the scope and unsaved files before proceeding. Offer **Stage saved / Save affected and stage / Cancel**. Keep the unambiguous case one chord. Afterward, offer a staged view so disappearing changes can be verified.
+5. **A hidden edit can block quit without identifying itself.** “Hidden document has unsaved changes” sends you hunting and suggests `:qa!`. Show the actual names, including the tab and a first-line snippet for unnamed buffers. Let Enter visit one, save selected files, or cancel. For several changes, show the whole list before asking for decisions one at a time.
+6. **A clipboard cut can delete the only handy copy.** Den can send the text but can't tell whether the terminal accepted it. Explicit clipboard cuts also leave local registers alone. Keep a recoverable last cut separate from ordinary registers and offer a retry. Give clipboard copies the brief selection flash ordinary yanks get, meaning “sent”, not “confirmed”. For oversized copies offer a file export instead of a dead end.
+7. **A rename is one decision but many saves and undos.** After `grn`, a partially saved Rust rename can leave the project broken. Keep the affected files together in a review list with **Save rename** and **Undo rename**. Identify later edits and unrelated unsaved work before either action; never roll those back or publish them implicitly.
+8. **Save muscle memory can send an unfinished agent instruction.** `Ctrl-s` saves a file but sends Pi and Nest drafts. A hint helps only if you read it before pressing the key. Give sending a distinct shared chord, e.g. `Ctrl-Enter` where distinguishable plus a portable Normal-mode binding. Let `Ctrl-s` keep a private draft instead. This changes a familiar shortcut and introduces storage of potentially sensitive text: decide on persistence separately before adopting it.
+
+## Find something, act on it, come back
+
+| Friction | Proposed experience |
+| --- | --- |
+| **Fast picker input gets dropped.** Type a filename and immediately press Enter. Whether it opens depends on whether filtering finished. | Hold one acceptance for that exact query, show “Opening when ready”, cancel it on query change or Esc, and never open the previous result. Keep the protection against typing into a newly opened file. |
+| **Changing search mode can look like clearing the query.** You spot a pattern halfway through typing and switch to Regex; each mode has its own draft. | Seed an untouched mode from the current text. Once edited, preserve each draft independently. |
+| **Identical text produces different answers.** `/` Exact uses smart case, `s/` is case-sensitive, and `sl` uses smart-case regex. Typing after submitting `s/` filters old hits rather than searching again. | Label the active operation, e.g. `Find · literal · Aa`, `Grep · saved · Aa` or `Filter 38 hits`. Offer a case toggle and a direct way back to edit the submitted grep. Keep literal and live search distinct. |
+| **Unsaved work disappears from project search.** A new function is visible in the editor but absent from grep; an old hit may point to a different line. | Show `Saved files · 3 modified buffers` and offer to search with open edits included. For stale hits, verify the matched text before jumping. |
+| **`n` can mean a different query after switching windows.** Accepted `/` travels between documents; `*`, `#`, and Visual `//` set a repeat in their own view. | Use the last deliberate local search consistently across views, keeping project and picker filters separate. Show the repeated pattern briefly on crossing buffers. |
+| **Finding a typo doesn't lead to fixing all occurrences.** Repeating edits manually is especially awkward because search isn't recordable in macros. | Start file-local replacement from the accepted query or selection. Preview the count and changed text, support skip/replace/all, and undo the batch once. |
+| **Marks outlive what you can see.** Narrow a marked file list and Enter can open hidden rows; change live grep and marks vanish. Several marked hits in one file become one open. | Show the outcome beside the count: `7 marks · 3 hidden · Enter: 4 files · Ctrl-q: 7 locations`. Offer review/clear and a pin shortcut before a live query replaces marks. |
+| **A second Quickfix task evicts the first.** Pin diagnostics halfway through a grep investigation and the original list is gone. Coordinates can also drift. | Keep one previous list per tab, with a restore action and its position. Flag stale entries and offer to relocate by matching nearby text. |
+| **`sf` fails precisely when you don't know whether you're in Git.** | Outside a checkout, offer `sF` in place with the same query. Label the broader filesystem scope; don't silently search a much larger directory. |
+| **Closing a picker loses the trail.** Open a promising hit, inspect it, and discover you wanted the next one. Quickfix requires anticipating this. | Resume the last picker with query, selection and scroll intact. Revalidate changed results and restore by identity, not row number. |
+
+## Editing at speed
+
+| Friction | Proposed experience |
+| --- | --- |
+| **A highlighted command isn't what Enter runs.** Up/Down selects history or a completion, but Enter submits the draft. | After explicit navigation, preview that row in the input and make Enter submit exactly what's visible. Esc restores the draft. Never auto-select a destructive command. Add path completion to file arguments. |
+| **A macro can be doomed long before you stop recording.** One unsupported search invalidates the whole take. | Say `Recording a stopped: search not supported; previous a kept` at the offending action, not minutes later. Support accepted local searches first. |
+| **A rejected comment can swallow the next command.** After unsupported `gco`, Den discards input until Esc to protect against accidental commands. | Make that state unmistakable and persistent: `Can't comment here · Esc to resume`. Never interpret the intended comment as commands. |
+| **Tab has too many plausible outcomes.** A late completion can change “next argument” into “insert suggestion”. An unresolved import can be canceled by continuing to type. | In a call, prioritize argument movement unless a suggestion was explicitly selected. Expose the next Tab action by the caret. If an import is canceled, offer to finish it without retyping the name. |
+| **Undo history makes you choose by ID and parent.** Similar branches are hard to distinguish without visiting each. | Preview added/removed text while moving the highlight, with a short excerpt and saved marker. Enter visits; cancel leaves text and position alone. |
+| **`d;` breaks an otherwise composable editing rule.** Repeating a character find after delete requires knowing `d1;`. | Offer a diagnostic binding outside the operator grammar and restore `d;` if the familiar diagnostic shortcut is worth changing. Otherwise show `d1;` in the relevant keymap entry. |
+| **A failed command and a shortcut lesson compete for one temporary toast.** | Keep routine coaching brief. Let a user recall the last actionable error with its remedy without repeating the failed action. |
+| **Keymaps helps most when you already know `sk`.** It is itself modal and Enter does nothing. | Give the empty startup buffer one quiet `sk  Find a shortcut` hint. After a pause on a prefix show valid continuations. In Keymaps, Enter should show an example and return instructions, not execute an unfamiliar action. |
+
+## Managing the workspace
+
+| Friction | Proposed experience |
+| --- | --- |
+| **`Q` changes stakes with the layout.** It may hide a modified buffer in a split or force-close the final tab and discard work. | Keep instant close when nothing would be lost. Show the affected buffers if the last reachable copy would go away; leave explicit `:q!` and `:qa!` as deliberate force commands. |
+| **The top row is tab-local; Open buffers is broader.** A shared file can disappear from the row yet remain open elsewhere. | Show tab membership in Open buffers and distinguish “show here” from “take me to the existing window”. |
+| **Explorer can rename and Trash, but not create a sibling file.** Pending edits also prevent expanding another directory. | Add a new-file row relative to the selected directory. Keep pending operations in a visible plan while browsing; offer review or undo directly when navigation is blocked. |
+| **`Space e` stops meaning Explorer throughout a diff tab.** Even an ordinary split there gets Changes. | Keep the convenient Changes shortcut in a comparison, but offer a labeled switch between Changes and Explorer without leaving the tab or losing either position. |
+| **The diff list needs manual refresh after external changes.** `:e` can mean refresh the tree or reload the working file depending on focus. | Refresh the list on return from staging or a shell, preserve the current comparison, and offer a single labeled “Refresh changes” action from either side. Never reload edited text as part of it. |
+| **Shell toggle takes one press in and two out.** The first `Ctrl-/` returns to Normal, the second hides. | Add a direct hide-and-return binding for the bottom shell while preserving a way to enter Normal to copy output. Don't take over application keys in other terminal buffers. |
+| **A terminal can outlive its window, but its output disappears on shell exit.** `:bd` instead stops the job. | Mark hidden running jobs in Open buffers, distinguish Hide from Stop, and retain failed shell output with exit status and Restart. Let successful interactive exits stay quick. |
+| **Returning tomorrow restores a caret, not the investigation.** `--last-file` and `sp` don't recover the layout. | Offer opt-in reopen of a project's named files, splits and focus. Explicitly exclude unsaved text, live jobs and agent actions; show missing files rather than failing the whole restore. |
+
+## Reading, reviewing and working with agents
+
+| Friction | Proposed experience |
+| --- | --- |
+| **`Space m` can hide the paragraph just written.** The reader uses saved Markdown and has an independent position. | Offer a live preview of the current text, initially anchored to the same heading. Label saved snapshots and flag newer edits. Keep independent positions for deliberate side-by-side reading. |
+| **A web buffer has to be closed to see fresh content.** | Let `:e` refetch, retaining the old text and reading position if the request fails. Show when the snapshot was fetched. |
+| **`gF` accepts a file and line but ignores the column.** Pasted diagnostics land at column one even when the exact position is present. | Honor an explicit column for local diagnostic-style paths and show when it had to be clamped. |
+| **Exploration progress is fragile.** Editing or unloading a file invalidates its marks, and starting another set replaces the current one. | Preserve unaffected visits where lines still match, flag changed passages for rereading, and offer to resume the previous set. Never mark unseen text as read. |
+| **Pi requires an empty draft to close and can't accept a second prompt mid-turn.** Nest has different follow-up and steering choices. | Offer **Keep draft / Discard / Cancel** on close. While busy, show **Hold until idle** for Pi, with editable text and explicit send when ready. Label Nest's actual queue and steer behavior rather than implying identical support. |
+| **A large quoted selection can exhaust Pi's 8 KiB draft.** | Show remaining room near the limit. Before exceeding it, offer a smaller excerpt or a file-and-lines reference, warning if that reference would omit unsaved edits. |
+| **Restarting a task after a missing tool costs the original context.** A separate `:health` report is useful only if you know to look there. | Name the missing tool at the failed action, link to the relevant health entry, and offer Retry or a concrete fallback such as local word completion. |
+
+## How to judge the first pass
+
+Try three tasks without the README: save notes started from bare `den`; reconcile an agent's disk edit with an unsaved paragraph; investigate repo B, return to A, and stage only what was reviewed. A pass means no clipboard detour, no discarded text, no guessing which checkout is active, and no extra confirmation on an ordinary unambiguous save or stage.
+
+## Post-implementation walkthrough
+
+This was an agent-driven Linux evaluation, not a study with human participants. We exercised the editor in controlling PTYs, then used real Ghostty at 64×14 cells (13 pt JetBrainsMono NF, private 680×360 Weston output) to check how related actions fit together. We tested on disposable files and repositories rather than risking a real checkout. Numbers below count the original findings in order across the tables.
+
+The `Space r` examples below record the earlier build. The user subsequently chose [Vim-style substitution](design.md#decision-record) instead of a separate shortcut.
+
+### Where workflows broke down
+
+- **Fast replacement:** with three `TODO` hits, sending `Space r` and `plum` followed by Enter in one burst lost input in 10 of 10 attempts. Two previews even showed an empty replacement. Sending the same characters one at a time worked. The prompt now takes input before the match count comes back. With no prior search, refusing `Space r` used to let a same-burst `dd` delete a line; it now leaves the line intact and displays the reason. All 10 repeats in Ghostty showed `plum`; `a` replaced all three and one `u` restored them.
+- **Replacement context:** the first Ghostty recording showed `TODO` in the preview but the box hid the rest of the line, making it hard to decide whether to skip. The box now avoids the entire active row when possible. A second 64-frame clip at 8 Hz showed `/TODO`, `Space r` → `DONE`, then `y`, `n`, `a` changing the first and third matches only, and `u` undoing both.
+- **Discovery:** following the startup hint and searching Keymaps for `save` put `:pi` first because it mentioned a *saved session*. Action prefixes now outrank incidental mentions, with exact bindings first. Enter shows an example without running it.
+- **Narrow displays:** a pin outside the file's directory could be clipped to `…rk/manual]` with no indication of what it meant. A staging confirmation could cover the very index diff it suggested opening. Shortening the two paths separately and dismissing transient notices on the next input kept both the override and diff visible in the same terminal.
+- **Mixed close:** after hiding an Explorer with a pending creation, `:qa` → Save all wrote the ordinary document and asked for a filename for the Explorer. Repeating this now opens the plan and explains how to retry the close. No file was created until Enter; the earlier file save was not rolled back.
+
+### Workflows exercised
+
+| Findings | What we observed |
+| --- | --- |
+| 1–2, 5, 27 · Save and exit | Started with empty Den, named notes via `Ctrl-s`, then hid another edit and visited it from `Q`. Reusing an open destination refused the write without closing either buffer. Save all no longer waits for redraws between writes. A failed save visits its buffer so recovery acts on the right document. After an external edit, the failed save suggested `:compare`, export, and reload. |
+| 3–4 · Project and index | Visited B from A with `sp`, grepped B and returned to A. Fixed rendered Markdown using the launch checkout and `Space e` reusing the wrong tree. Pinned a subdirectory and staged from outside it. Review named the checkout, excluded unsaved edits, and labeled outside paths. A foreign pin now triggers review too, and an unreadable 17×4 window cannot approve. Cancel left both indexes alone; staging saved changes and opening `:gitdiffall --staged` showed disk content without the unsaved suffix. |
+| 6–7 · Recover and refactor | Retried an explicit cut, verified identical bytes on the terminal connection and restored the line via `:putcut` without losing the ordinary yank. This does not prove OS clipboard acceptance. Exported a refused 65,537-byte selection byte-for-byte. A two-buffer rename through a fixture language server protected prior edits, rejected later edits and a changed disk baseline, and supported save and group undo. Review now selects the blocking file and keeps controls visible at 48×12. |
+| 8, 39–40 · Agent prompts | With local Pi RPC and Nest socket fixtures, `Ctrl-s` made zero submissions. A mid-turn Pi draft stayed unsent after settlement, and returning to a Nest conversation restored its text. A rejected request was recoverable. At 30×15 a long quote formerly showed only Cancel/Resize; the compact chooser exposed excerpt, reference and unsaved-edit warning. Choosing a reference did not send. |
+| 9–13, 17 · Find in context | Held Git discovery while accepting, changing, or canceling the query. A same-burst `ddQ` could not reach the destination. Outside Git, `Ctrl-f` kept the query. Search modes seeded new drafts and retained deliberate edits. Case toggling changed two grep hits to three. Disk-only refused a stale hit; switching back found the hidden edit. `n` followed the last deliberate local search across splits, not grep or a canceled search. |
+| 14–16, 18 · Follow an investigation | Filtered a marked grep row out of sight, marked another in the same file, and pinned both locations. `sr` recovered the filter and both marks. Fixed editing a resumed grep in the wrong checkout; cancel restored the prior filter. At 38×9, open and pin counts and the way back from mark review remained visible. Inserting a line before a pinned hit stopped the first jump; repeating relocated it. Pinning a second list and using `:qolder` restored the original position. |
+| 19, 28 · Commands and windows | Beside a split, completed a path with spaces and Unicode. Esc restored the draft and Enter ran the visible history preview. In Open buffers, `Ctrl-o` kept the existing window's caret; Enter showed a hidden buffer in the current tab and updated its membership. |
+| 20, 23, 25–26 · Edit and recover | Recorded a search and change, replayed twice, undid the last change and created a sibling branch. Found `:history` via Keymaps after guessing the wrong command; moving the highlight showed the two different replacements. `:messages` recovered earlier failures after more commands. |
+| 21–22, 24 · Editing under pressure | At 32×8, rejected `gco` held the guard across `Q:q!` until Esc. A late suggestion did not steal Tab from the next argument. Opening documentation no longer cancels a pending import. Typing canceled the pending reply; Backspace then Tab recovered. `f:d;` deleted through the next colon, and `g;` opened diagnostics without moving. |
+| 30–31 · Comparison | Switched between Changes and Explorer and recovered both selections. An external edit followed by `:gitdiffrefresh` preserved the dirty comparison. After staging from the bottom shell, hiding it automatically removed the staged entry. |
+| 29, 32–34 · Layout and jobs | Created a filename containing spaces in a selected folder and found its unsaved text via project search. A shell exiting with code 42 retained output across hide/show; `:restart` returned to input. After removal of one split's file, `--restore` named it as missing, kept the other file and restored focus to the second tab. |
+| 35–38 · Read and return | Rendered an unsaved heading and edited the source alongside the reader. A render over the size limit kept the previous preview. A loopback HTTP 503 kept text, fetch time and position; retry refreshed. `gF` handled tabs, wide text, and out-of-range columns; malformed negative columns now refuse the jump. After editing a visited line, switching back to the previous exploration set kept 9 of 10 visits. |
+| 41 · Missing tools | At 32×8 with `rg` missing, the error and health report used to clip the remedy. Followed `sF` → `:health rg` → local search. Missing `ty` and Ruff identified their health checks; local word completion still worked. |
+
+### Timing checks
+
+On one machine, seven alternating runs per release build used fresh 150×30 PTYs, a 1,000-file checkout and warm filesystem caches. We measured output bytes, not screen presentation. For file opening we sent Enter on seeing the filtered filename, then required both editor status and destination text within one second, without retrying.
+
+- Comparing the first UX implementation with the audited build, median time from typing the filename to opening it fell from 125 ms to 19 ms, with 7/7 opens each. The input reader briefly polls more often after activity so it notices a pending handoff sooner; it retains the 12 ms burst drain and 50 ms idle poll.
+- In a separate comparison against `0046cbd`, the old picker missed 4/7 immediate accepts and the audited one missed none. Median startup was 3.1 vs 3.4 ms, Insert echo 0.15 vs 0.10 ms, and listing files 18.8 vs 18.9 ms. These small differences do not establish a general speedup or regression.
+- Searching did cost more with unsaved edits. Median time to the first unique grep result was 15 vs 17 ms with clean files and 15 vs 27 ms with one dirty file. The old build searched disk only. The new one also checks eligible paths and searches modified text; `Ctrl-d` opts out.
+
+### Remaining trade-offs
+
+- At 30 columns, long Pi model names can crowd out the idle/busy hint. At 36×8, a replacement can lose its count. A refusal should still be legible; resize to see more context.
+- Exiting a successful bottom shell restores the previous buffer **in the same split**. Repeating open → exit twice in a small terminal left three views of the same file. This follows the [layout decision](design.md#decision-record); `Ctrl-/` hides the dedicated split instead. Automatically removing only an auto-created shell split on success is an **open proposal**, not a change to ordinary terminal windows.
+- Disk comparison is by contiguous change, not a three-way merge. Changes on adjacent lines can require a single choice. Export with `:w PATH` before reconciling if both sides of one block matter.
+- Live Markdown keeps the reader's own logical row, not a semantic anchor: inserting paragraphs above it can move the text under the caret. Initial alignment and independent scrolling work without writing the source.

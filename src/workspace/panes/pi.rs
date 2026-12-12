@@ -4,7 +4,6 @@ use crate::{
     editing::{
         Command, Input, Mode, Placement,
         panes::{Axis, PiCommand},
-        selection::SelectionKind,
     },
     workspace::{
         DocumentId, DocumentView, Effect, Workspace,
@@ -12,7 +11,36 @@ use crate::{
     },
 };
 
-use super::{MarkdownPosition, Position, position_after_render};
+use super::{
+    MarkdownPosition, Position,
+    agent_draft::{AgentChoice, Destination},
+    position_after_render,
+};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+const MAX_HELD_DRAFTS: usize = 64;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum DraftKey {
+    New(PathBuf),
+    File(PathBuf),
+    Id(PathBuf, String),
+}
+
+impl DraftKey {
+    fn requested(directory: &Path, session: Option<&str>) -> Self {
+        match session {
+            None => Self::New(directory.to_owned()),
+            Some(name) if name.contains('/') || name.ends_with(".jsonl") => {
+                Self::File(directory.join(name))
+            }
+            Some(id) => Self::Id(directory.to_owned(), id.to_owned()),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(in crate::workspace) struct Pi {
@@ -23,6 +51,11 @@ pub(in crate::workspace) struct Pi {
     reset_transcript: bool,
     draft: Option<DocumentId>,
     parked_draft: String,
+    draft_key: Option<DraftKey>,
+    held: BTreeMap<DraftKey, String>,
+    switch_draft: Option<String>,
+    session_file: Option<PathBuf>,
+    submitted: bool,
     submission: Option<Submission>,
     quit: Option<Quit>,
     models_pending: bool,
@@ -111,14 +144,14 @@ impl Workspace {
             }
             PiCommand::Close if self.pi.state == State::Idle && self.pi.submission.is_none() => {
                 if self.has_pi_draft() {
-                    self.message = "Send or clear the Pi draft before closing the session".into();
+                    self.agent_choice = Some(AgentChoice::ClosePi);
                     return None;
                 }
                 self.pi.state = State::Closing;
                 PiRequest::Close
             }
             PiCommand::Close if self.pi.state == State::Disconnected => {
-                self.message = "No Pi session is attached; Ctrl-s will not send".into();
+                self.message = "No Pi session is attached".into();
                 return None;
             }
             PiCommand::Close => {
@@ -175,19 +208,15 @@ impl Workspace {
             self.message = "Wait for Pi to settle before switching sessions".into();
             return None;
         }
-        if self.has_pi_draft() {
-            self.message = if attached {
-                "Send or clear the Pi draft before switching sessions"
-            } else {
-                "Clear or copy the detached Pi draft before starting another session"
-            }
-            .into();
+        if self.has_pi_draft() && self.pi.held.len() >= MAX_HELD_DRAFTS {
+            self.message = "Pi draft storage full; clear or send the current draft first".into();
             return None;
         }
         let directory = self.pi_directory()?;
         match (attached, session) {
             (true, Some(session)) => {
                 self.focus_pi_draft();
+                self.pi.switch_draft = Some(self.pi_draft_text());
                 self.pi.state = State::Switching;
                 self.message = "Switching Pi sessions…".into();
                 Some(Effect::Pi(PiRequest::Switch(PiResume {
@@ -220,10 +249,18 @@ impl Workspace {
         }
         self.pi.generation = self.pi.generation.wrapping_add(1);
         self.pi.state = State::Starting;
-        if let Some(id) = self.pi.draft {
-            // Even an empty draft can undo back into the previous session's text.
-            self.update_pi_buffer(id, Document::from_pi_draft(""), true);
+        if let Some(key) = self.pi.draft_key.take()
+            && self.has_pi_draft()
+        {
+            self.pi.held.insert(key, self.pi_draft_text());
         }
+        let key = DraftKey::requested(&directory, session.as_deref());
+        let draft = self.pi.held.remove(&key).unwrap_or_default();
+        self.pi.draft_key = Some(key);
+        self.pi.session_file = None;
+        self.pi.submitted = false;
+        // Never allow undo to cross a conversation boundary.
+        self.replace_pi_draft(draft);
         if focus {
             self.focus_pi_draft();
         }
@@ -325,7 +362,53 @@ impl Workspace {
         id
     }
 
-    pub(super) fn has_pi_draft(&self) -> bool {
+    pub(super) fn close_pi_draft(&mut self, discard: bool) -> Option<Effect> {
+        if self.pi.state != State::Idle || self.pi.submission.is_some() {
+            self.message = "Pi is no longer idle; draft kept".into();
+            return None;
+        }
+        if discard {
+            self.replace_pi_draft(String::new());
+        }
+        self.pi.state = State::Closing;
+        Some(Effect::Pi(PiRequest::Close))
+    }
+
+    fn replace_pi_draft(&mut self, text: String) {
+        if let Some(id) = self.pi.draft {
+            self.update_pi_buffer(id, Document::from_pi_draft(&text), true);
+        } else {
+            self.pi.parked_draft = text;
+        }
+    }
+
+    // Pi resolves IDs (including prefixes) to native paths. A fresh chat has
+    // no resumable file until a prompt has been accepted.
+    fn identify_pi_draft(&mut self, path: PathBuf) {
+        self.pi.session_file = Some(path.clone());
+        let key = DraftKey::File(path);
+        if (!self.pi.submitted && matches!(self.pi.draft_key, Some(DraftKey::New(_))))
+            || self.pi.draft_key.as_ref() == Some(&key)
+        {
+            return;
+        }
+        if self.pi.held.contains_key(&key) && self.has_pi_draft() {
+            self.message =
+                "Pi draft already edited; resume by file path to recover the other draft".into();
+            return;
+        }
+        if let Some(text) = self.pi.held.remove(&key) {
+            self.replace_pi_draft(text);
+            self.message = "Restored Pi draft from memory".into();
+        }
+        self.pi.draft_key = Some(key);
+    }
+
+    pub(super) fn has_unsent_pi_drafts(&self) -> bool {
+        self.has_pi_draft() || !self.pi.held.is_empty()
+    }
+
+    fn has_pi_draft(&self) -> bool {
         self.pi
             .draft
             .and_then(|id| self.document_by_id(id))
@@ -362,7 +445,7 @@ impl Workspace {
             return None;
         }
         match input {
-            Input::Control('s') => Some(self.send_pi_prompt()),
+            Input::Control('y' | '\r') => Some(self.send_pi_prompt()),
             Input::Control('c') => {
                 self.modal.cancel_pending();
                 if self.modal.mode() != Mode::Normal {
@@ -383,7 +466,7 @@ impl Workspace {
             return None;
         }
         if self.pi.state != State::Idle || self.pi.submission.is_some() {
-            self.message = "Pi is still working; the draft was kept".into();
+            self.message = "Hold until idle: the draft was kept; press Ctrl-y when ready".into();
             return None;
         }
         self.cancel_search();
@@ -415,29 +498,22 @@ impl Workspace {
             self.message = "Open :pi and select text outside its draft".into();
             return;
         }
-        let Some(selection) = self.view.selection else {
-            return;
-        };
-        if selection.kind == SelectionKind::Blockwise {
-            self.message = "Use characterwise or linewise selection for a Pi annotation".into();
+        self.quote_selection(Destination::Pi, self.pi_draft_text().len());
+    }
+
+    pub(super) fn append_pi_annotation(&mut self, quote: &str) {
+        if matches!(
+            self.pi.state,
+            State::Disconnected | State::Closing | State::Switching
+        ) {
+            self.message = "Pi session changed; annotation canceled".into();
             return;
         }
-        let range = selection.range(&self.document, self.view.cursor);
-        if range.is_empty() || range.len() >= pi::MAX_DRAFT_BYTES {
-            self.message = "Select nonempty text that fits the Pi draft".into();
-            return;
-        }
-        let line = self.document.line_of(range.start) + 1;
-        let source = self
-            .document
-            .local_source_path()
-            .map_or_else(|| "Selected text".into(), |path| path.display().to_string());
-        let text = self.document.slice(range);
         let mut draft = self.pi_draft_text();
         if !draft.is_empty() {
             draft.push_str("\n\n");
         }
-        draft.push_str(&annotation(&source, line, &text));
+        draft.push_str(quote);
         if draft.len() > pi::MAX_DRAFT_BYTES {
             self.message = "Annotation does not fit the Pi draft".into();
             return;
@@ -464,6 +540,7 @@ impl Workspace {
             }
             PiEvent::Ready | PiEvent::Busy => {}
             PiEvent::Model(model) => self.pi.model = model,
+            PiEvent::SessionFile(path) => self.identify_pi_draft(path),
             PiEvent::SessionInfo { name, thinking } => {
                 self.pi.session_name = name;
                 self.pi.thinking = thinking;
@@ -473,17 +550,23 @@ impl Workspace {
                 self.pi.models_pending = false;
                 self.finish_pi_models_picker(update.generation, result);
             }
-            PiEvent::Accepted => match self.pi.submission.take() {
-                Some(Submission::Parked) => self.pi.parked_draft.clear(),
-                Some(Submission::Buffer(id, revision))
-                    if self
-                        .document_by_id(id)
-                        .is_some_and(|doc| doc.revision() == revision) =>
-                {
-                    self.update_pi_buffer(id, Document::from_pi_draft(""), true);
+            PiEvent::Accepted => {
+                self.pi.submitted = true;
+                if let Some(path) = self.pi.session_file.take() {
+                    self.identify_pi_draft(path);
                 }
-                _ => {}
-            },
+                match self.pi.submission.take() {
+                    Some(Submission::Parked) => self.pi.parked_draft.clear(),
+                    Some(Submission::Buffer(id, revision))
+                        if self
+                            .document_by_id(id)
+                            .is_some_and(|doc| doc.revision() == revision) =>
+                    {
+                        self.update_pi_buffer(id, Document::from_pi_draft(""), true);
+                    }
+                    _ => {}
+                }
+            }
             PiEvent::Rejected(error) => {
                 self.pi.submission = None;
                 self.message = format!("Pi rejected the prompt: {error}. Draft kept.");
@@ -496,6 +579,7 @@ impl Workspace {
                     }
                     pi::PiAction::Close | pi::PiAction::Switch(_) | pi::PiAction::Quit => {
                         self.pi.state = State::Idle;
+                        self.pi.switch_draft = None;
                         self.pi.quit = None;
                     }
                     pi::PiAction::ListModels => {
@@ -519,13 +603,15 @@ impl Workspace {
             }
             PiEvent::Notice(message) => self.message = message,
             PiEvent::SwitchRefused { reason, busy } => {
+                self.pi.switch_draft = None;
                 self.pi.state = if busy { State::Running } else { State::Idle };
                 self.message = reason;
             }
             PiEvent::SwitchClosed(target) => {
+                let original = self.pi.switch_draft.take();
                 self.disconnect_pi();
                 // The user can keep editing while the old process runs shutdown hooks.
-                if self.has_pi_draft() {
+                if original != Some(self.pi_draft_text()) {
                     self.message = "Pi switch canceled: the original session closed and your new draft was kept".into();
                 } else {
                     return self.start_pi(target.directory, Some(target.session), false);
@@ -546,6 +632,7 @@ impl Workspace {
 
     fn disconnect_pi(&mut self) {
         self.pi.state = State::Disconnected;
+        self.pi.switch_draft = None;
         self.pi.model = None;
         self.pi.session_name = None;
         self.pi.thinking = None;
@@ -764,6 +851,15 @@ impl Workspace {
         self.pi.thinking.as_deref()
     }
 
+    pub(crate) fn pi_draft_hint(&self) -> &'static str {
+        match self.pi.state {
+            State::Running | State::Starting => "Hold until idle",
+            State::Idle if self.pi.submission.is_none() => "Ctrl-y sends",
+            State::Disconnected => "Disconnected",
+            _ => "Draft held",
+        }
+    }
+
     pub(super) fn pi_running(&self) -> bool {
         matches!(
             self.pi.state,
@@ -833,23 +929,6 @@ fn position_after_pi_fold(position: Position, old: &Document, next: &Document) -
     anchor.cursor = super::normal_offset(next, remap(anchor.cursor).unwrap_or(fallback.cursor));
     anchor.top = remap(anchor.top).unwrap_or_else(|| next.line_start(fallback.top_line));
     anchor.restore(next)
-}
-
-fn annotation(source: &str, line: usize, text: &str) -> String {
-    let source: String = source
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect();
-    let fenced = "~".repeat(
-        text.split(|ch| ch != '~')
-            .map(str::len)
-            .max()
-            .unwrap_or_default()
-            .saturating_add(1)
-            .max(3),
-    );
-    let newline = if text.ends_with('\n') { "" } else { "\n" };
-    format!("Annotation from {source}:{line}:\n\n{fenced}\n{text}{newline}{fenced}\n")
 }
 
 #[cfg(test)]

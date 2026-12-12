@@ -1,7 +1,7 @@
 use crate::document::is_web_url;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Axis {
     Rows,
     Columns,
@@ -26,6 +26,7 @@ pub enum DiffColumns {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GitDiffOptions {
     pub all: bool,
+    pub staged: bool,
     pub here: bool,
     pub tree: bool,
     pub columns: DiffColumns,
@@ -35,6 +36,7 @@ impl GitDiffOptions {
     pub(super) fn new(all: bool) -> Self {
         Self {
             all,
+            staged: false,
             here: false,
             tree: all,
             columns: DiffColumns::Auto,
@@ -47,6 +49,7 @@ impl GitDiffOptions {
         for flag in flags.split_whitespace() {
             match flag {
                 "--here" => options.here = true,
+                "--staged" if all => options.staged = true,
                 "--tree" | "--no-tree" if tree.is_none() => tree = Some(flag == "--tree"),
                 "--unified" | "--side-by-side" if options.columns == DiffColumns::Auto => {
                     options.columns = if flag == "--unified" {
@@ -68,6 +71,9 @@ impl GitDiffOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneCommand {
+    Write(PathBuf),
+    CompareDisk,
+    Recreate,
     RejectedCount,
     Split(Axis),
     Open {
@@ -94,6 +100,10 @@ pub enum PaneCommand {
     },
     AlternateDocument,
     ToggleRenderedMarkdown,
+    SwapQuickfix,
+    CycleQuickfix {
+        newer: bool,
+    },
     Coverage(crate::workspace::CoverageCommand),
     Nest(NestCommand),
     Pi(PiCommand),
@@ -184,6 +194,9 @@ impl PaneCommand {
             .unwrap_or((prompt, ""));
         let arg = arg.trim();
         let axis = match name {
+            "w" | "write" if !arg.is_empty() => return Some(Self::Write(arg.into())),
+            "compare" if arg.is_empty() => return Some(Self::CompareDisk),
+            "recreate" if arg.is_empty() => return Some(Self::Recreate),
             "sp" | "split" | "new" => Some(Axis::Rows),
             "vs" | "vsplit" | "vnew" => Some(Axis::Columns),
             "e" | "edit" if !arg.is_empty() => None,
@@ -204,13 +217,25 @@ impl PaneCommand {
             }
             "tabclose" if arg.is_empty() => return Some(Self::CloseTab),
             "render" if arg.is_empty() => return Some(Self::ToggleRenderedMarkdown),
+            "qswap" if arg.is_empty() => return Some(Self::SwapQuickfix),
+            "qolder" | "qnewer" if arg.is_empty() => {
+                return Some(Self::CycleQuickfix {
+                    newer: name == "qnewer",
+                });
+            }
             "coverage" => {
                 use crate::workspace::CoverageCommand;
                 return Some(Self::Coverage(match arg {
                     "" => CoverageCommand::File,
                     "quickfix" => CoverageCommand::Quickfix,
+                    "previous" => CoverageCommand::Previous,
                     "status" => CoverageCommand::Status,
                     "stop" => CoverageCommand::Stop,
+                    "menu" => CoverageCommand::Menu,
+                    "files" => CoverageCommand::Files,
+                    "exclude" => CoverageCommand::Exclude,
+                    "pause" => CoverageCommand::Pause,
+                    "refresh" => CoverageCommand::Refresh,
                     _ => return None,
                 }));
             }

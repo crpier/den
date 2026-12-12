@@ -58,13 +58,13 @@ impl Workspace {
             Ok(reference) => reference,
             Err(error) => return self.reject_file_reference(error),
         };
-        self.open_reference(reference.name, reference.line, with_line, false)
+        self.open_reference(reference.name, reference.position, with_line, false)
     }
 
     fn open_reference(
         &mut self,
         name: String,
-        line: Option<usize>,
+        position: Option<(usize, usize)>,
         with_line: bool,
         markdown_link: bool,
     ) -> Option<Effect> {
@@ -72,12 +72,9 @@ impl Workspace {
             return self.reject_file_reference("Invalid file reference");
         }
         let reader = self.document.rendered_markdown();
-        let web_base = match reader.map(|rendered| &rendered.source) {
-            Some(Source::Web(url)) => Some(url),
-            _ => self.document.web_url(),
-        };
+        let web_base = self.document.web_snapshot_url();
         let mut intent = OpenIntent::FileReference {
-            line,
+            position,
             render: reader.is_some(),
             origin: self.lookup_origin(),
         };
@@ -93,10 +90,10 @@ impl Workspace {
             };
             if with_line && let Some(number) = url.fragment().and_then(|f| f.strip_prefix('L')) {
                 let number = number.split_once("-L").map_or(number, |(first, _)| first);
-                match parse_line(number) {
-                    Ok(Some(target)) => {
-                        if let OpenIntent::FileReference { line, .. } = &mut intent {
-                            *line = Some(target);
+                match parse_coordinate(number, "Invalid file reference line number") {
+                    Ok(Some((target, _))) => {
+                        if let OpenIntent::FileReference { position, .. } = &mut intent {
+                            *position = Some((target, 0));
                         }
                     }
                     Ok(None) => {}
@@ -148,6 +145,25 @@ impl Workspace {
     }
 }
 
+pub(super) fn reference_offset(document: &super::Document, line: usize, column: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let line = line.min(document.line_count() - 1);
+    let start = document.line_start(line);
+    if column == 0 {
+        return start;
+    }
+    let text = document.line(line);
+    let mut cell = 0;
+    for (byte, grapheme) in text.grapheme_indices(true) {
+        cell += crate::editing::columns::cell_width(grapheme, cell);
+        if cell > column {
+            return start + byte;
+        }
+    }
+    super::normal_offset(document, document.line_end(line))
+}
+
 fn local_markdown_target(base: &Path, target: &str) -> Option<PathBuf> {
     if target.is_empty()
         || target.starts_with(['#', '?'])
@@ -196,7 +212,7 @@ fn raw_github_url(url: Url) -> Url {
 
 struct Reference {
     name: String,
-    line: Option<usize>, // zero-based, matching other deliberate jumps
+    position: Option<(usize, usize)>, // zero-based line and display column
 }
 
 fn path_char(c: char) -> bool {
@@ -258,7 +274,7 @@ fn parse_reference(token: &str, after: &str, with_line: bool) -> Result<Referenc
         }
         return Ok(Reference {
             name: name.into(),
-            line: None,
+            position: None,
         });
     }
     let (path, suffix) = match token.split_once(':') {
@@ -276,7 +292,7 @@ fn parse_reference(token: &str, after: &str, with_line: bool) -> Result<Referenc
     {
         return Err("Expected a local filename");
     }
-    let line = if with_line {
+    let position = if with_line {
         let after = after.trim_start();
         let number = match suffix {
             Some("") => after,
@@ -287,27 +303,42 @@ fn parse_reference(token: &str, after: &str, with_line: bool) -> Result<Referenc
                 .unwrap_or(after)
                 .trim_start(),
         };
-        parse_line(number)?
+        match parse_coordinate(number, "Invalid file reference line number")? {
+            Some((line, rest)) => {
+                let column = match rest.strip_prefix(':') {
+                    // A trailing colon can introduce diagnostic prose, not a column.
+                    Some(text) if !text.is_empty() && !text.starts_with(char::is_whitespace) => {
+                        const INVALID: &str = "Invalid file reference column";
+                        parse_coordinate(text, INVALID)?.ok_or(INVALID)?.0
+                    }
+                    _ => 0,
+                };
+                Some((line, column))
+            }
+            None => None,
+        }
     } else {
         None
     };
-    Ok(Reference { name, line })
+    Ok(Reference { name, position })
 }
 
-fn parse_line(text: &str) -> Result<Option<usize>, &'static str> {
+fn parse_coordinate<'a>(
+    text: &'a str,
+    invalid: &'static str,
+) -> Result<Option<(usize, &'a str)>, &'static str> {
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 {
         return Ok(None);
     }
-    let invalid = "Invalid file reference line number";
     if text[digits..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_')) {
         return Err(invalid);
     }
     text[..digits]
         .parse::<usize>()
         .ok()
-        .and_then(|line| line.checked_sub(1))
-        .map(Some)
+        .and_then(|number| number.checked_sub(1))
+        .map(|number| Some((number, &text[digits..])))
         .ok_or(invalid)
 }
 

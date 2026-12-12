@@ -168,10 +168,7 @@ impl Workspace {
             self.take_selection();
             self.view.cursor = start;
             self.clamp_cursor();
-            if Self::yank_feedback(operator, register) {
-                self.mark_yank(super::YankShape::Block(block));
-            }
-            return self.finish_yank(operator, register, value);
+            return self.finish_yank(operator, register, value, super::YankShape::Block(block));
         }
         let mut edits = Vec::new();
         let mut rows = Vec::new();
@@ -209,7 +206,7 @@ impl Workspace {
             self.apply_edits(Transaction { edits }, start)
         };
         if changed && !value.text().is_empty() {
-            return self.store_operator_value(register, value, false);
+            return self.store_cut(register, value);
         }
         None
     }

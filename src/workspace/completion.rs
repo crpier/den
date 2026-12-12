@@ -52,6 +52,7 @@ pub(super) struct Completion {
     request: Request,
     path: Option<PathBuf>,
     selected: usize,
+    explicitly_selected: bool,
     docs_offset: Option<usize>,
 }
 
@@ -120,6 +121,7 @@ impl<'a> CompletionItemView<'a> {
 }
 
 pub(crate) struct CompletionView<'a> {
+    pub(crate) tab_hint: &'static str,
     pub prefix: String,
     pub items: Vec<CompletionItemView<'a>>,
     pub selected: usize,
@@ -250,6 +252,7 @@ impl Completion {
     }
 
     fn filter_server(&mut self, query: &str) {
+        self.explicitly_selected = false;
         let mut ranked: Vec<_> = self
             .server
             .iter()
@@ -268,6 +271,7 @@ impl Completion {
     }
 
     fn filter_local(&mut self, query: &str) {
+        self.explicitly_selected = false;
         if self.opening == Opening::Dismissed
             || (query.is_empty() && self.opening == Opening::Automatic)
         {
@@ -318,6 +322,7 @@ impl Workspace {
             request: Request::Idle,
             path,
             selected: 0,
+            explicitly_selected: false,
             docs_offset: None,
         };
         state.filter_local(query);
@@ -372,6 +377,7 @@ impl Workspace {
         self.start_completion(start, &query, opening, Some(directory.clone()))
             .request = Request::Fetching(id);
         super::Effect::PathCompletion(PathCompletionRequest {
+            context: paths::Context::Quoted,
             id,
             directory,
             start,
@@ -391,14 +397,17 @@ impl Workspace {
     }
 
     pub fn finish_completion(&mut self, response: CompletionResponse) -> Option<StartupRetry> {
+        if self.finish_prompt_paths(&response) {
+            return None;
+        }
         if matches!(
             self.pending_completion_request(response.id)?,
             Request::ResolvingImport(_)
         ) {
-            self.completion = None;
             if let Some(item) = response.items.into_iter().next()
                 && let Some(Import::Edits(edits)) = item.import
             {
+                self.completion = None;
                 self.execute_with_import(
                     Command::AcceptCompletion {
                         prefix: self.document.slice(item.start..self.view.cursor),
@@ -408,7 +417,8 @@ impl Workspace {
                     edits,
                 );
             } else {
-                self.message = "Completion import unavailable; no edits applied".into();
+                self.completion.as_mut()?.request = Request::Idle;
+                self.message = "Import unavailable; Tab retries without editing".into();
             }
             return None;
         }
@@ -449,6 +459,13 @@ impl Workspace {
                 .collect()
         };
         Some(CompletionView {
+            tab_hint: if matches!(state.request, Request::ResolvingImport(_)) {
+                "Import pending…"
+            } else {
+                self.call_tab_action()
+                    .filter(|_| !state.explicitly_selected)
+                    .map_or("Tab: accept", super::call::CallTab::hint)
+            },
             prefix: self.document.slice(state.start..state.cursor),
             items,
             selected: state.selected,
@@ -529,6 +546,9 @@ impl Workspace {
             .completion
             .take()
             .filter(|state| self.completion_is_current(state));
+        let resolving_import = state
+            .as_ref()
+            .is_some_and(|active| matches!(active.request, Request::ResolvingImport(_)));
         if let Some(active) = &mut state
             && active.len() > 0
         {
@@ -539,7 +559,9 @@ impl Workspace {
                 } else {
                     Some(0)
                 };
-                active.request = Request::Idle;
+                if !resolving_import {
+                    active.request = Request::Idle;
+                }
                 self.completion = state;
                 return None;
             }
@@ -557,7 +579,6 @@ impl Workspace {
         }
         if input == Input::Control(' ')
             && self.modal.mode() == Mode::Insert
-            && !self.in_call()
             && self.block_insert.is_none()
         {
             if let Some((start, dir, query)) = paths::prefix(&self.document, self.view.cursor) {
@@ -587,13 +608,16 @@ impl Workspace {
                 match input {
                     Input::Up | Input::Down | Input::Control('p' | 'n') => {
                         let next = matches!(input, Input::Down | Input::Control('n'));
+                        active.explicitly_selected = true;
                         active.selected = (active.selected + if next { 1 } else { len - 1 }) % len;
                         active.docs_offset = active.docs_offset.map(|_| 0);
                         active.request = Request::Idle;
                         self.completion = state;
                         return None;
                     }
-                    Input::Tab => {
+                    Input::Tab
+                        if active.explicitly_selected || self.call_tab_action().is_none() =>
+                    {
                         if matches!(active.request, Request::ResolvingImport(_)) {
                             self.completion = state;
                             return None;
@@ -656,12 +680,12 @@ impl Workspace {
             && self.block_insert.is_none()
             && let Some(action) = self.call_tab_action()
         {
-            self.record_usage_key(action, &input);
+            let usage = match action {
+                super::call::CallTab::Next => "Call next argument",
+                super::call::CallTab::Exit => "Call exit",
+            };
+            self.record_usage_key(usage, &input);
             return self.execute(Command::NextCallArgument);
-        }
-        if self.in_call() {
-            // Keep Tab dedicated to advancing an accepted call during argument entry.
-            return self.handle_editing_key(input);
         }
         let typing = matches!(input, Input::Char(ch) if word(ch));
         let backspace = input == Input::Backspace;
@@ -677,6 +701,14 @@ impl Workspace {
             && (matches!(input, Input::Char(ch) if !ch.is_control()) || backspace);
         let revision = self.document.revision();
         let effect = self.handle_editing_key(input);
+        if resolving_import && self.message.is_empty() {
+            self.message = if self.modal.mode() == Mode::Insert {
+                "Import canceled; restore the prefix and select the import (Ctrl-Space to reopen)"
+            } else {
+                "Import canceled; resume Insert at the prefix and reopen with Ctrl-Space"
+            }
+            .into();
+        }
         if track_path
             && self.document.revision() != revision
             && self.modal.mode() == Mode::Insert
@@ -966,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn dismissing_an_import_resolution_rejects_its_late_reply() {
+    fn import_resolution_survives_docs_and_can_retry_but_not_apply_after_dismissal() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("main.rs");
         std::fs::write(&path, "").unwrap();
@@ -984,7 +1016,7 @@ mod tests {
             start: 0,
             replacement: "HashMap".into(),
             call: None,
-            documentation: None,
+            documentation: Some("Import HashMap".into()),
             import: Some(import),
         };
         editor.finish_completion(CompletionResponse {
@@ -1000,16 +1032,79 @@ mod tests {
             editor.handle(Input::Tab).is_none(),
             "don't issue a duplicate resolution"
         );
+        assert_eq!(
+            editor.completion_view().unwrap().tab_hint,
+            "Import pending…"
+        );
+        editor.handle(Input::Control(' '));
+        assert!(editor.completion_view().unwrap().documentation.is_some());
         assert!(editor.completion_pending(resolve.id()));
-        editor.handle(Input::Control('e'));
-        assert!(!editor.completion_pending(resolve.id()));
         editor.finish_completion(CompletionResponse {
             id: resolve.id(),
+            items: Vec::new(),
+            startup_retry: None,
+        });
+        assert_eq!(editor.document.line(0), "H");
+        assert!(editor.message.contains("Tab retries"));
+        let Some(super::super::Effect::Completion(retry)) = editor.handle(Input::Tab) else {
+            panic!("the unchanged prefix should still offer the import");
+        };
+        editor.handle(Input::Control('e'));
+        assert!(!editor.completion_pending(retry.id()));
+        editor.finish_completion(CompletionResponse {
+            id: retry.id(),
             startup_retry: None,
             items: vec![item(Import::Edits(Vec::new()))],
         });
         assert_eq!(editor.document.line(0), "H");
         assert!(editor.completion_view().is_none());
+    }
+
+    #[test]
+    fn tab_in_a_call_requires_navigation_to_accept_even_a_late_single_match() {
+        let mut editor = Workspace::new(Document::from_text(""));
+        editor.handle(Input::Char('i'));
+        editor.execute(Command::AcceptCompletion {
+            prefix: String::new(),
+            replacement: "call(first, second)".into(),
+            call: Some(CallTemplate {
+                arguments: vec![5..10, 12..18],
+                exit: 19,
+                signature: None,
+            }),
+        });
+        let suggest = |editor: &mut Workspace, id| {
+            editor.handle(Input::Char('x'));
+            editor.completion.as_mut().unwrap().request = Request::Fetching(id);
+            editor.finish_completion(CompletionResponse {
+                id,
+                startup_retry: None,
+                items: vec![Candidate {
+                    kind: Kind::Variable,
+                    label: "xyz".into(),
+                    suffix: None,
+                    detail: None,
+                    filter: "xyz".into(),
+                    start: editor.view.cursor - 1,
+                    replacement: "xyz".into(),
+                    call: None,
+                    documentation: None,
+                    import: None,
+                }],
+            });
+        };
+        suggest(&mut editor, 1);
+        assert_eq!(editor.completion_view().unwrap().tab_hint, "Tab: next arg");
+        editor.handle(Input::Tab);
+        assert_eq!(editor.document.line(0), "call(x, second)");
+        suggest(&mut editor, 2);
+        assert_eq!(editor.completion_view().unwrap().tab_hint, "Tab: exit call");
+        editor.handle(Input::Down);
+        assert_eq!(editor.completion_view().unwrap().tab_hint, "Tab: accept");
+        editor.handle(Input::Tab);
+        assert_eq!(editor.document.line(0), "call(x, xyz)");
+        editor.handle(Input::Tab);
+        assert_eq!(editor.view.cursor, "call(x, xyz)".len());
     }
 
     #[test]

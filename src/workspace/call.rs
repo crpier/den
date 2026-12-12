@@ -3,6 +3,21 @@ use super::{DocumentId, PaneId, Workspace};
 use crate::editing::{CallTemplate, Mode};
 use std::ops::Range;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallTab {
+    Next,
+    Exit,
+}
+
+impl CallTab {
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            Self::Next => "Tab: next arg",
+            Self::Exit => "Tab: exit call",
+        }
+    }
+}
+
 pub(super) struct CallSession {
     pane: PaneId,
     document: DocumentId,
@@ -22,10 +37,6 @@ impl Workspace {
                 && call.document == self.active_document_id()
                 && call.revision == self.document.revision()
         })
-    }
-
-    pub(super) fn in_call(&self) -> bool {
-        self.current_call().is_some()
     }
 
     pub(crate) fn call_signature(&self) -> Option<&str> {
@@ -68,12 +79,12 @@ impl Workspace {
         }
     }
 
-    pub(super) fn call_tab_action(&self) -> Option<&'static str> {
+    pub(crate) fn call_tab_action(&self) -> Option<CallTab> {
         let call = self.current_call()?;
         Some(if call.active + 1 < call.arguments.len() {
-            "Call next argument"
+            CallTab::Next
         } else {
-            "Call exit"
+            CallTab::Exit
         })
     }
 

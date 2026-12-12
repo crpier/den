@@ -15,6 +15,7 @@ pub enum Context {
     Bookmarks,
     Quickfix,
     QuickfixWindow,
+    Buffers,
     Branches,
     Projects,
     MarkdownHeadings,
@@ -36,6 +37,7 @@ impl Context {
             Self::Bookmarks => "Bookmarks",
             Self::Quickfix => "Quickfix",
             Self::QuickfixWindow => "Quickfix window",
+            Self::Buffers => "Open buffers",
             Self::Branches => "Local branches",
             Self::Projects => "Projects",
             Self::MarkdownHeadings => "Markdown headings",
@@ -86,6 +88,7 @@ impl Scope {
                         | LiveGrep
                         | Bookmarks
                         | Quickfix
+                        | Buffers
                         | Branches
                         | Projects
                         | MarkdownHeadings
@@ -93,7 +96,7 @@ impl Scope {
             {
                 match binding.mapping {
                     "Enter" => context != Keymaps,
-                    "Ctrl-s" | "Ctrl-v" | "Tab" => {
+                    "Ctrl-s" | "Ctrl-v" | "Tab" | "Ctrl-g" | "Ctrl-z" => {
                         !matches!(context, Keymaps | Branches | Projects | MarkdownHeadings)
                     }
                     "Ctrl-q" => !matches!(
@@ -104,6 +107,11 @@ impl Scope {
                     "Ctrl-r" if binding.mode == "i" => context != LiveGrep,
                     _ => true,
                 }
+            }
+            File if binding.mode == "n"
+                && matches!(binding.mapping, "o" | "O" | ":w" | "Ctrl-s") =>
+            {
+                context == File
             }
             File if matches!(binding.mapping, "gf" | "gF") => self.file_references,
             File if matches!(binding.mapping, "sh" | "]]" | "[[" | "]{1–6}" | "[{1–6}") => {
@@ -128,6 +136,43 @@ pub struct Keymap {
     pub alias: &'static str,
     pub description: &'static str,
     language: Option<&'static str>,
+}
+
+impl Keymap {
+    pub(super) fn example(&self) -> String {
+        let mode = match self.mode.as_bytes().first() {
+            Some(b'i') => "Insert",
+            Some(b'v') => "Visual",
+            Some(b't') => "Terminal Input",
+            _ => "Normal",
+        };
+        let keys = match self.mapping {
+            "d" | "y" | "c" if self.mode == "n" => format!("{}w", self.mapping),
+            "d;" => "f: then d;".into(),
+            "Space y" if self.mode == "n" => "Space yiw".into(),
+            "ys{motion}{pair}" => "ysiw)".into(),
+            "yss{pair}" => "yss)".into(),
+            "ds" => "ds)".into(),
+            "cs" => "cs)]".into(),
+            "gs" | "S" => format!("{})", self.mapping),
+            "q" if self.alias.is_empty() && self.context != Context::GitDiff => "qa … q".into(),
+            "@" => "@a".into(),
+            "\"" | "\"a–\"z" => "\"ayy".into(),
+            "\"0 / \"- / \"1–\"9" => "\"0p".into(),
+            "\"_" => "\"_dd".into(),
+            "\"+y" | "\"+d" | "\"+c" => format!("{}w", self.mapping),
+            "/" | "?" | "s/" | "s?" => format!("{}TODO Enter", self.mapping),
+            ":nestedit" | ":nestcancel" => format!("{} 1 Enter", self.mapping),
+            "f" | "t" | "F" | "T" | "r" if self.mode != "ov" => format!("{}x", self.mapping),
+            ":piname" => ":piname Review Enter".into(),
+            ":health" => ":health git Enter".into(),
+            ":" => ":messages Enter".into(),
+            key if key.starts_with(':') => format!("{key} Enter"),
+            key if self.mode.starts_with('o') => format!("y{key}"),
+            key => key.replace("{char}", "x").replace("{1–6}", "2"),
+        };
+        format!("{mode} · {keys}")
+    }
 }
 
 // Each group shares availability. Explicit aliases keep the canonical key
@@ -204,6 +249,7 @@ const GROUPS: &[Group] = &[
     group!([File, Picker, Search, Prompt] "n";
         "i": "Insert at the caret", "a": "Insert after the caret", "I": "Insert at first nonblank", "A": "Insert at line end",
         "d": "Delete with a motion", "c": "Change with a motion", "dd": "Delete a line", "cc": "Change a line",
+        "d;": "Delete through repeated character find",
         "x": "Delete character", "Delete" => "x": "Delete character", "X": "Delete previous character", "r": "Replace a character",
         "D" => "d$": "Delete to line end", "C" => "c$": "Change to line end",
         "p": "Put after the caret", "P": "Put before the caret",
@@ -215,6 +261,7 @@ const GROUPS: &[Group] = &[
         "P": "Replace selection without changing the register", "o": "Swap selection ends",
     ),
     group!([Terminal] "v"; "y": "Yank selection", "o": "Swap selection ends"),
+    group!([File] "nv"; ":s": "Substitute on a line; :%s for buffer, Visual :s for selected lines; g all per line, c confirm"),
     group!([File, Terminal] "v"; "//": "Find next Exact match for selection", "Space y": "Copy selection to system clipboard"),
     group!([File] "v"; "Space na": "Add selection to the current Nest draft", "Space nf": "Fork the current Nest branch with this annotation"),
     group!([File] "v"; "Space pa": "Add selection to the Pi draft without sending"),
@@ -228,10 +275,10 @@ const GROUPS: &[Group] = &[
         ":noh": "Hide search highlights", ":nohlsearch" => ":noh": "Hide search highlights",
         "Ctrl-o": "Older jump", "Ctrl-i": "Newer jump", ":nearback": "Jump to nearby older position",
         "sf": "Find Git files", "sF": "Find filesystem files", "stp": "Find Python files", "stP": "Find Python tests", "stl": "Find Lua files",
-        "s Space": "Find open buffers", "so": "Find recent files", "sp": "Find projects",
+        "s Space": "Find open buffers", "so": "Find recent files", "sr": "Resume the last picker", "sp": "Find projects",
         "s/": "Search project for literal text", "s?": "Search project for whole literal words", "sw": "Search project for word under caret", "sl": "Live project regex search", "sW": "Live project whole-word regex search",
-        "sq": "Open quickfix", "[q": "Previous quickfix entry", "]q": "Next quickfix entry", "[Q": "First quickfix entry", "]Q": "Last quickfix entry",
-        "sto": "Find saved project TODO tags", "sgc": "Find changed files", "sgb": "Find local branches",
+        "sq": "Open the Quickfix picker", "[q": "Previous quickfix entry", "]q": "Next quickfix entry", "[Q": "First quickfix entry", "]Q": "Last quickfix entry",
+        "sto": "Find project TODO tags, including modified buffers", "sgc": "Find changed files", "sgb": "Find local branches",
         "mm": "Add project bookmark", "ma": "Visit bookmark 1", "ms": "Visit bookmark 2", "md": "Visit bookmark 3",
         "mf": "Visit bookmark 4", "mq": "Manage project bookmarks",
         "Space y": "Copy a motion to the system clipboard", "Space yy": "Copy a line to the system clipboard",
@@ -249,12 +296,13 @@ const GROUPS: &[Group] = &[
         "Ctrl-/": "Toggle bottom shell window", "Ctrl-_" => "Ctrl-/": "Toggle bottom shell window",
         "Space lg": "Open LazyGit in a terminal buffer", ":q": "Close window or quit", ":quit" => ":q": "Close window or quit",
         ":qa": "Quit all windows", ":qa!": "Quit all windows without saving",
-        ":usage": "Show local usage totals", ":health": "Check available external tools", ":": "Open command prompt",
-        "Q": "Close window or quit without saving", "ZQ" => "Q": "Close window or quit without saving",
+        ":usage": "Show local usage totals", ":messages": "Recall recent feedback and errors",
+        ":health": "Check external tools or :health TOOL for one", ":": "Open command prompt",
+        "Q": "Close window or ask before losing edits", "ZQ": "Close window or quit without saving",
         "]b": "Switch to next buffer", "[b": "Switch to previous buffer", "Ctrl-6": "Switch to this window's alternate buffer",
         ":bn" => "]b": "Switch to next buffer", ":bp" => "[b": "Switch to previous buffer", ":only": "Close other windows",
         "gt": "Switch to next tab (count selects tab)", "gT": "Switch to previous tab",
-        "Space m": "Toggle saved Markdown rendering", ":render" => "Space m": "Toggle saved Markdown rendering",
+        "Space m": "Toggle live Markdown rendering", ":render" => "Space m": "Toggle live Markdown rendering",
         ":nest": "List Nest sessions; :nest ID attaches one",
         ":nestnew": "Start a Nest conversation in a Git checkout",
         ":nestprompt": "Open or focus the Nest prompt window",
@@ -275,14 +323,14 @@ const GROUPS: &[Group] = &[
         ":piprompt" => "Space pi": "Start editing the Pi draft",
         ":pitools" => "Space pt": "Cycle Pi tool display (Enter toggles a fold)",
         ":pimodel" => "Space pm": "Choose the model for the attached Pi session",
-        ":coverage": "Start fresh exploration for this file; :coverage quickfix uses the pinned file set; :coverage status summarizes it; :coverage stop ends it",
+        ":coverage": "Start fresh for this file; :coverage quickfix uses pinned files; :coverage status reports progress",
         ":pisessions" => "Space ps": "Find and resume a native Pi conversation",
         ":pisession" => ":pisessions": "Find and resume a native Pi conversation",
         ":piname": "Name or rename the attached idle Pi session: :piname NAME",
         ":piabort" => "Space pa": "Abort the active Pi turn",
         ":piclose" => "Space pc": "Close an idle Pi session",
         "Space e": "Open or focus explorer at the left edge of this tab", ":exploreleft" => "Space e": "Open or focus explorer on the left",
-        "Space E": "Open explorer here, or focus the Changes tree in a diff", ":explore": "Open project explorer in this window",
+        "Space E": "Open explorer here, or beside a comparison", ":explore": "Open project explorer in this window",
         ":tabnew": "Open a new layout tab", ":tabedit" => ":tabnew": "Open a file in a new layout tab", ":tabclose": "Close the current tab",
         ":split" => "Ctrl-w s": "Split below", ":vsplit" => "Ctrl-w v": "Split right",
     ),
@@ -294,14 +342,17 @@ const GROUPS: &[Group] = &[
         "Ctrl-a": "Increase number", "Ctrl-x": "Decrease number",
         ">p": "Indent last change", "<p": "Unindent last change", "gcc": "Toggle line comment", "gco": "Open comment below", "gcO": "Open comment above",
         "gs": "Surround the current word", "ys{motion}{pair}": "Surround the motion or text object target", "yss{pair}": "Surround the current line", "ds": "Delete surround", "cs": "Change surround",
-        "gf": "Open file, URL, or rendered link at the caret", "gF": "Open file or link at its referenced line",
-        "Ctrl-t": "Return from definition jump", "sd": "Find diagnostics", "[d": "Previous diagnostic", "]d": "Next diagnostic", "d;": "Show diagnostic details",
+        "gf": "Open file, URL, or rendered link at the caret", "gF": "Open file or link at its referenced line and local column",
+        "Ctrl-t": "Return from definition jump", "sd": "Find diagnostics", "[d": "Previous diagnostic", "]d": "Next diagnostic", "g;": "Show diagnostic details",
         "Ctrl-q": "Toggle the tab's quickfix window",
         "[t": "Previous TODO comment", "]t": "Next TODO comment", "[c": "Previous Git hunk", "]c": "Next Git hunk",
         "g/": "Preview or focus Git hunk", "g.": "Stage Git hunk", "g>": "Stage all hunks in saved buffer", "g,": "Revert Git hunk in buffer", "g<": "Revert all unstaged hunks in buffer", "gl": "Blame line in HEAD", "gL": "Show or focus full Git blame",
+        ":retrycut": "Resend last clipboard cut", ":putcut": "Put last clipboard cut", ":copyfile": "Export oversized clipboard text to a new file",
+        ":renamereview": "Review, save or undo the last multi-file rename",
         ":copy": "Copy to system clipboard", ":paste": "Paste from system clipboard", ":copypath": "Copy file path", ":copylink": "Copy GitHub whole-file link", "y!": "Show process working directory",
+        ":compare": "Compare local edits with disk and choose changes", ":recreate": "Recreate a deleted file without replacing an existing one",
         ":w": "Save file", "Ctrl-s" => ":w": "Save file", ":wq": "Save and close window", "ZZ" => ":wq": "Save and close window",
-        ":e": "Open or reload file", ":history": "Browse undo history", "yow": "Toggle soft wrap", "[ow": "Disable soft wrap", "]ow": "Enable soft wrap", "yos": "Toggle spell-check", "[os": "Disable spell-check", "]os": "Enable spell-check", "z=": "Show spelling suggestions", "zg": "Add word to dictionary",
+        ":e": "Open or reload file, or refetch web snapshot", ":history": "Browse undo history", "yow": "Toggle soft wrap", "[ow": "Disable soft wrap", "]ow": "Enable soft wrap", "yos": "Toggle spell-check", "[os": "Disable spell-check", "]os": "Enable spell-check", "z=": "Show spelling suggestions", "zg": "Add word to dictionary",
     ),
     group!([File] "v";
         ":copylink": "Copy GitHub link to selected lines",
@@ -344,45 +395,66 @@ const GROUPS: &[Group] = &[
     ),
     group!([File] "ov" @ "rust"; "if": "Inner function", "af": "A function", "ia": "Inner parameter or argument", "aa": "A parameter or argument"),
     group!([File] "ov" @ "python"; "if": "Inner function", "af": "A function", "ic": "Inner class", "ac": "A class", "iy": "Inner docstring", "ay": "A docstring"),
+    group!([File, Picker, Search] "i"; "Esc": "Return to Normal mode"),
     group!([File, Picker, Search, Prompt] "i";
-        "Esc": "Return to Normal mode", "Backspace": "Delete previous character", "Delete": "Delete next character",
+        "Backspace": "Delete previous character", "Delete": "Delete next character",
         "Ctrl-w": "Delete previous word", "Ctrl-u": "Delete to start of line",
         "Left Arrow": "Move left", "Right Arrow": "Move right", "Home": "Start of line", "Ctrl-a" => "Home": "Start of line", "End": "End of line",
     ),
     group!([File] "i";
-        "Ctrl-c" => "Esc": "Return to Normal mode", "Enter": "Insert newline", "Tab": "Accept completion, advance argument, or indent",
+        "Ctrl-c" => "Esc": "Return to Normal mode", "Enter": "Insert newline", "Tab": "Advance argument unless a completion was explicitly selected; otherwise accept or indent",
         "Up Arrow": "Move up or select previous completion", "Down Arrow": "Move down or select next completion",
         "Ctrl-p" => "Up Arrow": "Select previous completion", "Ctrl-n" => "Down Arrow": "Select next completion",
         "Ctrl-Space": "Show completion or its documentation", "Ctrl-e": "Dismiss completion or move to line end",
         "Ctrl-d": "Scroll completion documentation down", "Ctrl-u": "Scroll completion documentation up when open", "Ctrl-s": "Save file",
     ),
-    group!([Explorer] "n"; "gf": "Move to the highlighted file"),
-    group!([File, Explorer] "n"; "Space ga": "Stage all saved changes in the project Git worktree"),
+    group!([Explorer] "n";
+        "gf": "Move to the highlighted file",
+        "o": "Queue a new file in this directory",
+        "O": "Queue a new directory in this directory",
+        ":w": "Review pending explorer changes", "Ctrl-s" => ":w": "Review pending explorer changes",
+    ),
+    group!([File, GitDiff] "n";
+        "Space xx": "Create, resume, reset, or delete an exploration",
+        "Space xf": "Browse exploration files, least explored first",
+        "Space xp": "Pause or resume exploration",
+        "Space xe": "Exclude a file or directory from the active exploration",
+        "Space xr": "Refresh the active exploration",
+        "[u": "Go to the previous unexplored region", "]u": "Go to the next unexplored region"),
+    group!([File, GitDiff] "n";
+        "Space xv": "Mark the current file visited", "Space xu": "Mark the current file unvisited"),
+    group!([File] "v";
+        "Space xv": "Mark the selected lines visited", "Space xu": "Mark the selected lines unvisited"),
+    group!([File, Explorer, GitDiff] "n"; "Space ga": "Stage all saved changes in the project Git worktree"),
     group!([File, GitDiff] "n";
         ":blame": "Show read-only file blame; press ~ for the first parent",
         ":gitblame" => ":blame": "Show read-only file blame",
         ":Git blame" => ":blame": "Show read-only file blame"),
     group!([File, Explorer, GitDiff] "n";
         ":gitdiff": "Show changes left to stage for the current file", ":gitdiffall": "Show the repository's changed files",
+        ":gitdiffall --staged": "Review staged changes (HEAD to index, read-only)",
         "Space gd" => ":gitdiffall": "Show the repository's changed files"),
     group!([GitDiff] "n";
-        "Space e": "Show or focus the changed-file tree", "Space E" => "Space e": "Show or focus the changed-file tree",
+        "Space e": "Show or focus the changed-file tree", "Space E": "Switch to the project explorer",
         "Ctrl-h": "Focus the changed-file tree", "Ctrl-l": "Focus the comparison",
         "/": "Search tree rows forward", "?": "Search tree rows backward", "n": "Repeat tree search", "N": "Repeat tree search in reverse",
         "j": "Move or scroll down", "k": "Move or scroll up", "Enter": "Expand a directory or compare the selected file",
         "h": "Pan the comparison left", "l": "Pan the comparison right",
         "[c": "Previous Git hunk", "]c": "Next Git hunk",
         "[f": "Previous changed file in the gitdiffall comparison", "]f": "Next changed file in the gitdiffall comparison",
-        ":gitdiffrefresh": "Refresh the gitdiffall changed-file list without switching files",
+        ":gitdiffrefresh": "Refresh changes without switching files or reloading buffers",
         ":diffbase": "Compare a conflict against Base (read-only)",
         ":diffours": "Compare a conflict against Ours (read-only)",
         ":difftheirs": "Compare a conflict against Theirs (read-only)",
-        ":e": "Refresh the Git comparison", "q": "Close the Git diff view"),
+        "q": "Close the Git diff view"),
     group!([Terminal] "n";
+        ":hide": "Hide terminal without stopping the job", ":stop": "Stop job and close terminal across tabs",
+        ":restart": "Restart exited terminal and replace output",
         "i": "Enter Terminal Input", "a" => "i": "Enter Terminal Input", "I" => "i": "Enter Terminal Input", "A" => "i": "Enter Terminal Input",
     ),
     group!([Terminal] "t";
-        "Ctrl-/": "Leave Terminal Input", "Ctrl-_" => "Ctrl-/": "Leave Terminal Input", "Ctrl-\\ Ctrl-n" => "Ctrl-/": "Leave Terminal Input",
+        "Ctrl-/": "Hide bottom shell; inspect other terminals", "Ctrl-_" => "Ctrl-/": "Hide bottom shell; inspect other terminals",
+        "Ctrl-\\ Ctrl-n": "Inspect terminal output without hiding",
         "Ctrl-\\ Ctrl-q": "Quit Den (refuse if files have unsaved changes)",
         "Ctrl-h": "Focus left window", "Ctrl-j": "Focus lower window", "Ctrl-k": "Focus upper window", "Ctrl-l": "Focus right window",
     ),
@@ -390,14 +462,24 @@ const GROUPS: &[Group] = &[
         "Ctrl-k": "Select previous result", "Up Arrow" => "Ctrl-k": "Select previous result",
         "Ctrl-j": "Select next result", "Down Arrow" => "Ctrl-j": "Select next result",
         "Tab": "Toggle result mark and advance",
+        "Ctrl-g": "Review marked results or return to the filter", "Ctrl-z": "Clear all marks",
         "Enter": "Open marked buffers or accept the current result", "Ctrl-s": "Open in a split below",
         "Ctrl-q": "Pin marked or filtered file locations and open Quickfix",
-        "Ctrl-t": "Cycle Exact, Fuzzy, and Regex", "Ctrl-c": "Close picker",
+        "Ctrl-t": "Cycle Fuzzy, Regex, and Exact", "Ctrl-c": "Close picker",
     ),
-    group!([Picker] "i"; "Ctrl-v": "Open result in a split right", "Ctrl-r" => "Ctrl-t": "Cycle Exact, Fuzzy, and Regex", "Ctrl-e" => "End": "End of query"),
+    group!([SearchResults, LiveGrep] "niv";
+        "Ctrl-y": "Cycle project search case: sensitive, insensitive, smart",
+        "Ctrl-d": "Toggle disk only or include modified buffers",
+    ),
+    group!([SearchResults] "niv"; "Ctrl-o": "Edit submitted project search"),
+    group!([Picker] "i"; "Ctrl-v": "Open result in a split right", "Ctrl-r" => "Ctrl-t": "Cycle Fuzzy, Regex, and Exact", "Ctrl-e" => "End": "End of query"),
     group!([Picker] "n"; "Q": "Close picker", "Esc" => "Q": "Close picker"),
-    group!([Keymaps] "niv"; "Ctrl-g": "Toggle originating context or all contexts"),
+    group!([Keymaps] "niv"; "Ctrl-g": "Toggle originating context or all contexts",
+        "Enter": "Toggle an example and return instructions"),
     group!([Bookmarks] "n"; "dd": "Remove bookmark", "J": "Move bookmark down", "K": "Move bookmark up"),
+    group!([Buffers] "niv"; "Ctrl-o": "Focus an existing window for this buffer; Enter shows it here"),
+    group!([File, Terminal, QuickfixWindow] "n"; ":qswap": "Swap this tab's current and previous Quickfix lists",
+        ":qolder": "Revisit an older Quickfix list", ":qnewer": "Return to a newer Quickfix list"),
     group!([Quickfix] "n"; "dd": "Remove quickfix entry"),
     group!([QuickfixWindow] "n";
         "j": "Select next entry", "Down Arrow" => "j": "Select next entry",
@@ -416,15 +498,20 @@ const GROUPS: &[Group] = &[
     group!([Search, Prompt] "niv"; "Enter": "Accept prompt", "Ctrl-c": "Cancel prompt"),
     group!([Search, Prompt] "n"; "Esc": "Cancel prompt"),
     group!([Search, Prompt] "i"; "Ctrl-e" => "End": "End of query"),
-    group!([Search] "niv"; "Ctrl-t": "Cycle Exact, Fuzzy, and Regex"),
-    group!([Search, Prompt] "i";
+    group!([Search] "niv"; "Ctrl-t": "Cycle Exact, Fuzzy, and Regex", "Ctrl-y": "Toggle case sensitivity"),
+    group!([Prompt] "i";
+        "Up Arrow": "Preview the command above (wraps)",
+        "Down Arrow": "Preview the command below (wraps)",
+        "Tab": "Keep the preview or fill a sole completion",
+        "Esc": "Restore the draft or leave Insert mode"),
+    group!([Search] "i";
         "Up Arrow": "Select the history row above (wraps)",
         "Down Arrow": "Select the history row below (wraps)",
         "Tab": "Copy the selected history row into the input"),
 ];
 
-pub(super) fn bindings(scope: Option<Scope>) -> Vec<Keymap> {
-    let mut rows: Vec<_> = GROUPS
+fn catalog(scope: Option<Scope>) -> impl Iterator<Item = Keymap> {
+    GROUPS
         .iter()
         .flat_map(|group| {
             group.contexts.iter().flat_map(move |&context| {
@@ -441,8 +528,55 @@ pub(super) fn bindings(scope: Option<Scope>) -> Vec<Keymap> {
                     })
             })
         })
-        .filter(|row| scope.is_none_or(|scope| scope.includes(row)))
-        .collect();
+        .filter(move |row| scope.is_none_or(|scope| scope.includes(row)))
+}
+
+pub(super) fn continuations(scope: Scope, mode: super::Mode, keys: &str) -> Vec<String> {
+    use super::Mode;
+    let mode = match mode {
+        Mode::Normal => 'n',
+        Mode::Visual(_) => 'v',
+        _ => return Vec::new(),
+    };
+    let keys = keys.trim_start_matches(|c: char| c.is_ascii_digit());
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    // showcmd spells leader and window prefixes differently from Keymaps.
+    let mut prefix = keys.replace("<20>", "Space ").replace("^W", "Ctrl-w ");
+    let mut operator = "";
+    if mode == 'n' && keys.starts_with(['d', 'c', 'y']) {
+        let object = keys[1..].trim_start_matches(|c: char| c.is_ascii_digit());
+        if matches!(object, "i" | "a") {
+            operator = &keys[..1];
+            prefix = object.into();
+        }
+    }
+    let mode = if operator.is_empty() { mode } else { 'o' };
+    let mut rows = Vec::new();
+    for row in catalog(Some(scope)) {
+        let key = row.mapping;
+        if !row.mode.contains(mode)
+            || !key.starts_with(&prefix)
+            || key == prefix
+            || key.starts_with("Space ") && !keys.starts_with("<20>")
+            || key.starts_with("Ctrl-") && !keys.starts_with("^W")
+            || matches!(key, "Delete" | "Down Arrow" | "End" | "Esc" | "Enter")
+        {
+            continue;
+        }
+        rows.push(format!("{operator}{key}  {}", row.description));
+    }
+    rows.dedup();
+    if rows.len() > 6 {
+        rows.truncate(5);
+        rows.push("Esc then sk  Browse all shortcuts".into());
+    }
+    rows
+}
+
+pub(super) fn bindings(scope: Option<Scope>) -> Vec<Keymap> {
+    let mut rows: Vec<_> = catalog(scope).collect();
     rows.sort_by_cached_key(|row| {
         (
             "nvoti".find(row.mode.chars().next().unwrap_or(' ')),
@@ -459,4 +593,24 @@ pub(super) fn bindings(scope: Option<Scope>) -> Vec<Keymap> {
             && a.description == b.description
     });
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_through_find_is_discoverable_in_file_keymaps_and_on_the_prefix() {
+        let scope = Scope::new(Context::File);
+        let row = bindings(Some(scope))
+            .into_iter()
+            .find(|row| row.mapping == "d;")
+            .unwrap();
+        assert_eq!(row.example(), "Normal · f: then d;");
+        assert!(
+            continuations(scope, crate::editing::Mode::Normal, "d")
+                .iter()
+                .any(|hint| hint.starts_with("d;  "))
+        );
+    }
 }

@@ -47,7 +47,7 @@ fn git_request(w: &Workspace) -> GitRefresh {
 }
 
 #[tokio::test]
-async fn reader_signs_and_counted_jumps_use_saved_index_diff_not_dirty_source() {
+async fn reader_signs_and_counted_jumps_include_unsaved_edits() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
     let path = root.join("guide.md");
@@ -58,7 +58,7 @@ async fn reader_signs_and_counted_jumps_use_saved_index_diff_not_dirty_source() 
     let saved = "# Intro\n\n**Updated**\nuntouched\nnew last\n\n```text\nold code\n```\n\n[ref]: ./two\n\nDeletion anchor\n\n# End\n\nAdded paragraph\n";
     std::fs::write(&path, saved).unwrap();
     let mut w = Workspace::open(&path).unwrap();
-    keys(&mut w, "Gounsaved source edit");
+    keys(&mut w, "17GA unsaved source edit");
     w.handle(Input::Escape);
     let source = w.active_document_id();
     let source_position = w.view.cursor;
@@ -90,21 +90,21 @@ async fn reader_signs_and_counted_jumps_use_saved_index_diff_not_dirty_source() 
             ("┃", Theme::MACCHIATO.git.added.into()),
         ]
     );
-    keys(&mut w, "]c");
+    keys(&mut w, "gg]c");
     assert_eq!(line(&w), "Updated untouched new last");
     keys(&mut w, "2]c");
-    assert_eq!(line(&w), "Added paragraph");
+    assert_eq!(line(&w), "Added paragraph unsaved source edit");
     keys(&mut w, "2[c");
     assert_eq!(line(&w), "Updated untouched new last");
     keys(&mut w, "[c");
     assert_eq!(line(&w), "Intro");
     keys(&mut w, "[c");
-    assert_eq!(line(&w), "Added paragraph");
+    assert_eq!(line(&w), "Added paragraph unsaved source edit");
     assert_eq!(w.cursor_column(), 0);
     for key in ["g.", "g,", "g/", "dih", ":w\n"] {
         assert!(keys(&mut w, key).is_none());
         assert_eq!(w.message, "Rendered Markdown is read-only");
-        assert_eq!(line(&w), "Added paragraph");
+        assert_eq!(line(&w), "Added paragraph unsaved source edit");
     }
     assert_eq!(git(root, &["show", ":guide.md"]), staged.as_bytes());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
@@ -113,9 +113,8 @@ async fn reader_signs_and_counted_jumps_use_saved_index_diff_not_dirty_source() 
     git(root, &["add", "--", "guide.md"]);
     let request = git_request(&w);
     w.finish_git_refresh(request.run().await);
-    keys(&mut w, "]c");
-    assert_eq!(w.message, "No Git hunks in this buffer");
-    assert_eq!(line(&w), "Added paragraph");
+    keys(&mut w, "gg]c");
+    assert_eq!(line(&w), "Added paragraph unsaved source edit");
     assert!(keys(&mut w, " m").is_none());
     assert_eq!(w.active_document_id(), source);
     assert_eq!(w.view.cursor, source_position);
@@ -128,7 +127,7 @@ async fn reader_signs_and_counted_jumps_use_saved_index_diff_not_dirty_source() 
     );
     open(&mut w, " m");
     assert_eq!(w.active_document_id(), reader);
-    assert_eq!(line(&w), "Added paragraph");
+    assert_eq!(line(&w), "Added paragraph unsaved source edit");
 }
 
 #[tokio::test]
@@ -155,6 +154,8 @@ async fn reader_discards_stale_signs_after_same_text_is_reprojected() {
     assert_eq!(w.document.line(w.cursor_line()), "Same");
     let text = w.document.snapshot();
     assert!(keys(&mut w, " m").is_none());
+    keys(&mut w, "3G0r*lr*");
+    keys(&mut w, "$r*hr*");
     open(&mut w, " m");
     assert_eq!(w.active_document_id(), reader);
     assert_eq!(w.document.snapshot(), text);
@@ -231,6 +232,12 @@ fn outline_search_displays_levels_and_lands_in_the_same_reader() {
     assert!(w.picker().is_none());
     assert_eq!(w.active_document_id(), reader);
     assert_eq!(w.document.line(w.cursor_line()), "Linux setup");
+    let Some(Effect::Picker(request)) = keys(&mut w, "sr") else {
+        panic!("outline not resumed")
+    };
+    w.finish_picker(request.run());
+    assert_eq!(w.picker().unwrap().query(), "Linux");
+    w.handle(Input::Control('c'));
     w.handle(Input::Control('o'));
     assert_eq!(w.document.line(w.cursor_line()), "Intro");
 }
@@ -323,7 +330,7 @@ fn video_jumps_are_distinct_from_images_and_missing_media_is_safe() {
 }
 
 #[test]
-fn rendering_uses_saved_bytes_and_keeps_two_independent_positions() {
+fn rendering_aligns_once_to_live_source_and_keeps_two_independent_positions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("notes.md");
     std::fs::write(&path, "# Heading\n\nA **bold** line.\n\nLast line.\n").unwrap();
@@ -338,13 +345,13 @@ fn rendering_uses_saved_bytes_and_keeps_two_independent_positions() {
     let rendered = w.active_document_id();
     assert_ne!(rendered, source);
     assert_eq!(w.pane_count(), 1);
-    assert_eq!(w.cursor_line(), 0);
+    assert_eq!(w.cursor_line(), 4);
     assert_eq!(
         w.document.snapshot().to_string(),
-        "Heading\n\nA bold line.\n\nLast line."
+        "Heading\n\nA bold line.\n\nLast line. Unsaved"
     );
     assert!(w.document.path().is_none());
-    assert!(keys(&mut w, "2j$dd").is_none());
+    assert!(keys(&mut w, "2k$dd").is_none());
     assert_eq!(w.modal.mode(), Mode::Normal);
     assert_eq!(w.message, "Rendered Markdown is read-only");
     let reading = (w.cursor_line(), w.cursor_column());
@@ -360,8 +367,8 @@ fn rendering_uses_saved_bytes_and_keeps_two_independent_positions() {
     std::fs::write(&path, "# Updated\n").unwrap();
     open(&mut w, " m");
     assert_eq!(w.active_document_id(), rendered);
-    assert_eq!(w.document.snapshot().to_string(), "Updated");
-    assert_eq!(w.cursor_line(), 0);
+    assert!(w.document.snapshot().to_string().contains("Unsaved"));
+    assert_eq!((w.cursor_line(), w.cursor_column()), reading);
 }
 
 #[test]
@@ -378,7 +385,7 @@ fn rejected_insert_and_change_tails_do_not_switch_buffers_or_quit() {
     for attempt in ["i markdown", "iZQ", "2i mddZQ", "2cw mddZQ", "o mddZQ"] {
         assert!(keys(&mut w, attempt).is_none());
         assert_eq!(w.active_document_id(), rendered);
-        assert_eq!(w.document.snapshot().to_string(), "Saved");
+        assert_eq!(w.document.snapshot(), source);
         assert!(w.message.contains("read-only"), "{}", w.message);
         w.handle(Input::Escape);
     }
@@ -416,7 +423,9 @@ fn a_reader_remembers_its_own_position_across_detours_and_refresh() {
     keys(&mut w, " m");
     open(&mut w, &format!(":e {}\n", other.display()));
     open(&mut w, &format!(":e {}\n", path.display()));
-    std::fs::write(&path, format!("# Heading {}\n\n{body}", "x".repeat(95))).unwrap();
+    keys(&mut w, "ggA");
+    w.handle(Input::Paste("x".repeat(95)));
+    w.handle(Input::Escape);
     open(&mut w, " m");
     assert_eq!(w.active_document_id(), rendered);
     assert_eq!((w.cursor_line(), w.cursor_column()), (14, 3));
@@ -495,6 +504,79 @@ fn splitting_the_reader_inherits_a_source_position_that_survives_a_detour() {
     assert_eq!(w.active_pane(), right);
     assert_eq!((w.cursor_line(), w.cursor_column()), (46, 4));
     assert_eq!(w.pane_content(right).unwrap().1.top_line, top);
+}
+
+#[test]
+fn split_preview_coalesces_edits_without_following_source_scroll_or_accepting_stale_results() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    long_markdown(&path);
+    let mut w = Workspace::open(&path).unwrap();
+    w.layout_panes(110, 15);
+    keys(&mut w, "47G:vsplit\n");
+    open(&mut w, " m");
+    assert_eq!(w.cursor_line(), 46);
+    keys(&mut w, "21G3lzz");
+    let reader = w.active_pane();
+    let top = w.view.top_line;
+    let now = Instant::now();
+    assert!(w.next_markdown_update(now).0.is_none());
+    w.handle(Input::Control('w'));
+    keys(&mut w, "hggA draft");
+    let due = w.next_markdown_update(now).1.unwrap();
+    let stale = w.next_markdown_update(due).0.unwrap().run();
+    keys(&mut w, " **two**");
+    w.finish_markdown_update(stale);
+    assert_eq!(w.pane_content(reader).unwrap().0.line(0), "Paragraph 1");
+    let due = w.next_markdown_update(due).1.unwrap();
+    let fresh = w.next_markdown_update(due).0.unwrap().run();
+    w.finish_markdown_update(fresh);
+    w.handle(Input::Escape);
+    keys(&mut w, "G");
+    w.layout_panes(110, 15);
+    let (doc, view) = w.pane_content(reader).unwrap();
+    assert_eq!(doc.line(0), "Paragraph 1 draft two");
+    assert_eq!(doc.line_of(view.cursor), 20);
+    assert_eq!(view.top_line, top);
+    assert!(w.next_markdown_update(due).1.is_none());
+    assert!(!std::fs::read_to_string(path).unwrap().contains("draft"));
+}
+
+#[test]
+fn failed_live_projection_keeps_the_reader_until_a_new_revision_succeeds() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    std::fs::write(&path, "# Original").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    w.layout_panes(110, 15);
+    keys(&mut w, ":vsplit\n");
+    open(&mut w, " m");
+    let reader = w.active_pane();
+    w.handle(Input::Control('w'));
+    keys(&mut w, "hA");
+    w.handle(Input::Paste("x".repeat(512 * 1024)));
+    w.handle(Input::Escape);
+    let due = w.next_markdown_update(Instant::now()).1.unwrap();
+    let failed = w.next_markdown_update(due).0.unwrap().run();
+    w.finish_markdown_update(failed);
+    assert!(w.message.contains("out of date"));
+    assert_eq!(w.pane_content(reader).unwrap().0.line(0), "Original");
+    let (retry, deadline) = w.next_markdown_update(due);
+    assert!(retry.is_none() && deadline.is_none());
+
+    keys(&mut w, "uA fixed");
+    w.handle(Input::Escape);
+    let due = w.next_markdown_update(due).1.unwrap();
+    let fresh = w.next_markdown_update(due).0.unwrap().run();
+    w.handle(Input::Control('w'));
+    keys(&mut w, "l");
+    w.finish_markdown_update(fresh);
+    assert_eq!(w.active_pane(), reader);
+    assert_eq!(w.document.line(0), "Original fixed");
 }
 
 #[test]
@@ -635,7 +717,9 @@ fn canceled_or_failed_render_never_replaces_the_source() {
     w.handle(Input::Escape);
     w.finish_open(request.read(None));
     assert_eq!(w.active_document_id(), source);
-    std::fs::write(&path, vec![b'a'; 512 * 1024 + 1]).unwrap();
+    keys(&mut w, "i");
+    w.handle(Input::Paste("a".repeat(512 * 1024 + 1)));
+    w.handle(Input::Escape);
     open(&mut w, " m");
     assert_eq!(w.active_document_id(), source);
     assert!(w.message.contains("exceeds 512 KiB"), "{}", w.message);

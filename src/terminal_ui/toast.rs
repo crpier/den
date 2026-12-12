@@ -40,12 +40,16 @@ pub(super) fn area(
     text: &str,
     pictures: &[super::pictures::Placement],
 ) -> Option<Rect> {
-    let cells = display_width(text, 0);
+    let cells = text.lines().map(|line| display_width(line, 0)).max()?;
     if cells == 0 || body.width < 18 {
         return None;
     }
     let width = (cells.saturating_add(4).min(52) as u16).min(body.width - 2);
-    let height = if cells <= usize::from(width - 4) {
+    let height = if text.contains('\n') {
+        (text.lines().count() as u16 + 2)
+            .min(body.height.saturating_sub(2))
+            .max(3)
+    } else if cells <= usize::from(width - 4) {
         3
     } else {
         5
@@ -74,8 +78,13 @@ pub(super) fn area(
 
 pub(super) fn paint(frame: &mut Frame, rect: Rect, text: &str, theme: &Theme) {
     clear_overlay(frame, rect, theme);
+    let content = if text.contains('\n') {
+        Paragraph::new(text)
+    } else {
+        Paragraph::new(text).wrap(Wrap { trim: true })
+    };
     frame.render_widget(
-        Paragraph::new(text).wrap(Wrap { trim: true }).block(
+        content.block(
             Block::bordered()
                 .padding(Padding::horizontal(1))
                 .border_style(Style::default().fg(theme.overlay_border.into())),

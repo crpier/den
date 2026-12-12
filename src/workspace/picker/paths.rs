@@ -11,6 +11,23 @@ use std::{
     },
 };
 
+pub(super) fn git_files(
+    scope: &super::ProjectScope,
+    canceled: &AtomicBool,
+) -> io::Result<super::Output> {
+    let root = match scope {
+        super::ProjectScope::Automatic(_) => scope.directory(canceled),
+        super::ProjectScope::Explicit(path) => {
+            git_root(Some(path), canceled).map(|_| Arc::from(path.as_path()))
+        }
+    };
+    match root {
+        Ok(root) => super::discover_git(root, canceled).map(super::Output::Candidates),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(super::Output::OutsideGit),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn filesystem(root: Arc<Path>, canceled: &AtomicBool) -> io::Result<Arc<[Candidate]>> {
     let (status, paths) = capture(
         Command::new("rg").current_dir(&*root).args([

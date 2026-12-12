@@ -104,6 +104,8 @@ impl Workspace {
                         generation: self.panes.quickfix.generation,
                         destination: None,
                     }
+                } else if let Target::Grep(hit) = target {
+                    OpenIntent::Grep(hit.clone())
                 } else {
                     intent
                 });

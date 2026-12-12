@@ -39,15 +39,17 @@ def exercise_queue(args, root, project, original):
 
                 editor.wait_for(b"First file")
                 run(b":nestnew\r", b"Nest prompt")
-                run(b"\rHold this turn.\x13", b"accepted")
+                run(b"\rHold this turn.\x13", b"Draft kept")
+                run(b"\x19", b"accepted")
                 editor.wait_for(b"Nest is working")
                 editor.send(b"\x03")  # Return to the transcript without sending.
                 run(b":nestfork\r", b"after the running turn succeeds")
-                run(b"\r", b"queued")
+                # The terminal can repaint only parts of "queued" over the prior toast.
+                run(b"\r", b"Fork from #")
                 run(b":nestforkretry\r", b"Still queued")
                 run(b":nestforkcancel\r", b"Nest fork canceled")
                 run(b"\r", b"INSERT")
-                run(b"Later revision\x13", b"accepted")
+                run(b"Later revision\x19", b"accepted")
                 run(b"iChange direction.\x1b[103;5u", b"accepted")
                 editor.wait_for(b"Your Nest queue")
                 editor.wait_for(b"direction.")
@@ -62,7 +64,7 @@ def exercise_queue(args, root, project, original):
                 run(b":nestedit " + follow_up + b"\r", b"withdrawn;")
                 editor.send(b" revised\x1b")
                 run(b":nestcancel " + steer + b"\r", b"canceled")
-                run(b"\x13", b"accepted")
+                run(b"\x19", b"accepted")
                 editor.send(b":qa\r")
                 editor.finish()
             finally:
@@ -218,7 +220,7 @@ def main():
                     run(f":nest {first}\r".encode(), f"Nest #{first}".encode())
                     run(b"\r", b"INSERT")
                     editor.send(b"\x7f" * len("parked-draft"))
-                    run(b"Record one effect.\r\r- Keep the **result**.\x13", b"accepted")
+                    run(b"Record one effect.\r\r- Keep the **result**.\x19", b"accepted")
                     editor.send(b"\x03\x1b[108;5u")  # Transcript, then file pane; no focus steal on reply.
                     editor.wait_for(b"Recorded")
                     editor.send(b"iFOCUS_OK ")
@@ -254,6 +256,8 @@ def main():
                     assert historical["parent"] == first
                     assert historical["at"] == turn_end
                     editor.send(b":qa\r")
+                    editor.wait_for(b"Unsent Nest draft")
+                    editor.send(b":qa!\r")
                     editor.finish()
                     assert (project / "effects.log").read_text().splitlines() == ["recorded"]
                     view = subprocess.check_output(["curl", "-qsS", "--fail", "--noproxy", "*",

@@ -97,6 +97,10 @@ pub(super) enum ViewportTarget {
 }
 
 impl DocumentView {
+    pub(crate) fn viewport(&self) -> Option<&Viewport> {
+        self.viewport.as_ref()
+    }
+
     pub(super) fn prepare_viewport_at(
         &mut self,
         document: &Document,

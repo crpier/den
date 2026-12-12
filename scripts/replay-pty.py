@@ -174,7 +174,7 @@ def highlighting(binary, root, trace, output):
                            and all(cell.bg == SEARCH for cell in screen.cells(match_x, 1, 3))
                            and screen.cells(match_x + 3, 1, 1)[0].bg != SEARCH
                            and "/mai" in screen.display[4]
-                           and "Search  Exact" in screen.display[3]
+                           and "Search  Exact · smart · ignore case" in screen.display[3]
                            and screen.display[-1].startswith(" SEARCH · INSERT  ")
                            and search_count_at_edge(),
                            "partial match highlight and preview caret before Enter")
@@ -223,7 +223,7 @@ def highlighting(binary, root, trace, output):
         send("submit the Ex alias for clearing search highlights", b":nohlsearch\r")
         session.wait_until(lambda: "Tip: Esc clears search highlights" in screen.display[2],
                            "Ex shortcut coaching replaces the previous toast")
-        send("exit", b"Q")
+        send("force close the unsaved fixture", b"ZQ")
         session.finish()
         missing = {"single edit", "rapid edit burst", "syntax change"} - observed
         assert not missing, f"No screen checkpoints during {missing}"
@@ -435,12 +435,12 @@ def diagnostics_overlay(binary, root, trace, output):
         session.wait_until(lambda: (screen.cursor.x, screen.cursor.y) == (5, 0)
                            and visible("Diagnostics") and visible("second line of detail"),
                            "UTF-16 jump lands on emoji and opens multiline details")
-        send("dismiss jump preview and open explicit details", b"\x1b[27ud;")
+        send("dismiss jump preview and open explicit details", b"\x1b[27ug;")
         session.wait_until(lambda: visible("Diagnostics") and visible("second line of detail")
-                           and (screen.cursor.x, screen.cursor.y) == (5, 0), "first d; keeps the source caret")
-        send("repeat d; to focus the existing preview", b"d;")
+                           and (screen.cursor.x, screen.cursor.y) == (5, 0), "first g; keeps the source caret")
+        send("repeat g; to focus the existing preview", b"g;")
         session.wait_until(lambda: (screen.cursor.x, screen.cursor.y) != (5, 0)
-                           and 'unexpected emoji' in screen.display[screen.cursor.y], "second d; moves the caret inside")
+                           and 'unexpected emoji' in screen.display[screen.cursor.y], "second g; moves the caret inside")
         send("move down inside diagnostic details", b"j" * 13)
         session.wait_until(lambda: "additional context 11" in screen.display[screen.cursor.y], "preview caret reaches final line")
         send("close the focused preview", b"\x1b[27u")
@@ -570,18 +570,26 @@ def rust_completion(binary, root, trace, output):
         assert "items.ca" in screen.display[3]
         send("accept the call and show its signature", b"\t", lambda: "items.call(first, count)" in screen.display[3]
              and any("Signature" in row and any("fn(&self, i32, usize)" in line for line in screen.display) for row in screen.display))
-        send("replace the first argument, then select the second", b"4\t", lambda: "items.call(4, count)" in screen.display[3])
-        send("replace the second argument and Tab out of the call", b"2\t;", lambda: "items.call(4, 2);" in screen.display[3]
+        send("type an argument with an automatic completion", b"i", lambda: "items.call(i, count)" in screen.display[3]
+             and any("Tab: next arg" in row for row in screen.display)
+             and any("items" in row and "Word" in row for row in screen.display))
+        send("Tab advances without accepting an unselected word", b"\t", lambda: "items.call(i, count)" in screen.display[3]
+             and any("Tab: exit call" in row for row in screen.display))
+        send("replace the second argument and Tab out of the call", b"2\t;", lambda: "items.call(i, 2);" in screen.display[3]
              and not any("Signature" in row for row in screen.display))
         send("undo the whole insert as one group", b"\x1b[27uu", lambda: "items.call" not in screen.display[3])
-        send("dot repeats the accepted call and argument edits", b".", lambda: "items.call(4, 2);" in screen.display[3])
+        send("dot repeats the accepted call and argument edits", b".", lambda: "items.call(i, 2);" in screen.display[3])
         import_hint = "use std::collections::HashMap"
         has_hint = lambda: any(import_hint in row and "Struct" in row for row in screen.display)
         has_import = lambda: any(import_hint + ";" in row for row in screen.display)
         send("show the import without touching the document", b"u4GA HashM", has_hint)
         assert not has_import() and "items HashM" in screen.display[3]
-        send("request the chosen import", b"\t", lambda: (root / "resolve-held").exists())
-        send("cancel the import by typing", b"x", lambda: (root / "resolve-canceled").exists() and "HashMx" in screen.display[3])
+        send("request the chosen import", b"\t", lambda: (root / "resolve-held").exists()
+             and any("Import pending" in row for row in screen.display))
+        send("inspect the pending import without canceling", b"\x1b[32;5u", lambda: sum(import_hint in row for row in screen.display) >= 2)
+        assert not (root / "resolve-canceled").exists()
+        send("cancel the import by typing", b"x", lambda: (root / "resolve-canceled").exists() and "HashMx" in screen.display[3]
+             and any("Import canceled" in row for row in screen.display))
         assert not has_import()
         send("request the current import suggestion again", b"\x7f", has_hint)
         send("apply the name and import together", b"\t", lambda: has_import() and "items HashMap" in screen.display[5])
@@ -870,6 +878,86 @@ def local_search(binary, root, trace, output):
         session.close()
 
 
+def local_substitution(binary, root, trace, output):
+    root.mkdir()
+    source = root / 'substitute.txt'
+    original = 'foo foo\nfoo bar foo\nfoo foo\nend\n'
+    source.write_text(original)
+    screen = pyte.Screen(80, 14)
+    stream = pyte.ByteStream(screen)
+    config = root / 'config'
+    (config / 'den').mkdir(parents=True)
+    (config / 'den' / 'theme.json').write_text(json.dumps(THEME))
+
+    def receive(chunk):
+        output.extend(chunk)
+        stream.feed(chunk)
+
+    env = {'XDG_STATE_HOME': str(root / 'state'), 'XDG_CONFIG_HOME': str(config)}
+    session = Session(source, env, binary=binary, rows=14, columns=80, on_output=receive, cwd=root)
+
+    def send(label, data):
+        trace.append({'phase': f'local substitution: {label}', 'input_hex': data.hex()})
+        session.send(data, drain=False)
+
+    def wait(description, predicate):
+        session.wait_until(predicate, description)
+
+    def lines(*expected):
+        return all(line in screen.display[y][:23] for y, line in enumerate(expected))
+
+    def clean():
+        return 'NORMAL' in screen.display[-1] and '[+]' not in screen.display[-1]
+
+    try:
+        wait('editor ready', lambda: clean() and lines('foo foo', 'foo bar foo'))
+        send('preview replacement before the final delimiter or Enter', b':%s/foo/pea')
+        wait('actual replacement in document cells', lambda: lines('pea foo', 'pea bar foo', 'pea foo'))
+        send('preview g on every line', b'r/g')
+        wait('updated projected text', lambda: lines('pear pear', 'pear bar pear', 'pear pear'))
+        assert screen.buffer[0][2].bg == SEARCH, screen.display
+        assert '[+]' not in screen.display[-1]
+        assert source.read_text() == original
+
+        send('cancel restores the original display', b'\x03')
+        wait('original display', lambda: clean() and lines('foo foo', 'foo bar foo', 'foo foo'))
+        send('submit and give two decisions in one write', b':%s/foo/pear/gc\ryn')
+        wait('third decision with the original text still intact',
+             lambda: '3/6' in screen.display[-1] and 'y replace' in screen.display[-1]
+             and lines('foo foo', 'foo bar foo'))
+        assert screen.buffer[1][2].bg == SEARCH
+        assert screen.buffer[0][2].bg != SEARCH
+        send('cancel the entire confirmation batch', b'\x1b[27u')
+        wait('unchanged after a tentative y', lambda: clean() and lines('foo foo', 'foo bar foo'))
+
+        send('submit, skip one, and accept remaining hits in one write', b':%s/foo/pear/gc\ryna')
+        wait('only the chosen edits committed',
+             lambda: lines('pear foo', 'pear bar pear', 'pear pear') and '[+]' in screen.display[-1])
+        assert source.read_text() == original
+        send('one undo restores the entire batch', b'u')
+        wait('one undo', lambda: clean() and lines('foo foo', 'foo bar foo', 'foo foo'))
+
+        send('commit, undo and submit a different command in one write', b':%s/foo/pear/g\ru:s/foo/PLUM/\r')
+        wait('ordered edits, undo and next command', lambda: lines('PLUM foo', 'foo bar foo'))
+        send('undo the current-line change', b'u')
+        wait('restored fixture', lambda: clean() and lines('foo foo', 'foo bar foo'))
+        send('submit a local search', b'/foo\r')
+        wait('accepted local search', lambda: clean() and '/6' in screen.display[-1])
+        send('reuse the accepted search', b':%s//lime/g\r')
+        wait('search reused', lambda: lines('lime lime', 'lime bar lime', 'lime lime'))
+        send('undo and open the Visual colon prompt', b'uggVj:')
+        wait('prefilled Visual range',
+             lambda: any(":'<,'>" in row for row in screen.display) and lines('foo foo', 'foo bar foo'))
+        send('substitute only the two Visual lines', b's/foo/tan/g\r')
+        wait('whole Visual lines', lambda: lines('tan tan', 'tan bar tan', 'foo foo') and '[+]' in screen.display[-1])
+
+        send('explicitly save and quit', b':wq\r')
+        session.finish()
+        assert source.read_text() == 'tan tan\ntan bar tan\nfoo foo\nend\n'
+    finally:
+        session.close()
+
+
 def quickfix_window(binary, root, trace, output):
     root.mkdir()
     subprocess.run(['git', 'init', '-q', str(root)], check=True)
@@ -969,7 +1057,7 @@ def embedded_shells(binary, root, trace, output):
             send(f'program requests cursor style {cursor}', f"printf '\\033[{cursor} q'\r".encode())
             session.wait_for(sequence, since=before)
         before = len(session.output)
-        send('leave input without hiding the window', leave_input)
+        send('inspect output without hiding the window', b'\x1c\x0e')
         wait('NORMAL  [Shell')
         session.wait_for(b'\x1b[2 q', since=before)
         assert any('DENPTY>' in row for row in screen.display[:-1])
@@ -989,7 +1077,17 @@ def embedded_shells(binary, root, trace, output):
         wait('TERMINAL INPUT  [Shell')
         send('type without i after reopening', b"printf 'STILL-%s\\n' \"$BOTTOM\"\r")
         wait_line('STILL-RETAINED')
-        send('leave input and then hide the bottom shell', leave_input * 2)
+        send('hide the bottom shell directly from input', leave_input)
+        wait(editor_status)
+        send('reopen and fail the bottom shell', leave_input)
+        wait('TERMINAL INPUT  [Shell')
+        send('exit nonzero after writing output', b"printf 'FAIL-%s\\n' 42; exit 7\r")
+        wait('Exited with code 7')
+        wait_line('FAIL-42')
+        send('restart the failed shell', b':restart\r')
+        wait('TERMINAL INPUT  [Shell')
+        wait('DENPTY>')
+        send('hide the restarted shell', leave_input)
         wait(editor_status)
         send('open a shell buffer in the same window', b':term\r')
         wait('TERMINAL INPUT  [Shell')
@@ -1131,6 +1229,22 @@ def health_and_yank(binary, root, trace, output):
         session.send(b"yiw", drain=False)
         session.wait_until(lambda: pulse and pulse[-1] is False, "exact yank region and timer-driven restoration")
         trace.append({"phase": "yank without more input", "highlight_then_clear": True})
+        session.send(b"s", drain=False)
+        session.wait_until(lambda: any("sf  Find Git files" in row for row in screen.display),
+                           "paused shortcut prefix suggests continuations")
+        session.send(b"F", drain=False)
+        session.wait_until(lambda: any(":health rg" in row for row in screen.display),
+                           "missing ripgrep includes a targeted health command")
+        session.send(b"\x03:messages\r", drain=False)
+        session.wait_until(lambda: "MESSAGES" in screen.display[-1]
+                           and any(":health rg" in row for row in screen.display),
+                           "recall missing tool after dismissing picker")
+        session.send(b"q:health rg\r", drain=False)
+        session.wait_until(lambda: "HEALTH" in screen.display[-1]
+                           and any("Missing  rg" in row for row in screen.display)
+                           and all("rustfmt" not in row for row in screen.display),
+                           "targeted health report")
+        session.send(b"q", drain=False)
         session.send(b":health\r", drain=False)
         session.wait_until(lambda: "HEALTH" in screen.display[-1]
                            and any("Found    rustfmt" in row for row in screen.display)
@@ -1142,6 +1256,88 @@ def health_and_yank(binary, root, trace, output):
         session.send(b":q\r")
         session.finish()
         assert source.read_text() == "alpha beta\nsecond row\n"
+    finally:
+        session.close()
+
+    screen = pyte.Screen(32, 8)
+    parser = pyte.ByteStream(screen)
+    session = Session(source, {"PATH": str(tools)}, binary=binary, rows=8, columns=32,
+                      on_output=receive, cwd=root)
+    try:
+        session.wait_for(b"NORMAL")
+        session.send(b"sF", drain=False)
+        session.wait_until(lambda: any(":health rg" in row for row in screen.display),
+                           "compact picker leaves room for the health command")
+        session.send(b"\x03:health rg\r", drain=False)
+        session.wait_until(lambda: "HEALTH" in screen.display[-1]
+                           and any("Missing  rg" in row for row in screen.display)
+                           and any(":e PATH" in row for row in screen.display),
+                           "compact health report wraps the fallback")
+        session.send(b"q/second\r", drain=False)
+        session.wait_until(lambda: "NORMAL" in screen.display[-1] and screen.cursor.y == 1,
+                           "local search recovers from missing project search")
+        session.send(b":q\r")
+        session.finish()
+        trace.append({"phase": "missing ripgrep in a 32x8 terminal", "fallback": "local search"})
+    finally:
+        session.close()
+
+
+def feedback_handoff(binary, root, output):
+    repo = root / 'repo'
+    repo.mkdir(parents=True)
+    source = repo / 'draft.md'
+    source.write_text('original draft\n')
+
+    def git(*args):
+        subprocess.run(['git', '-C', str(repo), *args], check=True)
+
+    git('init', '-q')
+    git('add', '--', source.name)
+    git('-c', 'user.name=Den Test', '-c', 'user.email=den@example.test',
+        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base')
+
+    screen = pyte.Screen(64, 14)
+    parser = pyte.ByteStream(screen)
+
+    def receive(chunk):
+        output.extend(chunk)
+        parser.feed(chunk)
+
+    env = {'XDG_STATE_HOME': str(root / 'state'), 'XDG_CONFIG_HOME': str(root / 'config')}
+    session = Session(source, env, binary=binary, rows=14, columns=64, on_output=receive)
+
+    def visible(text):
+        return any(text in row for row in screen.display)
+
+    def wait(text):
+        session.wait_until(lambda: visible(text), text)
+
+    try:
+        wait('NORMAL')
+        session.send(b'ccmy draft\x03', drain=False)
+        wait('[+]')
+        source.write_text('their draft\n')
+        session.send(b':w\r', drain=False)
+        wait('Save failed:')
+        session.send(b':compare\r', drain=False)
+        wait('m Keep mine')
+        assert not visible('Save failed:'), screen.display
+        session.send(b'\x03:messages\r', drain=False)
+        wait('MESSAGES')
+        assert visible('Save failed:'), screen.display
+
+        session.send(b'qu', drain=False)
+        session.wait_until(lambda: 'NORMAL  draft.md' in screen.display[-1]
+                           and '[+]' not in screen.display[-1], 'clean status after undo')
+        session.send(b' ga', drain=False)
+        wait('Project changes staged from disk')
+        session.send(b':gitdiffall --staged\r', drain=False)
+        wait('Staged changes')
+        assert not visible('Project changes staged from disk'), screen.display
+        wait('their draft')
+        session.send(b'\x03:qa!\r')
+        session.finish()
     finally:
         session.close()
 
@@ -1157,7 +1353,9 @@ def main():
             highlighting(options.binary, Path(directory), trace, output)
             active_indent_guide(options.binary, Path(directory) / "indent-guides", trace, output)
             health_and_yank(options.binary, Path(directory) / "health-yank", trace, output)
+            feedback_handoff(options.binary, Path(directory) / "feedback-handoff", output)
             local_search(options.binary, Path(directory) / "local-search", trace, output)
+            local_substitution(options.binary, Path(directory) / "local-substitution", trace, output)
             semantic_overlay(options.binary, Path(directory) / "semantic", trace, output)
             python_semantic_overlay(options.binary, Path(directory) / "python-semantic", output)
             diagnostics_overlay(options.binary, Path(directory) / "diagnostics", trace, output)
@@ -1179,7 +1377,7 @@ def main():
         (artifacts / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in trace))
         print(f"Reproduction artifacts: {artifacts.resolve()}", flush=True)
         raise
-    print("PTY replay: colors survived edits; tool health and yank expiry worked; local search kept its viewport and repeated across files; Rust and Python semantic tokens, gd preemption, and server refresh worked; highlights, toasts, LSP progress, diagnostics, and completion toggled; embedded shells retained state, resized, and exited cleanly; Git hunk signs, navigation, preview and selective staging OK")
+    print("PTY replay: colors survived edits; tool health and yank expiry worked; local search kept its viewport and repeated across files; Ex substitution previewed inline, scoped edits and kept confirmation atomic; Rust and Python semantic tokens, gd preemption, and server refresh worked; highlights, toasts, LSP progress, diagnostics, and completion toggled; embedded shells retained state, resized, and exited cleanly; Git hunk signs, navigation, preview and selective staging OK")
 
 
 if __name__ == "__main__":

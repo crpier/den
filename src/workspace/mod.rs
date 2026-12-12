@@ -23,7 +23,9 @@ mod breadcrumbs;
 mod call;
 mod coaching;
 pub(crate) mod coverage;
-pub use coverage::{CoverageCommand, CoverageTick};
+pub use coverage::{
+    CoverageChanges, CoverageCommand, CoverageScan, CoverageScanReply, CoverageState, CoverageTick,
+};
 pub(crate) mod completion;
 mod diagnostics;
 mod extras;
@@ -75,14 +77,15 @@ pub(crate) use git::viewer::{
 pub use git::viewer::{DiffReply, DiffRequest};
 pub use git::{
     GitChanges, GitRead, GitReadResult, GitRefresh, GitRefreshResult, GitSign, GitSnapshot,
-    GitStage,
+    GitStage, GitStageOutcome,
 };
 pub use jumps::{MAX_SHARED_JUMPS, SavedJump};
 pub use panes::explorer::{ExplorerReply, ExplorerRequest};
 pub(crate) use panes::explorer::{GitMark, RowKind};
 pub(crate) use panes::git_diff::{DiffViewer, visible_lines as diff_visible_lines};
+pub use panes::live_markdown::{MarkdownUpdate, MarkdownUpdateResult};
 pub use panes::refactor::RefactorCheck;
-pub use panes::{DocumentId, OpenDocument, OpenedDocument, PaneArea, PaneId};
+pub use panes::{DocumentId, OpenDocument, OpenedDocument, PaneArea, PaneId, ProjectWorkspace};
 pub use picker::{
     BranchSwitch, Picker, PickerPreviewRequest, PickerPreviewResponse, PickerRequest,
     PickerResponse,
@@ -95,6 +98,7 @@ pub use ruff::{RuffCheck, RuffResult, RuffTarget};
 pub use search::{SearchRequest, SearchResponse, SearchWorker};
 pub(crate) use spell::SpellMenu;
 pub use spell::{SpellRequest, SpellResponse};
+pub use subprocess::tool_start_error;
 pub use terminals::{
     ShellCell, ShellCursorShape, ShellCursorStyle, ShellOutput, ShellScreen, ShellSize, ShellState,
     ShellViewport, TerminalProgram,
@@ -143,8 +147,16 @@ pub enum Effect {
     Clipboard {
         copy: Option<String>,
     },
+    ExportCopy {
+        path: std::path::PathBuf,
+        text: std::sync::Arc<str>,
+    },
+    SaveRename(panes::refactor::RenameSave),
     ImageClipboard(std::sync::Arc<[u8]>),
-    ToolHealth(u64),
+    ToolHealth {
+        id: u64,
+        tool: Option<String>,
+    },
     Search(SearchRequest),
     Open(OpenDocument),
     Explorer(ExplorerRequest),
@@ -172,9 +184,12 @@ pub enum Effect {
 pub(crate) const CLIPBOARD_COPY_LIMIT: usize = 64 * 1024;
 pub(crate) const CLIPBOARD_COPY_TOO_LARGE: &str = "Clipboard copy exceeds 64 KiB";
 
-#[derive(Clone, Copy)]
 enum ClipboardRequest {
     Copy,
+    Cut,
+    Yank(yank::PendingYank),
+    QuickfixYank(yank::PendingYank),
+    Export,
     Paste { revision: u64, cursor: usize },
     CanceledPaste,
 }
@@ -201,7 +216,7 @@ pub struct Workspace {
     pub registers: Registers,
     pub message: String,
     coaching: coaching::Coaching,
-    coverage: Option<coverage::Coverage>,
+    explorations: coverage::Explorations,
     completion: Option<completion::Completion>,
     completion_id: u64,
     usage: usage::Usage,
@@ -211,6 +226,8 @@ pub struct Workspace {
     pub history_selection: Option<usize>,
     pub(crate) preview: Option<preview::Preview>,
     picker: Option<Picker>,
+    coverage_menu: coverage::menu::Menu,
+    last_picker: Option<picker::LastPicker>,
     lookups: lookups::LookupState,
     symbol_outline: Option<crate::lsp::SymbolOutline>,
     formatting: Option<format::FormatOrigin>,
@@ -227,6 +244,8 @@ pub struct Workspace {
     saving: bool,
     reloading: Option<(DocumentId, bool)>,
     clipboard_request: Option<ClipboardRequest>,
+    last_cut: Option<RegisterValue>,
+    oversized_copy: Option<std::sync::Arc<str>>,
     insert_origin: usize,
     pending_recipe: Option<(u64, Vec<Command>)>,
     last_recipe: Vec<Command>,
@@ -239,6 +258,7 @@ pub struct Workspace {
     file_positions: file_positions::FilePositions,
     bookmarks: resume::Bookmarks,
     terminals: terminals::TerminalBuffers,
+    agent_choice: Option<panes::AgentChoice>,
     nest: panes::Nest,
     pi: panes::Pi,
     project_root: Option<std::path::PathBuf>,
@@ -259,7 +279,7 @@ impl Workspace {
             registers: Registers::default(),
             message,
             coaching: coaching::Coaching::default(),
-            coverage: None,
+            explorations: coverage::Explorations::default(),
             completion: None,
             completion_id: 0,
             usage: usage::Usage::default(),
@@ -269,6 +289,8 @@ impl Workspace {
             history_selection: None,
             preview: None,
             picker: None,
+            coverage_menu: coverage::menu::Menu::default(),
+            last_picker: None,
             lookups: lookups::LookupState::default(),
             symbol_outline: None,
             formatting: None,
@@ -285,6 +307,8 @@ impl Workspace {
             saving: false,
             reloading: None,
             clipboard_request: None,
+            last_cut: None,
+            oversized_copy: None,
             insert_origin: 0,
             pending_recipe: None,
             last_recipe: Vec::new(),
@@ -297,6 +321,7 @@ impl Workspace {
             file_positions: file_positions::FilePositions::default(),
             bookmarks: resume::Bookmarks::default(),
             terminals: terminals::TerminalBuffers::default(),
+            agent_choice: None,
             nest: panes::Nest::default(),
             pi: panes::Pi::default(),
             project_root: None,
@@ -322,10 +347,18 @@ impl Workspace {
     }
 
     pub fn handle(&mut self, input: Input) -> Option<Effect> {
+        self.track_coverage_input(|workspace| workspace.handle_input(input))
+    }
+
+    fn handle_input(&mut self, input: Input) -> Option<Effect> {
+        self.coaching.last_key = Some(std::time::Instant::now());
         // A reply must never consume a newer key or land after a context
         // changed and then returned to the same cursor and mode.
+        self.git.review_allowed = false;
+        if self.reviewing_git_stage() {
+            return self.git_stage_review_input(input);
+        }
         self.fence_occurrences(&input);
-        self.fence_coverage();
         self.cancel_clipboard_paste();
         if self.release_nest_navigation(&input) || self.discard_rejected_insert_input(&input) {
             return None;
@@ -335,6 +368,7 @@ impl Workspace {
                 self.cancel_search();
                 self.modal.cancel_pending();
                 self.message.clear();
+                self.stop_recording("search canceled");
             }
             return None;
         }
@@ -346,7 +380,11 @@ impl Workspace {
             self.message = "Wait for explorer changes to finish".into();
             return None;
         }
-        self.message.clear();
+        // A second key can arrive before a frontend drains the previous result.
+        self.take_feedback();
+        if self.coverage_menu_open() {
+            return self.coverage_menu_input(input);
+        }
         if self.command_opening() {
             if matches!(input, Input::Escape | Input::Control('c')) {
                 self.cancel_open();
@@ -366,8 +404,15 @@ impl Workspace {
         if self.terminal_input_mode() {
             return self.handle_terminal_input(input);
         }
+        if self.agent_choice.is_some() {
+            return self.agent_choice_input(input);
+        }
         if self.confirming_buffer_close() {
             return self.buffer_close_input(input);
+        }
+        if self.disk_comparison().is_some() || self.comparison_pending() {
+            self.disk_comparison_input(input);
+            return None;
         }
         if self.has_refactor_input() {
             return self.handle_refactor_input(input);
@@ -435,6 +480,10 @@ impl Workspace {
                 Input::End => self.history_selection = Some(self.document.history_len() - 1),
                 _ => {}
             }
+            return None;
+        }
+        if input == Input::Control('s') && self.draft_capacity().is_some() {
+            self.retain_agent_draft();
             return None;
         }
         if let Some(effect) = self.nest_draft_input(&input) {
@@ -1310,20 +1359,17 @@ impl Workspace {
                     RegisterKind::Characterwise
                 },
             );
-            if Self::yank_feedback(operator, register) {
-                let shape = if linewise {
-                    let last = if start == end {
-                        end
-                    } else {
-                        self.document.previous_grapheme(end)
-                    };
-                    YankShape::Lines(self.document.line_of(start)..=self.document.line_of(last))
+            let shape = if linewise {
+                let last = if start == end {
+                    end
                 } else {
-                    YankShape::Bytes(start..end)
+                    self.document.previous_grapheme(end)
                 };
-                self.mark_yank(shape);
-            }
-            return self.finish_yank(operator, register, value);
+                YankShape::Lines(self.document.line_of(start)..=self.document.line_of(last))
+            } else {
+                YankShape::Bytes(start..end)
+            };
+            return self.finish_yank(operator, register, value, shape);
         }
         let value = RegisterValue::new(
             &self.document.slice(register_start..end),
@@ -1350,15 +1396,9 @@ impl Workspace {
         let revision = self.document.revision();
         self.edit(start..end, String::new(), start);
         if self.document.revision() != revision {
-            return self.store_operator_value(register, value, false);
+            return self.store_cut(register, value);
         }
         None
-    }
-
-    fn yank_feedback(operator: Operator, register: Option<RegisterName>) -> bool {
-        operator == Operator::Yank
-            && !matches!(register, Some(RegisterName::CLIPBOARD))
-            && register != RegisterName::parse('_')
     }
 
     fn finish_yank(
@@ -1366,27 +1406,33 @@ impl Workspace {
         operator: Operator,
         register: Option<RegisterName>,
         value: RegisterValue,
+        shape: YankShape,
     ) -> Option<Effect> {
-        if operator == Operator::ClipboardYank {
-            self.copy_to_clipboard(value.text().to_owned())
-        } else {
-            self.store_operator_value(register, value, true)
+        if operator == Operator::ClipboardYank || register == Some(RegisterName::CLIPBOARD) {
+            let effect = self.copy_to_clipboard(value.text().to_owned())?;
+            self.clipboard_request = Some(ClipboardRequest::Yank(self.pending_yank(shape)));
+            return Some(effect);
         }
+        if register != RegisterName::parse('_') {
+            self.mark_yank(shape);
+        }
+        self.registers.write(register, value, true);
+        None
     }
 
-    fn store_operator_value(
+    fn store_cut(
         &mut self,
         register: Option<RegisterName>,
         value: RegisterValue,
-        yank: bool,
     ) -> Option<Effect> {
         if register == Some(RegisterName::CLIPBOARD) {
             // Repeat the edit, not the explicit external clipboard write.
             if !self.repeating {
-                return self.copy_to_clipboard(value.text().to_owned());
+                self.last_cut = Some(value);
+                return self.send_last_cut();
             }
         } else {
-            self.registers.write(register, value, yank);
+            self.registers.write(register, value, false);
         }
         None
     }
@@ -1652,7 +1698,14 @@ impl Workspace {
                 | Command::SearchSelection
                 | Command::SearchWord { .. }
         ) {
-            self.invalidate_macro_recording();
+            if !self.macros.route(&command, &mut self.message) {
+                return None;
+            }
+            if self.prompt_limit.is_some() {
+                self.invalidate_macro_recording();
+            } else {
+                self.capture_macro_command(&command);
+            }
         }
         match command {
             Command::Search {
@@ -1715,16 +1768,33 @@ impl Workspace {
         if !self.macros.route(&command, &mut self.message) {
             return None;
         }
+        let recording = self.recording_macro().is_some();
         self.capture_macro_command(&command);
+        // Keep the rejection visible even when the action has its own feedback.
+        let rejection = (recording && self.recording_macro().is_none())
+            .then(|| std::mem::take(&mut self.message));
+        let effect = self.execute_recorded(command, import);
+        if let Some(mut notice) = rejection {
+            if !self.message.is_empty() {
+                notice.push_str("; ");
+                notice.push_str(&self.message);
+            }
+            self.message = notice;
+        }
+        effect
+    }
+
+    fn execute_recorded(
+        &mut self,
+        command: Command,
+        import: Vec<crate::document::Edit>,
+    ) -> Option<Effect> {
         match command {
             Command::RecordMacro(name) => {
                 self.record_macro(name);
                 return None;
             }
-            Command::PlayMacro { name, count } => {
-                self.play_macro(name, count);
-                return None;
-            }
+            Command::PlayMacro { name, count } => return self.play_macro(name, count),
             Command::RepeatEx => return self.repeat_ex(),
             _ => {}
         }
@@ -2246,6 +2316,7 @@ impl Workspace {
                 | Delete
                 | DeleteWordBackward
                 | DeleteToLineStart
+                | AcceptCompletion { call: None, .. }
                 | NextCallArgument
         ) {
             self.call = None;
@@ -2326,19 +2397,28 @@ impl Workspace {
                 | SpellSuggestions
                 | AddSpelling
                 | PickRecentFiles
+                | ResumePicker
                 | PickProjects
                 | PickBookmarks
                 | BookmarkCurrent
                 | VisitBookmark(_)
                 | OpenTerminal
+                | HideTerminal
+                | StopTerminal
+                | RestartTerminal
                 | ProjectTerminal
                 | ToggleBottomTerminal
                 | LazyGit
                 | ShowHistory
                 | ShowUsage
-                | ShowHealth
+                | ShowMessages
+                | ShowHealth(_)
                 | VisitHistory(_)
                 | CopyClipboard
+                | RetryCut
+                | PutCut
+                | ExportCopy(_)
+                | RenameReview
                 | CopyPath
                 | CopyLink
                 | ShowCwd
@@ -2679,6 +2759,12 @@ impl Workspace {
                 self.open_insert_line(above, &leader);
             }
             EnterInsert(placement) | CountedInsert { placement, .. } => {
+                if self.is_explorer(self.active_document_id())
+                    && matches!(placement, Placement::Above | Placement::Below)
+                {
+                    self.new_explorer_entry(placement == Placement::Above);
+                    return None;
+                }
                 self.begin_insert();
                 let line = self.cursor_line();
                 match placement {
@@ -2825,6 +2911,7 @@ impl Workspace {
                     .document
                     .undo_observing(|s, r, i| self.panes.map_views(s, r, i, None))
                 {
+                    self.sync_explorer_history();
                     self.panes.normalize_views(&self.document, true);
                     self.take_selection();
                     self.view.previous_selection = None;
@@ -2840,6 +2927,7 @@ impl Workspace {
                     .document
                     .redo_observing(|s, r, i| self.panes.map_views(s, r, i, None))
                 {
+                    self.sync_explorer_history();
                     self.panes.normalize_views(&self.document, true);
                     self.take_selection();
                     self.view.previous_selection = None;
@@ -2878,6 +2966,27 @@ impl Workspace {
                 };
                 return self.copy_to_clipboard(path.to_owned());
             }
+            RenameReview => self.show_rename_review(),
+            RetryCut => return self.send_last_cut(),
+            PutCut => {
+                if let Some(value) = self.last_cut.clone() {
+                    self.put_value(&value, false, false, 1);
+                } else {
+                    self.message = "No clipboard cut to recover".into();
+                }
+            }
+            ExportCopy(path) => {
+                if self.clipboard_request.is_some() {
+                    self.message = "Clipboard request already in progress".into();
+                    return None;
+                }
+                let Some(text) = self.oversized_copy.clone() else {
+                    self.message = "No oversized copy to export".into();
+                    return None;
+                };
+                self.clipboard_request = Some(ClipboardRequest::Export);
+                return Some(Effect::ExportCopy { path, text });
+            }
             CopyClipboard | PasteClipboard => {
                 if self.clipboard_request.is_some() {
                     self.message = "Clipboard request already in progress".into();
@@ -2898,7 +3007,8 @@ impl Workspace {
             }
             ShowHistory => self.history_selection = Some(self.document.current_history_id()),
             ShowUsage => self.show_usage(),
-            ShowHealth => return self.show_health(),
+            ShowMessages => self.show_messages(),
+            ShowHealth(tool) => return self.show_health(tool),
             PickFilesystem => return self.start_filesystem_picker(),
             PickDiagnostics => return self.start_diagnostics_picker(),
             PickChangedFiles => return self.start_changed_files_picker(),
@@ -2940,10 +3050,22 @@ impl Workspace {
             GrepWord => return self.start_word_grep(),
             LiveGrep { whole_word } => self.start_live_grep(whole_word),
             PickRecentFiles => return self.start_recent_files(),
+            ResumePicker => return self.resume_picker(),
             PickProjects => return self.start_projects(),
             PickBookmarks => return self.start_bookmark_picker(),
             BookmarkCurrent => self.mark_file(),
             OpenTerminal => self.start_terminal(),
+            HideTerminal | StopTerminal | RestartTerminal => {
+                if !self.is_terminal_buffer(self.active_document_id()) {
+                    self.message = "Focus a terminal buffer first".into();
+                } else if command == HideTerminal {
+                    self.hide_terminal();
+                } else if command == StopTerminal {
+                    self.close_exited_shell(self.active_document_id());
+                } else {
+                    self.restart_terminal();
+                }
+            }
             ProjectTerminal => self.project_terminal(),
             ToggleBottomTerminal => self.toggle_bottom_terminal(),
             LazyGit => return self.start_lazygit(),
@@ -2955,6 +3077,7 @@ impl Workspace {
                     .document
                     .visit_history_observing(id, |s, r, i| self.panes.map_views(s, r, i, None))
                 {
+                    self.sync_explorer_history();
                     self.panes.normalize_views(&self.document, true);
                     self.history_selection = None;
                     self.take_selection();
@@ -2966,13 +3089,8 @@ impl Workspace {
             }
             Reload { discard_edits } => return self.start_reload(discard_edits),
             Save | SaveQuit => {
-                if self.document.is_nest_draft() {
-                    self.message =
-                        "Nest drafts stay in memory; Ctrl-s follow-up, Ctrl-g steer".into();
-                    return None;
-                }
-                if self.document.is_pi_draft() {
-                    self.message = "Pi drafts stay in memory; Ctrl-s sends".into();
+                if self.draft_capacity().is_some() {
+                    self.retain_agent_draft();
                     return None;
                 }
                 if self.is_reloading(self.active_document_id()) {
@@ -2982,6 +3100,14 @@ impl Workspace {
                 self.finish_visual_change();
                 if self.saving {
                     self.message = "A save is already in progress".into();
+                    return None;
+                }
+                if self.document.path().is_none() {
+                    self.ask_destination(if command == SaveQuit {
+                        panes::SaveIntent::Quit
+                    } else {
+                        panes::SaveIntent::Save
+                    });
                     return None;
                 }
                 match self.document.prepare_save(self.view.cursor) {
@@ -3028,13 +3154,30 @@ impl Workspace {
         ready
     }
 
+    fn send_last_cut(&mut self) -> Option<Effect> {
+        let Some(value) = &self.last_cut else {
+            self.message = "No clipboard cut to retry".into();
+            return None;
+        };
+        let effect = self.copy_to_clipboard(value.text().to_owned())?;
+        self.clipboard_request = Some(ClipboardRequest::Cut);
+        Some(effect)
+    }
+
     fn clipboard_copy_ready(&mut self, text: &str) -> bool {
-        if text.len() > CLIPBOARD_COPY_LIMIT {
-            self.message = CLIPBOARD_COPY_TOO_LARGE.into();
-            return false;
-        }
         if self.clipboard_request.is_some() {
             self.message = "Clipboard request already in progress".into();
+            return false;
+        }
+        self.oversized_copy = None;
+        if text.len() > CLIPBOARD_COPY_LIMIT {
+            self.message = CLIPBOARD_COPY_TOO_LARGE.into();
+            if text.len() <= 16 * 1024 * 1024 {
+                self.oversized_copy = Some(text.into());
+                self.message.push_str("; export with :copyfile PATH");
+            } else {
+                self.message.push_str("; file export limited to 16 MiB");
+            }
             return false;
         }
         true
@@ -3060,6 +3203,25 @@ impl Workspace {
         match (request, result) {
             (ClipboardRequest::CanceledPaste, _) => {
                 self.message = "Clipboard paste canceled (editing context changed)".into()
+            }
+            (ClipboardRequest::Export, Ok(None)) => {
+                self.oversized_copy = None;
+                self.message = "Exported oversized copy".into();
+            }
+            (ClipboardRequest::Export, Err(error)) => {
+                self.message = format!("Export failed: {error}; retry :copyfile PATH");
+            }
+            (ClipboardRequest::Cut, Ok(None)) => {
+                self.message = "Cut sent (unconfirmed); :putcut or :retrycut".into();
+            }
+            (ClipboardRequest::Cut, Err(error)) => {
+                self.message = format!("Cut retained; :putcut or :retrycut — {error}");
+            }
+            (ClipboardRequest::Yank(pending), Ok(None)) => self.finish_sent_yank(pending),
+            (ClipboardRequest::QuickfixYank(pending), Ok(None)) => {
+                if let Some(buffer) = self.quickfix_buffer_mut() {
+                    buffer.finish_sent_yank(pending);
+                }
             }
             (_, Err(error)) => self.message = format!("Clipboard: {error}"),
             (ClipboardRequest::Copy, Ok(None)) => {}
@@ -3087,7 +3249,10 @@ impl Workspace {
     }
 
     pub fn prepare_file_check(&self) -> Option<FileCheck> {
-        if self.saving || self.is_reloading(self.active_document_id()) {
+        if self.saving
+            || self.is_reloading(self.active_document_id())
+            || self.disk_comparison().is_some()
+        {
             None
         } else {
             self.document.prepare_file_check()
@@ -3096,7 +3261,10 @@ impl Workspace {
 
     pub fn finish_file_check(&mut self, result: io::Result<FileObservation>) {
         // A save owns the disk baseline until its completion is processed.
-        if self.saving || self.is_reloading(self.active_document_id()) {
+        if self.saving
+            || self.is_reloading(self.active_document_id())
+            || self.disk_comparison().is_some()
+        {
             return;
         }
         let change = result.and_then(|observation| self.document.observe_file(observation));
@@ -3139,11 +3307,11 @@ impl Workspace {
             change if explicit => self.message = explicit_reload_message(change),
             Ok(ExternalChange::Conflict) => {
                 self.message =
-                    "File changed on disk; unsaved edits preserved; save will be refused".into();
+                    "File changed on disk; unsaved edits preserved; save will be refused · :compare · :w PATH · :e! reload".into();
             }
             Ok(ExternalChange::Missing) => {
                 self.message =
-                    "File removed from disk; document preserved; save will be refused".into();
+                    "File removed from disk; document preserved; save will be refused · :recreate or :w PATH".into();
             }
             Err(error) => self.message = format!("File check failed: {error}"),
         }
@@ -3153,7 +3321,12 @@ impl Workspace {
         self.saving = false;
         match result {
             Ok(saved) => {
+                let copy = self.document.path().is_some_and(|path| path != saved.path);
                 self.document.finish_save(saved);
+                if copy {
+                    self.message = "Copy written; original buffer unchanged".into();
+                    return;
+                }
                 self.message = "Written".into();
                 let warning = self.document.take_history_warning();
                 if quit_after {

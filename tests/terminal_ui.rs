@@ -2,17 +2,40 @@ use den::{
     document::Document,
     editing::{Input, Mode},
     terminal_ui::{self, FrontendEvent},
+    theme::Theme,
     workspace::{Effect, SearchWorker, Workspace},
 };
 use ratatui::{
     Terminal,
     backend::{Backend, TestBackend},
     layout::Position,
+    style::Color,
 };
 use ratatui_termina::termina::{
     Event,
     event::{KeyCode, KeyEvent, KeyEventKind, Modifiers},
 };
+
+#[test]
+fn rejected_comment_keeps_the_escape_hint_after_the_toast_is_gone() {
+    let mut w = Workspace::new(Document::from_text("unchanged"));
+    let mut terminal = Terminal::new(TestBackend::new(64, 8)).unwrap();
+    for key in "gcOddQ".chars() {
+        w.handle(Input::Char(key));
+    }
+    w.message.clear();
+    draw_document(&mut terminal, &mut w);
+    let status = |terminal: &Terminal<TestBackend>| {
+        let buffer = terminal.backend().buffer();
+        (0..64).map(|x| buffer[(x, 7)].symbol()).collect::<String>()
+    };
+    assert!(status(&terminal).contains("Can't comment here · Esc to resume"));
+    assert_eq!(w.document.line(0), "unchanged");
+    assert!(!w.should_quit);
+    w.handle(Input::Escape);
+    draw_document(&mut terminal, &mut w);
+    assert!(status(&terminal).contains("NORMAL"));
+}
 
 #[test]
 fn command_suggestions_paint_below_the_prompt_and_scroll_to_the_selection() {
@@ -32,8 +55,8 @@ fn command_suggestions_paint_below_the_prompt_and_scroll_to_the_selection() {
     let buffer = terminal.backend().buffer();
     let row = |y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
     assert!(row(3).contains("│:"));
-    assert!(!row(3).contains("gitdiff"));
-    assert!(row(2).contains("Tab copy · Enter runs input"));
+    assert!(row(3).contains(":gitdiff --unified"));
+    assert!(row(2).contains("Esc restore · Tab keep · Enter runs input"));
     assert!(row(4).contains(":gitdiff --unified"));
     assert!(row(5).contains(":gitdiff --here"));
     assert_eq!(
@@ -57,6 +80,8 @@ fn command_suggestions_paint_below_the_prompt_and_scroll_to_the_selection() {
     let mut tiny = Terminal::new(TestBackend::new(3, 3)).unwrap();
     draw_document(&mut tiny, &mut w);
     w.handle(Input::Tab);
+    assert_eq!(w.prompt().unwrap().text, "gitdiff --unified");
+    w.handle(Input::Escape);
     assert_eq!(w.prompt().unwrap().text, "");
 }
 
@@ -89,6 +114,35 @@ fn mixed_command_suggestions_label_history_and_built_ins_without_copying_labels(
     }
     w.handle(Input::Tab);
     assert_eq!(w.prompt().unwrap().text, "gitdiffrefresh");
+}
+
+#[test]
+fn scratch_write_prompt_shows_the_destination_and_labels_path_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = Workspace::new(Document::from_text("notes"));
+    w.handle(Input::Control('s'));
+    assert_eq!(w.prompt().unwrap().text, "w ");
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(
+        w.prompt_suggestions().unwrap().path_directory(),
+        Some(cwd.as_path())
+    );
+    let path = dir.path().join("notes file.txt");
+    std::fs::write(&path, "existing").unwrap();
+    w.handle(Input::Paste(format!("{}/no", dir.path().display())));
+    let request = w.next_prompt_path_completion().unwrap();
+    w.finish_completion(request.run());
+    let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    draw_document(&mut terminal, &mut w);
+    let buffer = terminal.backend().buffer();
+    let row = |y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+    assert!(row(4).contains("Path│"));
+    assert!(row(5).contains(dir.path().file_name().unwrap().to_str().unwrap()));
+    w.handle(Input::Down);
+    assert_eq!(w.prompt().unwrap().text, format!("w {}", path.display()));
+    w.handle(Input::Control('c'));
+    assert!(w.prompt().is_none());
+    assert_eq!(w.document.snapshot().to_string(), "notes");
 }
 
 #[test]
@@ -293,7 +347,82 @@ fn ordinary_yanks_pulse_only_over_the_copied_text_and_expire() {
     for c in " yy".chars() {
         w.handle(Input::Char(c));
     }
-    assert!(w.yank_deadline().is_none()); // The clipboard operation is separate.
+    assert!(w.yank_deadline().is_none()); // Wait for a successful send.
+    w.finish_clipboard(Ok(None));
+    draw_document(&mut terminal, &mut w);
+    assert!(marked(&terminal, 2, 0));
+    w.expire_yank(Instant::now() + Duration::from_secs(1));
+    for c in "\"+yy".chars() {
+        w.handle(Input::Char(c));
+    }
+    w.finish_clipboard(Err(std::io::Error::other("write failed")));
+    assert!(w.yank_deadline().is_none());
+}
+
+#[test]
+fn empty_startup_hint_is_presentation_only_and_retires_on_input() {
+    let mut w = Workspace::new(Document::from_text(""));
+    let mut terminal = Terminal::new(TestBackend::new(54, 8)).unwrap();
+    let mut screen = |w: &mut Workspace| -> String {
+        let frame = draw_document(&mut terminal, w);
+        frame
+            .buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    };
+    assert!(screen(&mut w).contains("sk  Find a shortcut"));
+    assert!(w.document.is_empty());
+    assert!(!w.document.is_dirty());
+    w.handle(Input::Char('i'));
+    assert!(!screen(&mut w).contains("Find a shortcut"));
+    w.handle(Input::Escape);
+    assert!(!screen(&mut w).contains("Find a shortcut"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty.txt");
+    std::fs::write(&path, "").unwrap();
+    assert!(!screen(&mut Workspace::open(&path).unwrap()).contains("Find a shortcut"));
+}
+
+#[test]
+fn messages_recall_a_missing_tool_remedy_after_coaching_without_retrying() {
+    let mut w = Workspace::new(Document::from_text("abcd"));
+    w.message = den::workspace::tool_start_error("ty", None, std::io::ErrorKind::NotFound.into())
+        .to_string();
+    assert!(w.take_feedback().contains(":health ty"));
+    for c in "lhx".chars() {
+        w.handle(Input::Char(c));
+    }
+    assert!(w.take_shortcut_tip().is_some());
+    let command = |w: &mut Workspace, text: &str| {
+        w.handle(Input::Char(':'));
+        w.handle(Input::Paste(text.into()));
+        w.handle(Input::Enter)
+    };
+    assert!(command(&mut w, "messages").is_none());
+    let mut term = Terminal::new(TestBackend::new(52, 8)).unwrap();
+    let frame = draw_document(&mut term, &mut w);
+    let text: String = frame
+        .buffer
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains("MESSAGES"));
+    assert!(text.contains("ty not found on PATH; :health ty"));
+    assert!(text.contains("local words"));
+    assert!(!text.contains("Tip:"));
+    w.handle(Input::Char('x'));
+    w.handle(Input::Char('q'));
+    assert_eq!(w.document.line(0), "bcd");
+    let Some(Effect::ToolHealth {
+        tool: Some(tool), ..
+    }) = command(&mut w, "health ty")
+    else {
+        panic!("expected targeted health request")
+    };
+    assert_eq!(tool, "ty");
 }
 
 #[test]
@@ -304,7 +433,7 @@ fn tool_health_is_read_only_and_ignores_results_from_closed_reports() {
         for c in ":health".chars() {
             w.handle(Input::Char(c));
         }
-        let Some(Effect::ToolHealth(id)) = w.handle(Input::Enter) else {
+        let Some(Effect::ToolHealth { id, tool: None }) = w.handle(Input::Enter) else {
             panic!("expected health effect")
         };
         id
@@ -313,13 +442,20 @@ fn tool_health_is_read_only_and_ignores_results_from_closed_reports() {
     w.handle(Input::Escape);
     let second = open(&mut w);
     w.finish_health(first, vec!["old result".into()]);
-    w.finish_health(second, vec!["current result".into()]);
+    w.finish_health(
+        second,
+        vec!["current result".into(), "x".repeat(45) + ":e PATH"],
+    );
     w.finish_health(first, vec!["old result".into()]);
     w.handle(Input::Char('x'));
     draw_document(&mut terminal, &mut w);
     let buffer = terminal.backend().buffer();
     let row = |y| (0..45).map(|x| buffer[(x, y)].symbol()).collect::<String>();
     assert!(row(0).contains("current result"));
+    assert!(
+        row(2).contains(":e PATH"),
+        "health recovery wraps rather than clipping"
+    );
     assert!(row(9).contains("HEALTH"));
     w.handle(Input::Char('q'));
     w.finish_health(second, vec!["late result".into()]);
@@ -681,7 +817,9 @@ fn status_file_path_follows_the_effective_project_without_rewriting_the_buffer_p
     std::fs::write(&path, "fn main() {}\n").unwrap();
     let path = path.canonicalize().unwrap();
     let mut w = Workspace::open(&path).unwrap();
-    let width = u16::try_from(path.as_os_str().len() + 24).unwrap().max(120);
+    let width = u16::try_from(2 * path.as_os_str().len() + 48)
+        .unwrap()
+        .max(120);
     let mut terminal = Terminal::new(TestBackend::new(width, 10)).unwrap();
     let status = |terminal: &mut Terminal<TestBackend>, w: &mut Workspace| -> String {
         terminal
@@ -698,7 +836,10 @@ fn status_file_path_follows_the_effective_project_without_rewriting_the_buffer_p
         assert!(w.handle(Input::Enter).is_none());
     };
     project(&mut w, format!("project {}", source.display()));
-    assert!(status(&mut terminal, &mut w).starts_with(" NORMAL  example.rs "));
+    assert!(status(&mut terminal, &mut w).starts_with(&format!(
+        " NORMAL  [pin: {}] example.rs ",
+        source.canonicalize().unwrap().display()
+    )));
     let outside = dir.path().join("project-other");
     std::fs::create_dir(&outside).unwrap();
     project(&mut w, format!("project {}", outside.display()));
@@ -708,13 +849,46 @@ fn status_file_path_follows_the_effective_project_without_rewriting_the_buffer_p
             || path.clone(),
             |relative| std::path::Path::new("~").join(relative),
         );
-    assert!(
-        status(&mut terminal, &mut w)
-            .starts_with(&format!(" NORMAL  {} ", outside_label.display()))
-    );
+    assert!(status(&mut terminal, &mut w).starts_with(&format!(
+        " NORMAL  [pin: {}] {} ",
+        outside.canonicalize().unwrap().display(),
+        outside_label.display()
+    )));
     project(&mut w, "project!".into());
     assert!(status(&mut terminal, &mut w).starts_with(" NORMAL  src/example.rs "));
     assert_eq!(w.document.path(), Some(path.as_path()));
+}
+
+#[test]
+fn narrow_status_keeps_the_project_pin_and_dirty_file_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir
+        .path()
+        .join("project-directories".repeat(3))
+        .join("manual");
+    let work = dir.path().join("document-directories".repeat(3));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let path = work.join("draft.md");
+    std::fs::write(&path, "draft\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    w.handle(Input::Char(':'));
+    w.handle(Input::Paste(format!("project {}", root.display())));
+    assert!(w.handle(Input::Enter).is_none());
+    w.handle(Input::Char('x'));
+
+    for width in [64, 40] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 14)).unwrap();
+        terminal
+            .draw(|frame| terminal_ui::render(frame, &mut w))
+            .unwrap();
+        let status: String = (0..width)
+            .map(|x| terminal.backend().buffer()[(x, 13)].symbol())
+            .collect();
+        assert!(status.starts_with(" NORMAL  [pin: …"), "{status}");
+        assert!(status.contains("manual] draft.md [+]"), "{status}");
+        assert!(status.ends_with(" 1:1"), "{status}");
+    }
 }
 
 #[test]
@@ -833,6 +1007,12 @@ fn local_search_mode_uses_a_badge_or_compact_status_fallback() {
         assert_eq!(cell.fg, Color::from(theme.syntax.operator));
         assert_eq!(cell.bg, Color::from(theme.picker_preview_line));
         assert!(cell.modifier.contains(Modifier::ITALIC));
+        assert!(row(4).contains("Ctrl-y"));
+        assert!(row(4).contains(if mode == "Regex" {
+            "match case"
+        } else {
+            "smart · ignore case"
+        }));
         assert!(row(23).starts_with(" SEARCH · INSERT  "));
         assert!(!row(23).contains(mode));
         assert!(row(23).ends_with("1/2  1:5"), "{}", row(23));
@@ -853,6 +1033,117 @@ fn local_search_mode_uses_a_badge_or_compact_status_fallback() {
     });
     assert!(rows.next().unwrap().contains("/two"));
     assert!(rows.next_back().unwrap().starts_with("Fuzzy INSERT"));
+}
+
+#[test]
+fn substitution_review_shows_the_change_and_decisions_before_editing() {
+    let mut w = Workspace::new(Document::from_text("cat cat"));
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    w.handle(Input::Char(':'));
+    let Some(Effect::Search(scan)) = w.handle(Input::Paste("%s/cat/dog/gc".into())) else {
+        panic!("expected preview request");
+    };
+    w.finish_search(SearchWorker::default().run(scan));
+    w.handle(Input::Enter);
+    draw_document(&mut terminal, &mut w);
+    let buffer = terminal.backend().buffer();
+    let row = |y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+    assert!((1..23).any(|y| row(y).contains(r#""cat" → "dog""#)));
+    assert!(row(23).contains("y replace · n skip · a all"));
+    assert!(row(23).contains("1/2"));
+    assert!(row(0).contains("cat cat"));
+    assert_eq!(
+        buffer[(2, 0)].bg,
+        Color::from(Theme::MACCHIATO.search_match)
+    );
+    assert_ne!(
+        buffer[(6, 0)].bg,
+        Color::from(Theme::MACCHIATO.search_match)
+    );
+    w.handle(Input::Char('n'));
+    draw_document(&mut terminal, &mut w);
+    let buffer = terminal.backend().buffer();
+    assert_ne!(
+        buffer[(2, 0)].bg,
+        Color::from(Theme::MACCHIATO.search_match)
+    );
+    assert_eq!(
+        buffer[(6, 0)].bg,
+        Color::from(Theme::MACCHIATO.search_match)
+    );
+    assert_eq!(w.document.snapshot().to_string(), "cat cat");
+}
+
+#[test]
+fn substitution_projects_changed_text_and_highlights_in_the_focused_pane_only() {
+    let source = "Release checklist\n\nTODO review the notes\nTODO test the build\nTODO publish\n";
+    for split in [false, true] {
+        let mut w = Workspace::new(Document::from_text(source));
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        draw_document(&mut terminal, &mut w);
+        if split {
+            w.handle(Input::Char(':'));
+            w.handle(Input::Paste("vsplit".into()));
+            w.handle(Input::Enter);
+            w.handle(Input::Control('w'));
+            w.handle(Input::Char('h'));
+        }
+        for key in "3G:".chars() {
+            w.handle(Input::Char(key));
+        }
+        let Some(Effect::Search(scan)) = w.handle(Input::Paste("%s/TODO/DONE/g".into())) else {
+            panic!("expected preview request");
+        };
+        w.finish_search(SearchWorker::default().run(scan));
+        let content_row = 2;
+        let frame = draw_document(&mut terminal, &mut w);
+        let row: String = (0..frame.buffer.area.width)
+            .map(|x| frame.buffer[(x, content_row)].symbol())
+            .collect();
+        assert!(
+            row.contains("DONE review the notes"),
+            "split={split}: {row:?}"
+        );
+        assert_eq!(row.contains("TODO review the notes"), split);
+        assert_eq!(
+            frame.buffer[(2, content_row)].bg,
+            Color::from(Theme::MACCHIATO.search_match)
+        );
+        assert_eq!(w.document.snapshot().to_string(), source);
+        assert!(!w.document.is_dirty());
+
+        w.handle(Input::Control('c'));
+        let frame = draw_document(&mut terminal, &mut w);
+        let row: String = (0..30)
+            .map(|x| frame.buffer[(x, content_row)].symbol())
+            .collect();
+        assert!(row.contains("TODO review the notes"), "{row:?}");
+        assert_eq!(w.cursor_line(), 2);
+    }
+}
+
+#[test]
+fn substitution_errors_and_unsupported_reuse_are_visible_without_a_toast() {
+    for command in ["%s/foo/bar/gi", "%s//bar/g", "%s/foo/\\1/g", "%s/[/bar/"] {
+        let mut w = Workspace::new(Document::from_text("foo foo"));
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        w.handle(Input::Char(':'));
+        if let Some(Effect::Search(request)) = w.handle(Input::Paste(command.into())) {
+            w.finish_search(SearchWorker::default().run(request));
+        }
+        w.handle(Input::Enter);
+        let frame = draw_document(&mut terminal, &mut w);
+        let status: String = (0..80).map(|x| frame.buffer[(x, 9)].symbol()).collect();
+        let feedback = match command {
+            "%s/foo/bar/gi" => "Unsupported substitute flag",
+            "%s//bar/g" => "No previous local search",
+            "%s/foo/\\1/g" => "Unsupported substitute replacement escape",
+            _ => "Invalid pattern",
+        };
+        assert!(status.contains(feedback), "{status:?}");
+        assert!(w.prompt().is_some());
+        assert_eq!(w.document.snapshot().to_string(), "foo foo");
+    }
 }
 
 #[test]
@@ -1378,6 +1669,11 @@ fn document_control_characters_are_not_written_as_terminal_commands() {
 
 #[test]
 fn input_translation_handles_control_shift_repeat_release_and_paste() {
+    let send = KeyEvent::new(KeyCode::Enter, Modifiers::CONTROL);
+    assert!(matches!(
+        terminal_ui::translate(Event::Key(send)),
+        Some(FrontendEvent::Input(Input::Control('\r')))
+    ));
     let mut key = KeyEvent::new(KeyCode::Char('S'), Modifiers::NONE);
     key.modifiers = Modifiers::CONTROL | Modifiers::SHIFT;
     assert!(matches!(

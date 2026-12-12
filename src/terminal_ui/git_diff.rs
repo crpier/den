@@ -1,6 +1,12 @@
 use super::{Document, DocumentStyle, DocumentView, Theme, Viewport, picker, safe_text};
+pub(super) use crate::workspace::coverage::diff::WorkingRow;
 use crate::workspace::{
-    DiffChange, DiffContextLine, DiffHunk, DiffLine, DiffViewer, diff_visible_lines,
+    DiffChange, DiffContextLine, DiffLine, DiffViewer, PreviewContent, Workspace,
+    coverage::{
+        FileCoverage,
+        diff::{ReviewSpec, display_changes, working_rows},
+    },
+    diff_visible_lines,
 };
 use ratatui::{Frame, layout::Position};
 use ratatui::{
@@ -10,10 +16,75 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+pub(super) fn stage_review(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    rows: &[String],
+    offset: usize,
+    fits: bool,
+) -> Rect {
+    use ratatui::{
+        text::Line,
+        widgets::{Block, Paragraph, Wrap},
+    };
+    let width = area.width.min(96);
+    let height = area.height.min(22);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 4,
+        width,
+        height,
+    );
+    super::clear_overlay(frame, rect, theme);
+    if !fits {
+        let hint = if width >= 28 {
+            "Resize or Esc to cancel"
+        } else {
+            "Resize or Esc"
+        };
+        let mut notice = Paragraph::new(hint);
+        if width >= 15 && height >= 3 {
+            notice = notice.block(
+                Block::bordered().border_style(Style::default().fg(theme.overlay_border.into())),
+            );
+        }
+        frame.render_widget(notice, rect);
+        return rect;
+    }
+    let header = if width >= 43 {
+        "s Stage saved · Esc Cancel · j/k Scroll"
+    } else {
+        "s Stage saved · Esc Cancel"
+    };
+    let header = Line::from(header).style(Style::default().fg(theme.overlay_border.into()));
+    let body = rows
+        .iter()
+        .skip(offset)
+        .take(usize::from(height))
+        .map(|row| Line::from(safe_text(row)));
+    frame.render_widget(
+        Paragraph::new(std::iter::once(header).chain(body).collect::<Vec<_>>())
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::bordered()
+                    .border_style(Style::default().fg(theme.overlay_border.into()))
+                    .title(format!(
+                        " Stage all from disk · {}/{} ",
+                        offset + 1,
+                        rows.len()
+                    )),
+            ),
+        rect,
+    );
+    rect
+}
+
 pub(super) fn paint(
     buffer: &mut Buffer,
     area: Rect,
     viewer: &DiffViewer,
+    coverage: Option<&FileCoverage>,
     focused: bool,
     theme: &Theme,
 ) -> Option<Position> {
@@ -38,9 +109,10 @@ pub(super) fn paint(
         None
     };
     let accent = Style::default().fg(theme.overlay_border.into());
+    let spec = viewer.review_spec();
     let Some(file) = &viewer.data.selected else {
         let title = if viewer.data.changes.is_empty() {
-            "No unstaged changes"
+            empty_review(&spec)
         } else {
             "No file selected"
         };
@@ -57,19 +129,15 @@ pub(super) fn paint(
     } else {
         "Working tree"
     };
-    let (baseline, source) = if let Some(side) = file.conflict {
+    let conflict = file.conflict.map(|side| {
         let absent = if !side.present && file.hunks.is_ok() {
             " (absent)"
         } else {
             ""
         };
-        (
-            format!("Conflict: {}{absent}", side.stage.label()),
-            format!("{source} (read-only)"),
-        )
-    } else {
-        ("Index".into(), source.into())
-    };
+        format!("Conflict: {}{absent}", side.stage.label())
+    });
+    let (baseline, source) = review_labels(&spec, conflict, source);
     let old_name = file.rename_from.as_ref().map(|old| {
         old.strip_prefix(&viewer.data.root)
             .unwrap_or(old)
@@ -110,10 +178,15 @@ pub(super) fn paint(
             return tree_cursor;
         }
         Ok(hunks) if hunks.is_empty() => {
-            let message = if file.conflict.is_some() {
-                "No text differences against this stage"
-            } else {
-                "No unstaged text changes"
+            let message = match spec {
+                ReviewSpec::Staged => "No staged text changes",
+                ReviewSpec::Unstaged if file.conflict.is_some() => {
+                    "No text differences against this stage"
+                }
+                ReviewSpec::Unstaged => "No unstaged text changes",
+                ReviewSpec::Commit(_) | ReviewSpec::Compare(_) => {
+                    "No text changes in this comparison"
+                }
             };
             put(buffer, region, 1, message, accent);
             return tree_cursor;
@@ -121,6 +194,14 @@ pub(super) fn paint(
         Ok(_) => {}
     }
     let mut y = 1;
+    let mut ordinal_base = coverage.map_or(0, |_| {
+        viewer
+            .hunks()
+            .iter()
+            .take(viewer.hunk)
+            .map(|h| h.old.len() + h.new.len())
+            .sum()
+    });
     for (number, hunk) in viewer.hunks().iter().enumerate().skip(viewer.hunk) {
         let lines = diff_visible_lines(hunk, split);
         let first = if number == viewer.hunk {
@@ -157,19 +238,38 @@ pub(super) fn paint(
                 continue;
             }
             let n = n - hunk.before.len();
+            let (removed, added) = display_changes(hunk, ordinal_base, row, split);
+            let removed_dot = unseen(coverage, removed);
+            let added_dot = unseen(coverage, added);
             if split {
                 let (left, right) = columns(region);
                 let old = hunk.old.get(n);
                 let new = hunk.new.get(n);
-                paint_side(buffer, left, y, (old, new), false, viewer.horizontal, theme);
-                paint_side(buffer, right, y, (new, old), true, viewer.horizontal, theme);
+                paint_side(
+                    buffer,
+                    left,
+                    y,
+                    (old, new),
+                    (false, removed_dot),
+                    viewer.horizontal,
+                    theme,
+                );
+                paint_side(
+                    buffer,
+                    right,
+                    y,
+                    (new, old),
+                    (true, added_dot),
+                    viewer.horizontal,
+                    theme,
+                );
             } else if let Some(line) = hunk.old.get(n) {
                 paint_side(
                     buffer,
                     region,
                     y,
                     (Some(line), hunk.new.get(n)),
-                    false,
+                    (false, removed_dot),
                     viewer.horizontal,
                     theme,
                 );
@@ -180,15 +280,136 @@ pub(super) fn paint(
                     region,
                     y,
                     (hunk.new.get(n), hunk.old.get(n)),
-                    true,
+                    (true, added_dot),
                     viewer.horizontal,
                     theme,
                 );
             }
             y += 1;
         }
+        ordinal_base += hunk.old.len() + hunk.new.len();
     }
     tree_cursor
+}
+
+fn unseen(coverage: Option<&FileCoverage>, ordinal: Option<usize>) -> bool {
+    coverage
+        .zip(ordinal)
+        .is_some_and(|(file, row)| !file.seen(row))
+}
+
+fn review_labels(spec: &ReviewSpec, conflict: Option<String>, source: &str) -> (String, String) {
+    match spec {
+        ReviewSpec::Unstaged => conflict.map_or_else(
+            || ("Index".into(), source.into()),
+            |label| (label, format!("{source} (read-only)")),
+        ),
+        ReviewSpec::Staged => ("HEAD".into(), "Index (read-only)".into()),
+        ReviewSpec::Commit(commit) => {
+            let name = safe_text(commit);
+            let label = if name.len() >= 12 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                &name[..12]
+            } else {
+                &name
+            };
+            (
+                format!("Parent of {label}"),
+                format!("Commit {label} (read-only)"),
+            )
+        }
+        ReviewSpec::Compare(range) => {
+            if let Some((left, right)) = range.split_once("...") {
+                (
+                    format!("Merge base: {} and {}", safe_text(left), safe_text(right)),
+                    format!("{} (read-only)", safe_text(right)),
+                )
+            } else if let Some((left, right)) = range.split_once("..") {
+                (safe_text(left), format!("{} (read-only)", safe_text(right)))
+            } else {
+                (
+                    "Comparison".into(),
+                    format!("{} (read-only)", safe_text(range)),
+                )
+            }
+        }
+    }
+}
+
+fn empty_review(spec: &ReviewSpec) -> &'static str {
+    match spec {
+        ReviewSpec::Unstaged => "No unstaged changes",
+        ReviewSpec::Staged => "No staged changes",
+        ReviewSpec::Commit(_) => "No changes in this commit",
+        ReviewSpec::Compare(_) => "No changes in this comparison",
+    }
+}
+
+pub(super) fn paint_reader(
+    frame: &mut Frame,
+    pane: Rect,
+    caret: Option<Position>,
+    workspace: &mut Workspace,
+    theme: &Theme,
+) -> Option<Rect> {
+    let stale = workspace.preview_origin_changed();
+    let preview = workspace.preview.as_mut()?;
+    let PreviewContent::ComparisonHunk { index, total, hunk } = &preview.content else {
+        return None;
+    };
+    let top = preview.cursor.focused.then(|| {
+        // A focused reader fills the comparison rect, with a header unless
+        // only one row fits. Use the same geometry as the preview renderer.
+        let rows = diff_visible_lines(hunk, false);
+        let height = usize::from(pane.height) - usize::from(pane.height > 1);
+        preview.cursor.layout(rows, height).0
+    });
+    let rect = super::preview::paint_comparison_hunk(
+        frame,
+        pane,
+        caret,
+        (*index, *total, hunk),
+        stale,
+        &mut preview.cursor,
+        theme,
+    )?;
+    if let Some(top) = top.filter(|_| !stale && rect.width >= 10)
+        && let Some(viewer) = workspace.diff_viewer(workspace.active_pane())
+        && let Some(coverage) = workspace.diff_coverage_file(viewer)
+        && let Some(preview) = workspace.preview()
+        && let PreviewContent::ComparisonHunk { index, hunk, .. } = &preview.content
+        && let Some(index) = index.checked_sub(1)
+        && viewer
+            .hunks()
+            .get(index)
+            .is_some_and(|shown| std::sync::Arc::ptr_eq(hunk, shown))
+    {
+        let first = viewer.hunks()[..index]
+            .iter()
+            .map(|h| h.old.len() + h.new.len())
+            .sum();
+        let header = u16::from(rect.height > 1);
+        for y in 0..rect.height - header {
+            let row = top + usize::from(y);
+            let (removed, added) = display_changes(hunk, first, row + 1, false);
+            let line = removed
+                .and_then(|i| hunk.old.get(i - first))
+                .or_else(|| added.and_then(|i| hunk.new.get(i - first - hunk.old.len())));
+            if unseen(Some(coverage), removed.or(added))
+                && let Some(line) = line
+            {
+                let gap_limit = rect.width.saturating_sub(2);
+                paint_dot(
+                    frame.buffer_mut(),
+                    rect.x,
+                    rect.y + header + y,
+                    gap_limit,
+                    line.number,
+                    theme,
+                );
+            }
+        }
+    }
+    Some(rect)
 }
 
 fn columns(area: Rect) -> (Rect, Rect) {
@@ -230,11 +451,17 @@ fn paint_tree(
     } else {
         theme.picker_muted
     };
+    let spec = viewer.review_spec();
     put(
         buffer,
         area,
         0,
-        "Changes",
+        match spec {
+            ReviewSpec::Unstaged => "Changes",
+            ReviewSpec::Staged => "Staged changes",
+            ReviewSpec::Commit(_) => "Commit changes",
+            ReviewSpec::Compare(_) => "Comparison changes",
+        },
         Style::default()
             .fg(title.into())
             .add_modifier(Modifier::BOLD),
@@ -244,7 +471,7 @@ fn paint_tree(
             buffer,
             area,
             1,
-            "No unstaged changes",
+            empty_review(&spec),
             Style::default().fg(theme.picker_muted.into()),
         );
         return None;
@@ -403,7 +630,7 @@ fn paint_side(
     area: Rect,
     y: u16,
     (line, pair): (Option<&DiffLine>, Option<&DiffLine>),
-    added: bool,
+    (added, dot): (bool, bool),
     mut horizontal: usize,
     theme: &Theme,
 ) {
@@ -447,6 +674,9 @@ fn paint_side(
         usize::from(area.width),
         Style::default().fg(accent.into()),
     );
+    if dot {
+        paint_dot(buffer, area.x, area.y + y, area.width, line.number, theme);
+    }
     let text = preview_line(&line.text);
     let (before, changed, after) = pair.map_or((text, "", ""), |pair| {
         intraline(text, preview_line(&pair.text))
@@ -502,12 +732,17 @@ fn put(buffer: &mut Buffer, area: Rect, y: u16, text: &str, style: Style) {
     }
 }
 
-/// A display row refers to a prepared editor row, not to replacement text.
-pub(super) struct WorkingRow {
-    pub(super) working: Option<usize>,
-    pub(super) changed: bool,
-    old: Option<usize>,
-    old_changed: bool,
+fn paint_dot(buffer: &mut Buffer, x: u16, y: u16, width: u16, number: usize, theme: &Theme) {
+    let gap = (number.max(1).ilog10() as u16 + 1).max(4);
+    if gap < width {
+        buffer.set_stringn(
+            x + gap,
+            y,
+            "·",
+            1,
+            Style::default().fg(theme.line_number.into()),
+        );
+    }
 }
 
 pub(super) fn paint_working(
@@ -614,6 +849,7 @@ pub(super) fn paint_working(
         hunks,
         split,
         usize::from(working.height),
+        colors.coverage.is_some(),
     );
     if fresh {
         let old_area = left.unwrap_or(comparison);
@@ -629,23 +865,21 @@ pub(super) fn paint_working(
             {
                 if let Some(line) = file.index_lines.get(number) {
                     let body = display_text(preview_line(line));
-                    let color = if row.old_changed {
+                    let old_changed = row.old_changed;
+                    let color = if old_changed {
                         theme.git.deleted
                     } else {
                         theme.line_number
                     };
                     let rect = Rect::new(old_area.x, old_area.y + y as u16, old_area.width, 1);
-                    if row.old_changed {
+                    if old_changed {
                         frame.buffer_mut().set_style(
                             rect,
                             Style::default().bg(theme.git.deleted_background.into()),
                         );
                     }
-                    let prefix = format!(
-                        "{:>4} {} ",
-                        number + 1,
-                        if row.old_changed { '-' } else { ' ' }
-                    );
+                    let prefix =
+                        format!("{:>4} {} ", number + 1, if old_changed { '-' } else { ' ' });
                     let (x, _) = frame.buffer_mut().set_stringn(
                         rect.x,
                         rect.y,
@@ -653,6 +887,16 @@ pub(super) fn paint_working(
                         usize::from(rect.width),
                         Style::default().fg(color.into()),
                     );
+                    if unseen(colors.coverage, row.removed) {
+                        paint_dot(
+                            frame.buffer_mut(),
+                            rect.x,
+                            rect.y,
+                            rect.width,
+                            number + 1,
+                            theme,
+                        );
+                    }
                     frame.buffer_mut().set_stringn(
                         x,
                         rect.y,
@@ -687,15 +931,33 @@ pub(super) fn paint_working(
         }
     }
     let focused = colors.focused && !viewer.tree_focus;
+    let coverage = colors.coverage;
     super::paint_document(
         frame.buffer_mut(),
         working,
         document,
         view,
         viewport,
-        DocumentStyle { focused, ..colors },
+        DocumentStyle {
+            coverage: None,
+            focused,
+            ..colors
+        },
         Some(&rows),
     );
+    if viewport.gutter <= working.width {
+        for (y, row) in rows.iter().enumerate() {
+            if unseen(coverage, row.added) {
+                frame.buffer_mut().set_stringn(
+                    working.x + viewport.gutter - 1,
+                    working.y + y as u16,
+                    "·",
+                    1,
+                    Style::default().fg(theme.line_number.into()),
+                );
+            }
+        }
+    }
     if !focused {
         return tree_cursor;
     }
@@ -704,108 +966,4 @@ pub(super) fn paint_working(
         .iter()
         .position(|row| row.working == Some(usize::from(base)))?;
     Some(Position::new(working.x + column, working.y + y as u16))
-}
-
-fn working_rows(
-    document: &Document,
-    view: &DocumentView,
-    viewport: &Viewport,
-    hunks: &[std::sync::Arc<DiffHunk>],
-    split: bool,
-    height: usize,
-) -> Vec<WorkingRow> {
-    use std::collections::VecDeque;
-    let caret = viewport.caret.map_or(0, |(_, y)| usize::from(y));
-    let mut rows = VecDeque::with_capacity(height);
-    let mut showed_caret = false;
-    let mut push = |row: WorkingRow| {
-        if rows.len() == height {
-            if showed_caret {
-                return;
-            }
-            rows.pop_front();
-        }
-        showed_caret |= row.working == Some(caret);
-        rows.push_back(row);
-    };
-    let w = viewport.wrapped.as_ref();
-    let base_rows = w.map_or_else(
-        || height.min(document.line_count().saturating_sub(view.top_line)),
-        |layout| layout.rows.len(),
-    );
-    for base in 0..=base_rows {
-        let (line, leading) = if base == base_rows {
-            // A deletion after the final working line has no editable row.
-            let following = w
-                .and_then(|layout| layout.rows.last())
-                .map_or(view.top_line + base, |segment| {
-                    segment.start.line + usize::from(segment.last)
-                });
-            if following != document.line_count() {
-                break;
-            }
-            (following, true)
-        } else {
-            w.map_or((view.top_line + base, true), |layout| {
-                let start = layout.rows[base].start;
-                (start.line, start.byte == 0)
-            })
-        };
-        let finished = hunks.partition_point(|h| h.new_start + h.new.len() <= line);
-        let prior = finished.checked_sub(1).and_then(|i| hunks.get(i));
-        let current = hunks.get(finished).filter(|h| h.new_start <= line);
-        if leading {
-            if let Some(h) = prior.filter(|h| h.new_start + h.new.len() == line) {
-                let skipped = if split {
-                    h.new.len()
-                } else if h.new.is_empty() {
-                    0
-                } else {
-                    h.old.len()
-                };
-                let from = skipped.max(h.old.len().saturating_sub(height));
-                for old in from..h.old.len() {
-                    push(WorkingRow {
-                        working: None,
-                        changed: false,
-                        old: Some(h.old_start + old),
-                        old_changed: true,
-                    });
-                }
-            }
-            if !split && let Some(h) = current.filter(|h| h.new_start == line) {
-                for old in h.old.len().saturating_sub(height)..h.old.len() {
-                    push(WorkingRow {
-                        working: None,
-                        changed: false,
-                        old: Some(h.old_start + old),
-                        old_changed: true,
-                    });
-                }
-            }
-        }
-        if base == base_rows {
-            break;
-        }
-        let (old, old_changed) = if !leading {
-            (None, false)
-        } else if let Some(h) = current {
-            let index = line - h.new_start;
-            ((index < h.old.len()).then_some(h.old_start + index), true)
-        } else {
-            (
-                Some(prior.map_or(line, |h| {
-                    h.old_start + h.old.len() + line - (h.new_start + h.new.len())
-                })),
-                false,
-            )
-        };
-        push(WorkingRow {
-            working: Some(base),
-            changed: current.is_some(),
-            old,
-            old_changed,
-        });
-    }
-    rows.into()
 }

@@ -1,8 +1,13 @@
 //! Pane layout and document routing for the terminal and future frontends.
+mod agent_draft;
+pub(super) use agent_draft::AgentChoice;
 pub(super) mod explorer;
 mod file_reference;
+mod writes;
+pub(super) use writes::SaveIntent;
 pub(super) mod git_diff;
 mod layout;
+pub(super) mod live_markdown;
 mod nest;
 pub(super) use nest::Nest;
 mod pi;
@@ -10,6 +15,7 @@ pub(super) use pi::Pi;
 mod open_batch;
 mod quickfix;
 mod tabs;
+pub use tabs::ProjectWorkspace;
 
 use super::{
     Document, DocumentView, Effect, ExternalChange, FileCheck, FileObservation, Mode, Saved,
@@ -141,13 +147,13 @@ enum OpenSource {
     Local(LocalOpen),
     Batch(open_batch::OpenBatch),
     Web { url: url::Url, render: bool },
-    RenderedMarkdown(PathBuf),
+    RenderedMarkdown(PathBuf, crop::Rope),
 }
 
 struct LocalOpen {
     path: PathBuf,
     fallback: Option<PathBuf>,
-    known: Vec<(DocumentId, PathBuf)>,
+    known: Vec<(DocumentId, PathBuf, Option<crop::Rope>)>,
     existing_only: bool,
     render_markdown: bool,
 }
@@ -187,8 +193,10 @@ impl OpenDocument {
         let result = match self.source {
             OpenSource::Local(open) => open.read(history_dir).map(ResolvedOpen::one),
             OpenSource::Batch(batch) => batch.read(history_dir),
-            OpenSource::RenderedMarkdown(path) => crate::document::rendered_markdown::read(path)
-                .map(|doc| ResolvedOpen::one(OpenResult::Loaded(Box::new(doc)))),
+            OpenSource::RenderedMarkdown(path, text) => {
+                crate::document::rendered_markdown::render_local(text, path)
+                    .map(|doc| ResolvedOpen::one(OpenResult::Loaded(Box::new(doc))))
+            }
             OpenSource::Web { .. } => Err(io::Error::other(
                 "Web documents require asynchronous loading",
             )),
@@ -244,12 +252,18 @@ impl LocalOpen {
         } else {
             Document::resolve_path(&self.path)?
         };
+        let known = self.known.into_iter().find(|(_, known, _)| *known == path);
         let result = if self.render_markdown && crate::document::rendered_markdown::supported(&path)
         {
-            let doc = crate::document::rendered_markdown::read(path)?;
+            let doc = match known {
+                Some((_, _, Some(text))) => {
+                    crate::document::rendered_markdown::render_local(text, path)?
+                }
+                _ => crate::document::rendered_markdown::read(path)?,
+            };
             OpenResult::Loaded(Box::new(doc))
-        } else if let Some((id, _)) = self.known.iter().find(|(_, known)| *known == path) {
-            OpenResult::Existing(*id)
+        } else if let Some((id, _, _)) = known {
+            OpenResult::Existing(id)
         } else {
             let document = Document::open_resolved(path, history_dir)?;
             if self.existing_only && !document.has_saved_content() {
@@ -271,12 +285,14 @@ pub(super) enum OpenIntent {
     Tab,
     ExplorerFile(PaneId),
     Existing,
+    RefreshWeb(super::lookups::Origin),
     FileReference {
-        line: Option<usize>,
+        position: Option<(usize, usize)>,
         render: bool,
         origin: super::lookups::Origin,
     },
     At((usize, usize)),
+    Grep(super::picker::grep::Hit),
     AtOffset(usize),
     Travel(Travel),
     Quickfix {
@@ -301,13 +317,18 @@ impl OpenIntent {
             | Self::Tab
             | Self::ExplorerFile(_)
             | Self::RenderedMarkdown
-            | Self::RenderedSource => return None,
-            Self::FileReference { line, .. } => (line?, 0),
+            | Self::RenderedSource
+            | Self::RefreshWeb(_) => return None,
+            Self::FileReference { position, .. } => {
+                let (line, column) = position?;
+                return Some(file_reference::reference_offset(document, line, column));
+            }
             Self::AtOffset(offset) => return Some(offset),
             Self::Travel(ref travel) => match travel.target {
                 Location::Loaded { offset, .. } => return Some(offset),
                 Location::Saved { line, column, .. } => (line, column),
             },
+            Self::Grep(ref hit) => hit.position(),
             Self::At(position)
             | Self::Quickfix { position, .. }
             | Self::Lookup { position, .. } => position,
@@ -347,10 +368,12 @@ pub(super) struct Panes {
     alternate: BTreeMap<PaneId, DocumentId>,
     alternate_positions: BTreeMap<PaneId, (DocumentId, Position)>,
     markdown_positions: BTreeMap<(PaneId, DocumentId), MarkdownPosition>,
+    markdown_updates: BTreeMap<DocumentId, live_markdown::UpdateState>,
     recent: Vec<DocumentId>,
     startup_scratch: Option<DocumentId>,
     closed_revisions: BTreeMap<PathBuf, u64>,
     confirm_close: Option<DocumentId>,
+    writes: writes::Writes,
     close_after_save: BTreeMap<DocumentId, (PaneId, u64)>,
     close_choices_visible: bool,
     close_warming_up: bool,
@@ -392,10 +415,12 @@ impl Panes {
             alternate: BTreeMap::new(),
             alternate_positions: BTreeMap::new(),
             markdown_positions: BTreeMap::new(),
+            markdown_updates: BTreeMap::new(),
             recent: vec![0],
             startup_scratch: startup_scratch.then_some(0),
             closed_revisions: BTreeMap::new(),
             confirm_close: None,
+            writes: writes::Writes::default(),
             close_after_save: BTreeMap::new(),
             close_choices_visible: true,
             close_warming_up: false,
@@ -770,8 +795,13 @@ impl Workspace {
         self.panes.tree.count()
     }
 
+    pub(super) fn editing_area(&self) -> PaneArea {
+        self.panes.bounds
+    }
+
     /// Set the available editing area and prepare geometry for the visible windows.
     pub fn layout_panes(&mut self, width: u16, height: u16) -> Vec<(PaneId, PaneArea)> {
+        self.sync_coverage();
         let tree_was_visible = self.tree_search_prompt() && self.diff_tree_visible();
         self.panes.layout_known = true;
         self.panes.bounds = PaneArea {
@@ -925,7 +955,7 @@ impl Workspace {
         let Some(next) = self.panes.views.remove(&id) else {
             return false;
         };
-        self.dismiss_search_preview();
+        self.dismiss_search_for_context_change();
         self.remember_file_position();
         self.picker = None;
         self.cancel_search();
@@ -1008,7 +1038,9 @@ impl Workspace {
     }
 
     pub fn confirming_buffer_close(&self) -> bool {
-        self.panes.confirm_close.is_some() || self.panes.tabs.closing.is_some()
+        self.agent_choice.is_some()
+            || self.panes.confirm_close.is_some()
+            || self.panes.tabs.closing.is_some()
     }
 
     pub fn set_close_warming_up(&mut self, warming_up: bool) {
@@ -1029,8 +1061,12 @@ impl Workspace {
 
     pub(crate) fn buffer_close_target(&self) -> Option<(DocumentId, String)> {
         let id = self.panes.confirm_close?;
-        self.document_by_id(id)
-            .map(|doc| (id, buffer_label(id, doc)))
+        self.document_by_id(id).map(|doc| {
+            (
+                id,
+                self.item_label(id).unwrap_or_else(|| buffer_label(id, doc)),
+            )
+        })
     }
 
     pub(super) fn request_buffer_close(&mut self, force: bool) {
@@ -1061,6 +1097,17 @@ impl Workspace {
                 self.request_buffer_close(true);
             }
             Input::Char('s') if current && self.close_choices_visible() => {
+                let id = self.active_document_id();
+                if !self.is_writable_document(id) {
+                    self.panes.confirm_close = None;
+                    self.review_unsupported_close_save(id, ":bd");
+                    return None;
+                }
+                if self.document.path().is_none() {
+                    self.panes.confirm_close = None;
+                    self.ask_destination(SaveIntent::Unload);
+                    return None;
+                }
                 let effect = self.execute(Command::Save)?;
                 self.panes.confirm_close = None;
                 self.panes.close_after_save.insert(
@@ -1234,6 +1281,8 @@ impl Workspace {
                 .closed_revisions
                 .insert(path.to_owned(), old.document.revision());
         }
+        self.panes.markdown_updates.remove(&closed);
+        self.park_coverage(closed, &old.document);
         self.panes.jumps.unload(closed, &old.document);
         if old.document.is_nest_draft() {
             self.keep_nest_draft(old.document.snapshot().to_string());
@@ -1328,19 +1377,21 @@ impl Workspace {
             self.message = "Pi is still working; use :piabort or :qa!".into();
             return;
         }
-        if !force && self.has_pi_draft() {
-            self.message = "Unsent Pi draft; use :piprompt or :qa! to discard".into();
+        if !force && self.has_unsent_pi_drafts() {
+            self.message = "Unsent Pi draft; return to its session or :qa! to discard".into();
+            return;
+        }
+        if !force && self.has_unsent_nest_drafts() {
+            self.message =
+                "Unsent Nest draft; return to its conversation or :qa! to discard".into();
             return;
         }
         if !force
             && (self.document.is_dirty()
                 || self.panes.documents.values().any(|d| d.document.is_dirty()))
         {
-            self.message = if self.document.is_dirty() {
-                "Unsaved changes (use :q! to discard)".into()
-            } else {
-                "Hidden document has unsaved changes (open it or use :qa!)".into()
-            };
+            self.message = "Unsaved changes".into();
+            self.review_session_close();
             return;
         }
         if force || !self.begin_pi_quit() {
@@ -1349,6 +1400,12 @@ impl Workspace {
     }
 
     pub(super) fn pane_command(&mut self, command: PaneCommand) -> Option<Effect> {
+        if self.history_selection.is_none()
+            && matches!(self.modal.mode(), Mode::Visual(_))
+            && let PaneCommand::Coverage(command @ super::CoverageCommand::Mark(_)) = command
+        {
+            return self.dispatch_coverage(command);
+        }
         if matches!(self.modal.mode(), Mode::Visual(_))
             && let PaneCommand::Nest(action @ crate::editing::panes::NestCommand::Annotate { .. }) =
                 command
@@ -1370,6 +1427,14 @@ impl Workspace {
             return None;
         }
         match command {
+            PaneCommand::Write(path) => return self.write_destination(path, SaveIntent::Save),
+            PaneCommand::CompareDisk => return self.start_disk_comparison(),
+            PaneCommand::Recreate => {
+                if let Some(path) = self.document.path() {
+                    return self.write_destination(path.to_owned(), SaveIntent::Recreate);
+                }
+                self.message = "No file to recreate".into();
+            }
             PaneCommand::RejectedCount => {
                 self.message = format!("Count exceeds {}", crate::editing::MAX_COUNT);
                 self.panes.rejected_navigation = true;
@@ -1389,7 +1454,9 @@ impl Workspace {
             } => return self.request_open(path, split, OpenIntent::Edit),
             PaneCommand::OpenWeb { url, split } => return self.request_web_open(&url, split),
             PaneCommand::ToggleRenderedMarkdown => return self.toggle_rendered_markdown(),
-            PaneCommand::Coverage(command) => self.coverage_command(command),
+            PaneCommand::SwapQuickfix => self.swap_quickfix(),
+            PaneCommand::CycleQuickfix { newer } => self.cycle_quickfix(newer),
+            PaneCommand::Coverage(command) => return self.dispatch_coverage(command),
             PaneCommand::Nest(action) => return self.nest_command(action),
             PaneCommand::Pi(action) => return self.pi_command(action),
             PaneCommand::Open { path: None, split } => {
@@ -1486,7 +1553,7 @@ impl Workspace {
             }
             PaneCommand::GitDiff(options) => return self.start_git_diff(options),
             PaneCommand::RefreshDiffList => {
-                self.message = "Open :gitdiffall to refresh its changed-file list".into()
+                self.message = "Open a Git diff to refresh changes".into()
             }
             PaneCommand::DiffStage(_) => {
                 self.message = "Open an unresolved file in the Git diff viewer".into();
@@ -1552,7 +1619,12 @@ impl Workspace {
             .iter()
             .map(|(&id, slot)| (id, &slot.document))
             .chain(std::iter::once((self.panes.document, &self.document)))
-            .filter_map(|(id, doc)| doc.path().map(|path| (id, path.to_path_buf())))
+            .filter_map(|(id, doc)| {
+                let path = doc.path()?;
+                let text = (render_markdown && crate::document::rendered_markdown::supported(path))
+                    .then(|| doc.snapshot());
+                Some((id, path.to_path_buf(), text))
+            })
             .collect();
         Some(Effect::Open(OpenDocument {
             id,
@@ -1602,14 +1674,14 @@ impl Workspace {
             .filter(|path| crate::document::rendered_markdown::supported(path))
             .map(Path::to_owned)
         else {
-            self.message = "Focus a saved Markdown file to render it".into();
+            self.message = "Focus a Markdown file to render it".into();
             self.panes.rejected_navigation = true;
             return None;
         };
         let id = self.begin_open(None, OpenIntent::RenderedMarkdown)?;
         Some(Effect::Open(OpenDocument {
             id,
-            source: OpenSource::RenderedMarkdown(path),
+            source: OpenSource::RenderedMarkdown(path, self.document.snapshot()),
         }))
     }
 
@@ -1668,6 +1740,7 @@ impl Workspace {
                 | OpenIntent::Tab
                 | OpenIntent::RenderedMarkdown
                 | OpenIntent::RenderedSource
+                | OpenIntent::RefreshWeb(_)
                 | OpenIntent::FileReference { .. }
         );
         if self.panes.opening.is_some() {
@@ -1686,7 +1759,10 @@ impl Workspace {
         self.panes.opening = Some(PendingOpen {
             id,
             split,
-            from_command: matches!(intent, OpenIntent::FileReference { .. }),
+            from_command: matches!(
+                intent,
+                OpenIntent::FileReference { .. } | OpenIntent::RefreshWeb(_)
+            ),
             intent,
             canceled: false,
             from_picker: false,
@@ -1703,7 +1779,7 @@ impl Workspace {
             .from_picker = true;
     }
 
-    pub fn take_rejected_navigation(&mut self) -> bool {
+    pub fn take_rejected_input(&mut self) -> bool {
         std::mem::take(&mut self.panes.rejected_navigation)
     }
 
@@ -1716,6 +1792,7 @@ impl Workspace {
                         | OpenIntent::Tab
                         | OpenIntent::RenderedMarkdown
                         | OpenIntent::RenderedSource
+                        | OpenIntent::RefreshWeb(_)
                         | OpenIntent::FileReference { .. }
                         | OpenIntent::Quickfix {
                             destination: Some(_),
@@ -1830,28 +1907,38 @@ impl Workspace {
 
     pub(super) fn document_candidates(&self) -> std::sync::Arc<[super::picker::Candidate]> {
         use super::picker::{Candidate, Target};
-        let windows = self.panes.ids();
-        self.open_buffers()
-            .map(|(id, doc)| Candidate {
-                label: self.item_label(id).unwrap_or_else(|| buffer_label(id, doc)),
-                target: Target::Document {
-                    id,
-                    status: if id == self.panes.document {
-                        "%a"
-                    } else {
-                        let alternate = self.panes.alternate.get(&self.panes.active) == Some(&id);
-                        let visible = windows
-                            .iter()
-                            .any(|&window| self.pane_document_id(window) == Some(id));
-                        match (alternate, visible) {
-                            (true, true) => "#a",
-                            (true, false) => "#h",
-                            (false, true) => " a",
-                            (false, false) => " h",
-                        }
+        self.buffer_memberships()
+            .into_iter()
+            .filter_map(|(id, tabs)| {
+                let doc = self.document_by_id(id)?;
+                let visible = tabs.iter().any(|&(_, shown)| shown);
+                Some(Candidate {
+                    label: self
+                        .terminal_picker_label(id, visible)
+                        .or_else(|| self.item_label(id))
+                        .unwrap_or_else(|| buffer_label(id, doc)),
+                    target: Target::Document {
+                        id,
+                        status: if id == self.panes.document {
+                            "%a"
+                        } else {
+                            let alternate =
+                                self.panes.alternate.get(&self.panes.active) == Some(&id);
+                            match (alternate, visible) {
+                                (true, true) => "#a",
+                                (true, false) => "#h",
+                                (false, true) => " a",
+                                (false, false) => " h",
+                            }
+                        },
+                        dirty: doc.is_dirty(),
+                        tabs: if self.tab_count() > 1 {
+                            tabs
+                        } else {
+                            Vec::new()
+                        },
                     },
-                    dirty: doc.is_dirty(),
-                },
+                })
             })
             .collect()
     }
@@ -1913,7 +2000,7 @@ impl Workspace {
                 }
             }
             Target::Grep(hit) => {
-                self.request_open(hit.path(), split, OpenIntent::At(hit.position()))
+                self.request_open(hit.path(), split, OpenIntent::Grep(hit.clone()))
             }
             Target::Lookup(target) => self.accept_lookup(target, split),
             Target::MarkdownHeading { origin, offset } => {
@@ -1926,6 +2013,10 @@ impl Workspace {
                 None
             }
             Target::Document { id, .. } => {
+                if self.document_by_id(*id).is_none() {
+                    self.message = "This buffer is no longer open".into();
+                    return None;
+                }
                 self.land_document(OpenResult::Existing(*id), split, OpenIntent::Existing);
                 None
             }
@@ -2013,7 +2104,7 @@ impl Workspace {
         }
         let Some(PendingOpen {
             split,
-            intent,
+            mut intent,
             canceled,
             from_picker,
             from_command,
@@ -2027,6 +2118,24 @@ impl Workspace {
         }
         if canceled || self.modal.mode() != Mode::Normal || self.history_selection.is_some() {
             self.message = "Open canceled (pane or mode changed)".into();
+            return;
+        }
+        if let OpenIntent::RefreshWeb(origin) = intent {
+            if origin != self.lookup_origin() {
+                self.message = "Web refresh canceled (source changed)".into();
+                return;
+            }
+            match result {
+                Ok(ResolvedOpen {
+                    primary: OpenResult::Loaded(fresh),
+                    ..
+                }) => {
+                    self.replace_reader(self.active_document_id(), *fresh);
+                    self.message = "Web snapshot refreshed".into();
+                }
+                Ok(_) => self.message = "Web refresh did not return a snapshot".into(),
+                Err(error) => self.message = format!("Refresh failed: {error} (snapshot kept)"),
+            }
             return;
         }
         if let OpenIntent::FileReference { origin, .. } = intent
@@ -2065,20 +2174,59 @@ impl Workspace {
         }
         match result {
             Ok(ResolvedOpen {
-                primary: document,
-                others,
+                primary: mut document,
+                mut others,
             }) => {
-                if from_picker {
-                    if matches!(intent, OpenIntent::Quickfix { generation, .. } if generation != self.panes.quickfix.generation)
+                // A first save can finish after the open worker captured known paths.
+                for target in std::iter::once(&mut document).chain(&mut others) {
+                    if let OpenResult::Loaded(loaded) = target
+                        && let Some(path) = loaded.path()
+                        && let Some((id, _)) = self
+                            .open_documents()
+                            .find(|(_, doc)| doc.path() == Some(path))
                     {
+                        *target = OpenResult::Existing(id);
+                    }
+                }
+                if let OpenIntent::Quickfix {
+                    generation,
+                    index,
+                    position,
+                    ..
+                } = &mut intent
+                {
+                    if *generation != self.panes.quickfix.generation {
                         self.message = "Quickfix changed; pick the entries again".into();
                         return;
                     }
+                    let source = match &document {
+                        OpenResult::Existing(id) => self.document_by_id(*id),
+                        OpenResult::Loaded(doc) => Some(doc.as_ref()),
+                    };
+                    let result = source
+                        .ok_or("Quickfix buffer is no longer open")
+                        .and_then(|doc| self.check_quickfix_line(*index, doc));
+                    if !self.confirm_quickfix_line(*index, &mut position.0, result) {
+                        return;
+                    }
+                }
+                if from_picker {
                     if std::iter::once(&document).chain(&others).any(|item| {
                         matches!(item, OpenResult::Existing(id) if self.document_by_id(*id).is_none())
                     }) {
                         self.message = "A selected buffer is no longer open".into();
                         return;
+                    }
+                    if let OpenIntent::Grep(hit) = &intent {
+                        let target = match &document {
+                            OpenResult::Existing(id) => self.document_by_id(*id),
+                            OpenResult::Loaded(doc) => Some(doc.as_ref()),
+                        };
+                        if !target.is_some_and(|doc| hit.still_matches(doc)) {
+                            self.message =
+                                "Stale search result; search again before jumping".into();
+                            return;
+                        }
                     }
                     if !self.picker_open_fits(split, &document, &others) {
                         self.message = "Not enough room for another pane".into();
@@ -2124,13 +2272,7 @@ impl Workspace {
             self.terminals
                 .buffers
                 .iter()
-                .find(|(_, term)| {
-                    term.program == program
-                        && term
-                            .screen
-                            .as_ref()
-                            .is_none_or(|screen| screen.state == super::ShellState::Running)
-                })
+                .find(|(_, term)| term.program == program && term.running())
                 .map(|(&id, _)| id)
         } else {
             None
@@ -2150,6 +2292,11 @@ impl Workspace {
             self.message =
                 format!("Terminal buffer limit reached ({MAX_TERMINALS}); close one with :bd");
             return None;
+        }
+        if matches!(program, super::TerminalProgram::Shell)
+            && let Some(directory) = &self.launch_directory
+        {
+            self.message = format!("Shell starts in {}", directory.display());
         }
         let id = self.panes.next_document;
         self.panes.next_document += 1;
@@ -2173,6 +2320,39 @@ impl Workspace {
         Some(id)
     }
 
+    pub(super) fn focused_bottom_terminal(&self) -> bool {
+        self.panes.bottom_terminal.is_some_and(|slot| {
+            slot.window == self.active_pane() && slot.buffer == self.active_document_id()
+        })
+    }
+
+    pub(super) fn hide_terminal(&mut self) {
+        if self.focused_bottom_terminal() {
+            self.toggle_bottom_terminal();
+        } else {
+            self.hide_terminal_buffer();
+        }
+    }
+
+    fn hide_terminal_buffer(&mut self) {
+        let alternate = self
+            .panes
+            .alternate
+            .get(&self.active_pane())
+            .copied()
+            .filter(|id| self.panes.recent.contains(id) && *id != self.active_document_id())
+            .or_else(|| {
+                self.panes
+                    .recent
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&id| id != self.active_document_id())
+            })
+            .unwrap_or_else(|| self.insert_scratch_buffer());
+        self.show_document(alternate, None);
+    }
+
     pub(super) fn toggle_bottom_terminal(&mut self) {
         let existing = self
             .panes
@@ -2193,22 +2373,7 @@ impl Workspace {
                 } else {
                     // A window is required even if :only left just the bottom
                     // window. Hide the buffer instead of closing the window.
-                    if let Some(alternate) = self
-                        .panes
-                        .alternate
-                        .get(&slot.window)
-                        .copied()
-                        .filter(|&id| id != slot.buffer && self.panes.documents.contains_key(&id))
-                        .or_else(|| self.panes.documents.keys().next().copied())
-                    {
-                        self.show_document(alternate, None);
-                    } else {
-                        self.land_document(
-                            OpenResult::Loaded(Box::new(Document::from_text(""))),
-                            None,
-                            OpenIntent::Edit,
-                        );
-                    }
+                    self.hide_terminal_buffer();
                     return;
                 }
             }
@@ -2433,7 +2598,7 @@ impl Workspace {
                         | OpenIntent::RenderedSource
                         | OpenIntent::Tab
                         | OpenIntent::ExplorerFile(_)
-                        | OpenIntent::FileReference { line: None, .. }
+                        | OpenIntent::FileReference { position: None, .. }
                 );
                 let (id, warning) = self.register_open_document(*document, restore_position);
                 self.message = warning.unwrap_or_default();
@@ -2451,6 +2616,20 @@ impl Workspace {
         }
         if let Some(offset) = intent.offset(&self.document) {
             self.land_at(offset);
+            if let OpenIntent::FileReference {
+                position: Some(requested),
+                ..
+            } = intent
+            {
+                let actual = (self.cursor_line(), self.cursor_column());
+                if actual != requested {
+                    self.message = format!(
+                        "File reference clamped to {}:{}",
+                        actual.0 + 1,
+                        actual.1 + 1
+                    );
+                }
+            }
         }
         // A resolved target is not a visit until its window and caret are in place.
         if let OpenIntent::Travel(travel) = intent {
@@ -2470,51 +2649,29 @@ impl Workspace {
             }
             self.record_jump(origin);
             if let OpenIntent::Quickfix {
-                generation, index, ..
+                generation,
+                index,
+                position,
+                ..
             } = intent
             {
-                self.finish_quickfix_open(generation, index);
+                self.finish_quickfix_open(generation, index, position.0);
             }
         }
         self.bind_current_jumps();
         self.prepare_active_viewport();
     }
 
-    fn register_rendered_markdown(&mut self, mut document: Document) -> DocumentId {
-        let source = document
-            .rendered_markdown()
-            .map(|rendered| &rendered.source);
-        if let Some((&id, slot)) = self.panes.documents.iter_mut().find(|(_, slot)| {
+    fn register_rendered_markdown(&mut self, document: Document) -> DocumentId {
+        let source = document.rendered_markdown().map(|reader| &reader.source);
+        let existing = self.panes.documents.iter().find_map(|(&id, slot)| {
             slot.document
                 .rendered_markdown()
-                .is_some_and(|rendered| Some(&rendered.source) == source)
-        }) {
-            let text_changed = slot.document.snapshot() != document.snapshot();
-            if text_changed || slot.document.rendered_markdown() != document.rendered_markdown() {
-                if text_changed {
-                    let old = &slot.document;
-                    slot.position = position_after_render(slot.position, old, &document);
-                    for (&(_, buffer), position) in &mut self.panes.markdown_positions {
-                        if buffer == id {
-                            let mapped =
-                                position_after_render(position.restore(old), old, &document);
-                            *position = MarkdownPosition::remember(mapped, &document);
-                        }
-                    }
-                    for pane in self
-                        .panes
-                        .views
-                        .values_mut()
-                        .filter(|pane| pane.document == id)
-                    {
-                        pane.view =
-                            position_after_render(Position::from(&pane.view), old, &document)
-                                .into();
-                    }
-                }
-                document.resume_after_revision(slot.document.revision());
-                slot.document = document;
-            }
+                .filter(|reader| Some(&reader.source) == source)
+                .map(|_| id)
+        });
+        if let Some(id) = existing {
+            self.replace_reader(id, document);
             id
         } else {
             self.register_open_document(document, false).0
@@ -2586,9 +2743,25 @@ impl Workspace {
         if let Some(bookmark) = self.panes.markdown_positions.get(&(pane, id)) {
             return Some(bookmark.restore(document));
         }
-        // A window that has never shown this reader starts at the top.
-        document.rendered_markdown()?;
-        Some(Position::default())
+        // Only the first visit follows the source. Never scroll a reader
+        // just because another window moved through the source.
+        let reader = document.rendered_markdown()?;
+        let mut position = Position::default();
+        if reader.source.matches(&self.document)
+            && let Some(snapshot) = &reader.snapshot
+        {
+            let line = self.cursor_line();
+            let index = snapshot.rows.partition_point(|&(src, _)| src < line);
+            let row = snapshot
+                .rows
+                .get(index)
+                .filter(|&&(src, _)| src == line)
+                .or_else(|| snapshot.rows.get(index.saturating_sub(1)));
+            if let Some(&(_, row)) = row {
+                position.cursor = document.line_start(row);
+            }
+        }
+        Some(position)
     }
 
     fn remember_markdown_position(&mut self, destination: DocumentId, previous: Position) {
@@ -2634,7 +2807,7 @@ impl Workspace {
         if let Some(tree) = tree {
             self.split_pane(tree, id, position.into());
         } else if id != self.panes.document {
-            self.dismiss_search_preview();
+            self.dismiss_search_for_context_change();
             self.remember_file_position();
             self.cancel_search();
             self.cancel_clipboard_paste();
@@ -2660,6 +2833,15 @@ impl Workspace {
     }
 
     pub(super) fn start_reload(&mut self, discard_edits: bool) -> Option<Effect> {
+        if let Some(url) = self.document.web_snapshot_url().cloned() {
+            let render = self.document.rendered_markdown().is_some();
+            let id = self.begin_open(None, OpenIntent::RefreshWeb(self.lookup_origin()))?;
+            self.message = "Refreshing web snapshot…".into();
+            return Some(Effect::Open(OpenDocument {
+                id,
+                source: OpenSource::Web { url, render },
+            }));
+        }
         if self.saving || self.reloading.is_some() {
             self.message = "A save or reload is already in progress".into();
             return None;
@@ -2681,6 +2863,10 @@ impl Workspace {
         let Some((id, discard_edits)) = self.reloading.take() else {
             return;
         };
+        if self.comparison_pending() {
+            self.finish_disk_comparison(id, result);
+            return;
+        }
         let reload = |document: &mut Document| {
             result.and_then(|observation| document.reload_file(observation, true, discard_edits))
         };
@@ -2775,11 +2961,33 @@ impl Workspace {
         result: io::Result<Saved>,
         quit_after: bool,
     ) {
+        // Conversely a file can be opened while the scratch write is in flight.
+        // Leave the scratch intact rather than creating two editable copies.
+        let result = result.and_then(|saved| {
+            if self
+                .document_by_id(document)
+                .is_some_and(|doc| doc.path().is_none())
+                && self
+                    .open_documents()
+                    .any(|(_, doc)| doc.path() == Some(&saved.path))
+            {
+                return Err(io::Error::other(
+                    "Copy written, but destination opened elsewhere; scratch kept",
+                ));
+            }
+            Ok(saved)
+        });
         if let Some(close) = self.take_tab_close_save(document) {
             let succeeded = result.is_ok();
             self.finish_pane_save(document, pane, result, false);
             if succeeded {
                 self.after_tab_close_save(document, close);
+            } else {
+                // Recovery commands act on the focused buffer. Do not send
+                // someone to :compare while a different file is still focused.
+                let message = std::mem::take(&mut self.message);
+                self.visit_close_target(document);
+                self.message = message;
             }
             return;
         }

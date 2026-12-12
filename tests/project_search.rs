@@ -73,11 +73,15 @@ fn project_search_and_quickfix_visits_cannot_save_a_macro_missing_its_navigation
             input(&mut w, Input::Control('q'));
         } else {
             grep(&mut w, "UNIQUE_TARGET");
+            assert_eq!(
+                w.message,
+                "Recording a stopped: project search not supported; previous a kept"
+            );
         }
+        assert_eq!(w.recording_macro(), None);
         land(&mut w, Input::Enter);
         assert_eq!(w.cursor_line(), 1);
-        keys(&mut w, "ddq");
-        assert!(w.message.contains("recording discarded"));
+        keys(&mut w, "dd");
         keys(&mut w, "gg0@a");
         assert_eq!(w.document.snapshot().to_string(), "KEEP!!\nTAIL\n");
     }
@@ -330,6 +334,130 @@ fn quickfix_lists_and_views_follow_tabs_and_a_late_open_does_not_cross_tabs() {
 }
 
 #[test]
+fn quickfix_history_navigates_multiple_investigations_in_both_directions() {
+    let repo = tempfile::tempdir().unwrap();
+    git_init(repo.path());
+    let path = repo.path().join("source.txt");
+    fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    for term in ["alpha", "beta", "gamma"] {
+        grep(&mut w, term);
+        input(&mut w, Input::Control('q'));
+        input(&mut w, Input::Control('k'));
+    }
+    for (command, line) in [
+        (":qolder", 1),
+        (":qolder", 0),
+        (":qnewer", 1),
+        (":qnewer", 2),
+    ] {
+        keys(&mut w, command);
+        input(&mut w, Input::Enter);
+        land(&mut w, Input::Enter);
+        assert_eq!(w.cursor_line(), line);
+    }
+}
+
+#[test]
+fn quickfix_swap_restores_each_tabs_visit_and_independent_window_row() {
+    let repo = tempfile::tempdir().unwrap();
+    git_init(repo.path());
+    let path = repo.path().join("source.txt");
+    fs::write(
+        &path,
+        "alpha one\nalpha two\nalpha three\nbeta one\nbeta two\n",
+    )
+    .unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    let swap = |w: &mut Workspace| {
+        keys(w, ":qswap");
+        input(w, Input::Enter);
+    };
+    grep(&mut w, "alpha");
+    input(&mut w, Input::Control('q'));
+    keys(&mut w, "j");
+    land(&mut w, Input::Enter);
+    assert_eq!(w.cursor_line(), 1);
+    input(&mut w, Input::Control('j'));
+    keys(&mut w, "k");
+    input(&mut w, Input::Control('k'));
+    grep(&mut w, "beta");
+    input(&mut w, Input::Control('q'));
+    keys(&mut w, "j");
+    land(&mut w, Input::Enter);
+    assert_eq!(w.cursor_line(), 4);
+    keys(&mut w, ":tabnew");
+    input(&mut w, Input::Enter);
+    swap(&mut w);
+    assert!(w.message.contains("No previous Quickfix"));
+    keys(&mut w, "gT");
+    swap(&mut w);
+    input(&mut w, Input::Control('k'));
+    keys(&mut w, "sq");
+    assert_eq!(w.picker().unwrap().selection(), 1);
+    assert_eq!(w.picker().unwrap().len(), 3);
+    input(&mut w, Input::Control('c'));
+    input(&mut w, Input::Control('j'));
+    land(&mut w, Input::Enter);
+    assert_eq!(w.cursor_line(), 0, "window row was separate from the visit");
+    input(&mut w, Input::Control('j'));
+    swap(&mut w);
+    land(&mut w, Input::Enter);
+    assert_eq!(w.cursor_line(), 4);
+}
+
+#[test]
+fn stale_quickfix_rechecks_unsaved_text_before_relocating_and_updates_the_pin() {
+    let repo = tempfile::tempdir().unwrap();
+    git_init(repo.path());
+    let path = repo.path().join("source.txt");
+    fs::write(&path, "heading\nxx needle\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    grep(&mut w, "needle");
+    input(&mut w, Input::Control('q'));
+    input(&mut w, Input::Control('k'));
+    keys(&mut w, "Oextra");
+    input(&mut w, Input::Escape);
+    keys(&mut w, "]");
+    land(&mut w, Input::Char('q'));
+    assert!(w.message.contains("relocate to line 3"), "{}", w.message);
+    assert_eq!(w.cursor_line(), 0);
+    keys(&mut w, "]");
+    land(&mut w, Input::Char('q'));
+    assert_eq!((w.cursor_line(), w.cursor_column()), (2, 3));
+    keys(&mut w, "ggsq");
+    assert_eq!(w.picker().unwrap().label(0), Some("source.txt:3"));
+    land(&mut w, Input::Enter);
+    assert_eq!((w.cursor_line(), w.cursor_column()), (2, 3));
+}
+
+#[test]
+fn stale_quickfix_refuses_ambiguous_or_missing_text_without_closing_the_picker() {
+    let repo = tempfile::tempdir().unwrap();
+    git_init(repo.path());
+    let path = repo.path().join("target.txt");
+    let origin = repo.path().join("origin.txt");
+    fs::write(&origin, "origin").unwrap();
+    fs::write(&path, "needle\n").unwrap();
+    let mut w = Workspace::open(&origin).unwrap();
+    grep(&mut w, "needle");
+    input(&mut w, Input::Control('q'));
+    input(&mut w, Input::Control('k'));
+    keys(&mut w, "sq");
+    for (contents, reason) in [
+        ("other\nneedle\nneedle\n", "multiple nearby matches"),
+        ("other\n", "no nearby match"),
+    ] {
+        fs::write(&path, contents).unwrap();
+        land(&mut w, Input::Enter);
+        assert!(w.message.contains(reason), "{}", w.message);
+        assert_eq!(w.document.path(), Some(origin.as_path()));
+        assert!(w.picker().is_some());
+        assert!(w.persisted_jumps().is_empty());
+    }
+}
+
+#[test]
 fn pinning_reuses_the_quickfix_window_and_keeps_the_list_if_it_cannot_fit() {
     let repo = tempfile::tempdir().unwrap();
     git_init(repo.path());
@@ -550,7 +678,7 @@ fn quickfix_keeps_register_prefixes_rejected_insert_and_hidden_row_actions_local
             .get(None)
             .unwrap()
             .text()
-            .contains("source.txt|1 col 1|")
+            .contains("source.txt|1 col 7| DIRTY task one")
     );
     for rejected in ["iaadd", "iQdd", "10001iqdd"] {
         keys(&mut w, rejected);
@@ -787,6 +915,8 @@ fn literal_search_filters_one_snapshot_by_path_or_matching_line_and_previews_in_
         "matches either field, not a fresh search"
     );
     input(&mut w, Input::Control('t'));
+    assert_eq!(w.picker().unwrap().query(), "alpha.txt");
+    input(&mut w, Input::Control('u'));
     input(&mut w, Input::Paste(r"^λ a\.b cobalt$".into()));
     assert_eq!(w.picker().unwrap().len(), 1);
     assert_eq!(w.picker().unwrap().label(0), Some("alpha.txt:2"));
@@ -1012,6 +1142,178 @@ fn explicit_project_root_scopes_both_pickers_without_changing_cwd() {
     assert_eq!(w.picker().unwrap().label(0), Some("a.txt:1"));
     assert_eq!(w.document.path().unwrap(), a.canonicalize().unwrap());
     assert_eq!(std::env::current_dir().unwrap(), cwd);
+}
+
+#[test]
+fn editing_resumed_grep_keeps_its_checkout_and_cancel_restores_the_filtered_results() {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    git_init(left.path());
+    git_init(right.path());
+    let a = left.path().join("left.txt");
+    let b = right.path().join("right.txt");
+    fs::write(&a, "seed left\nnew left\n").unwrap();
+    fs::write(&b, "seed right\nnew right\n").unwrap();
+    let mut w = Workspace::open(&a).unwrap();
+    grep(&mut w, "seed");
+    input(&mut w, Input::Paste("left".into()));
+    input(&mut w, Input::Control('c'));
+    keys(&mut w, &format!(":e {}", b.display()));
+    land(&mut w, Input::Enter);
+    assert_eq!(w.document.path(), Some(b.as_path()));
+
+    keys(&mut w, "sr");
+    input(&mut w, Input::Control('o'));
+    assert_eq!(w.prompt().unwrap().text, "seed");
+    input(&mut w, Input::Control('u'));
+    input(&mut w, Input::Paste("canceled".into()));
+    input(&mut w, Input::Control('c'));
+    let restored = w.picker().unwrap();
+    assert_eq!(restored.query(), "left");
+    assert_eq!(restored.label(restored.selection()), Some("left.txt:1"));
+
+    input(&mut w, Input::Control('o'));
+    input(&mut w, Input::Control('u'));
+    input(&mut w, Input::Paste("new".into()));
+    input(&mut w, Input::Enter);
+    let updated = w.picker().unwrap();
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated.label(0), Some("left.txt:2"));
+}
+
+#[test]
+fn project_search_overlays_modified_files_and_keeps_disk_hits_out_of_the_buffer() {
+    let repo = tempfile::tempdir().unwrap();
+    git_init(repo.path());
+    let path = repo.path().join("alpha.txt");
+    fs::write(&path, "disk context\r\nold name\r\n").unwrap();
+    fs::write(repo.path().join("beta.txt"), "new name\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    keys(&mut w, "ggdGi");
+    input(&mut w, Input::Paste("buffer context\nλ new name".into()));
+    input(&mut w, Input::Escape);
+    grep(&mut w, "name");
+    assert_eq!(w.picker().unwrap().len(), 2);
+    assert_eq!(w.picker().unwrap().label(0), Some("alpha.txt:2"));
+    let preview = w.next_picker_preview().unwrap();
+    w.finish_picker_preview(preview.run());
+    let mut terminal = Terminal::new(TestBackend::new(120, 25)).unwrap();
+    terminal
+        .draw(|frame| terminal_ui::render(frame, &mut w))
+        .unwrap();
+    for label in ["Filter", "1 modified", "buffer context", "Ctrl-o edit"] {
+        assert!(visible(&terminal, label), "missing {label}");
+    }
+    input(&mut w, Input::Paste("old".into()));
+    assert!(w.picker().unwrap().is_empty());
+    input(&mut w, Input::Control('d'));
+    assert_eq!(w.picker().unwrap().len(), 1);
+    land(&mut w, Input::Control('v'));
+    assert!(w.message.contains("Stale"), "{}", w.message);
+    assert_eq!(w.pane_count(), 1);
+    assert_eq!(w.picker().unwrap().query(), "old");
+    input(&mut w, Input::Control('u'));
+    input(&mut w, Input::Control('d'));
+    land(&mut w, Input::Enter);
+    assert!(w.picker().is_none());
+    assert_eq!(w.cursor_line(), 1);
+    assert_eq!(w.view.cursor, w.document.line_start(1) + "λ new ".len());
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "disk context\r\nold name\r\n"
+    );
+}
+
+#[test]
+fn live_grep_uses_hidden_buffers_respects_ignores_and_toggles_case() {
+    let repo = tempfile::tempdir().unwrap();
+    git_init(repo.path());
+    let path = repo.path().join("source.txt");
+    let ignored = repo.path().join("ignored.txt");
+    fs::write(repo.path().join(".gitignore"), "ignored.txt\n").unwrap();
+    fs::write(&ignored, "saved\n").unwrap();
+    fs::write(&path, "saved\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    keys(&mut w, "iDRAFT ");
+    input(&mut w, Input::Escape);
+    keys(&mut w, ":e ");
+    input(&mut w, Input::Paste(ignored.display().to_string()));
+    land(&mut w, Input::Enter);
+    keys(&mut w, "iDRAFT ");
+    input(&mut w, Input::Escape);
+    keys(&mut w, "sl");
+    input(&mut w, Input::Paste("^draft.*saved".into()));
+    assert_eq!(w.picker().unwrap().len(), 1);
+    assert_eq!(w.picker().unwrap().label(0), Some("source.txt:1"));
+    input(&mut w, Input::Control('y'));
+    assert!(w.picker().unwrap().is_empty());
+    input(&mut w, Input::Control('y'));
+    assert_eq!(w.picker().unwrap().len(), 1);
+    input(&mut w, Input::Control('d'));
+    assert!(w.picker().unwrap().is_empty());
+}
+
+#[test]
+fn editing_the_submitted_query_preserves_word_case_and_disk_options_not_the_filter() {
+    let repo = tempfile::tempdir().unwrap();
+    git_init(repo.path());
+    let path = repo.path().join("source.txt");
+    fs::write(&path, "DOG\nDOGS\nCATS\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    keys(&mut w, "iDOG ");
+    input(&mut w, Input::Escape);
+    keys(&mut w, "s?cat");
+    input(&mut w, Input::Control('y'));
+    input(&mut w, Input::Control('d'));
+    input(&mut w, Input::Enter);
+    assert!(w.picker().unwrap().is_empty());
+    keys(&mut w, "filter");
+    input(&mut w, Input::Control('o'));
+    assert_eq!(w.prompt().unwrap().text, "cat");
+    input(&mut w, Input::Control('u'));
+    keys(&mut w, "dog");
+    input(&mut w, Input::Enter);
+    assert_eq!(w.picker().unwrap().query(), "");
+    assert_eq!(w.picker().unwrap().len(), 1);
+    land(&mut w, Input::Enter);
+    assert!(w.message.contains("Stale"));
+}
+
+#[test]
+fn stale_marked_disk_result_cannot_open_a_split_or_move_the_caret() {
+    let repo = tempfile::tempdir().unwrap();
+    git_init(repo.path());
+    let path = repo.path().join("source.txt");
+    let target = repo.path().join("target.txt");
+    fs::write(&path, "origin\n").unwrap();
+    fs::write(&target, "needle\n").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    grep(&mut w, "needle");
+    input(&mut w, Input::Tab);
+    fs::write(target, "new line\nneedle\n").unwrap();
+    land(&mut w, Input::Control('s'));
+    assert!(w.message.contains("Stale"));
+    assert_eq!(w.pane_count(), 1);
+    assert!(w.picker().is_some());
+    assert_eq!(w.document.path(), Some(path.as_path()));
+}
+
+#[test]
+fn git_files_outside_a_checkout_offers_explicit_filesystem_retry_with_the_same_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    fs::write(&path, "text\n").unwrap();
+    fs::write(dir.path().join(".hidden"), "text").unwrap();
+    let mut w = Workspace::open(&path).unwrap();
+    keys(&mut w, "sfhidden");
+    let picker = w.picker().unwrap();
+    assert!(picker.status().unwrap().contains("Ctrl-f"));
+    assert!(picker.is_empty());
+    input(&mut w, Input::Control('f'));
+    let picker = w.picker().unwrap();
+    assert_eq!(picker.query(), "hidden");
+    assert_eq!(picker.len(), 1);
+    assert_eq!(picker.label(0), Some(".hidden"));
 }
 
 #[test]

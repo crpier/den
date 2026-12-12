@@ -119,6 +119,8 @@ fn dirty_quit_is_refused_and_force_quit_is_explicit() {
     w.handle(Input::Enter);
     assert!(!w.should_quit);
     assert!(w.message.contains("Unsaved"));
+    assert!(w.confirming_buffer_close());
+    w.handle(Input::Escape);
     type_keys(&mut w, ":q!");
     w.handle(Input::Enter);
     assert!(w.should_quit);
@@ -185,10 +187,10 @@ fn failed_save_preserves_dirty_state_and_does_not_quit() {
 }
 
 #[test]
-fn no_name_save_reports_error_and_retains_text() {
+fn no_name_save_requests_a_path_and_retains_text() {
     let mut w = Workspace::new(Document::from_text("hello"));
     assert!(w.execute(den::editing::Command::Save).is_none());
-    assert_eq!(w.message, "No file name");
+    assert_eq!(w.prompt().unwrap().text, "w ");
     assert_eq!(text(&w), "hello");
 }
 

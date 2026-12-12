@@ -885,7 +885,7 @@ impl View {
         warnings: &cache::Warnings,
     ) -> Vec<String> {
         let heading = format!(
-            "# Nest · Conversation {}\n\nEnter opens the draft. `Ctrl-s` sends a follow-up; `Ctrl-g` steers. `G` jumps to the end, where queued prompts appear.\n\n",
+            "# Nest · Conversation {}\n\nEnter to draft · `Ctrl-s` keep in memory · `Ctrl-y` queue follow-up · `Ctrl-g` steer · `G` view queue\n\n",
             self.conversation.id
         );
         let mut tail = Vec::new();

@@ -128,7 +128,7 @@ fn shortcut_coaching_runs_only_on_submitted_commands_and_preserves_execution() {
 #[test]
 fn shortcut_coaching_does_not_replace_command_errors() {
     let mut w = Workspace::new(Document::from_text("abc"));
-    assert!(keys(&mut w, ":w\n").is_none());
+    assert!(keys(&mut w, ":e\n").is_none());
     assert!(!w.message.is_empty());
     assert_eq!(w.take_shortcut_tip(), None);
     keys(&mut w, ":gitdiffall --invalid\n");
@@ -143,7 +143,7 @@ fn command_completion_and_history_copy_are_undoable() {
     keys(&mut w, ":tabne");
     let suggestions = w.prompt_suggestions().unwrap();
     assert_eq!(suggestions.rows, ["tabnew"]);
-    assert_eq!(suggestions.selected, Some(0));
+    assert_eq!(suggestions.selected, None);
     assert!(w.handle(Input::Tab).is_none());
     assert_eq!(w.prompt().unwrap().text, "tabnew");
     keys(&mut w, "\x1bu");
@@ -159,7 +159,7 @@ fn command_completion_and_history_copy_are_undoable() {
 }
 
 #[test]
-fn command_recall_filters_and_highlights_without_replacing_or_running_the_draft() {
+fn command_recall_previews_without_losing_the_draft_and_submits_visible_text() {
     let mut w = Workspace::new(Document::from_text("keep"));
     keys(
         &mut w,
@@ -178,38 +178,44 @@ fn command_recall_filters_and_highlights_without_replacing_or_running_the_draft(
         (Input::Up, 0),
     ] {
         w.handle(key);
-        assert_eq!(w.prompt_suggestions().unwrap().selected, Some(row));
+        let suggestions = w.prompt_suggestions().unwrap();
+        assert_eq!(suggestions.selected, Some(row));
+        assert_eq!(w.prompt().unwrap().text, suggestions.rows[row]);
     }
+    w.handle(Input::Escape);
     assert_eq!(w.prompt().unwrap().text, "");
     keys(&mut w, "gitdiff --h");
     assert_eq!(w.prompt_suggestions().unwrap().rows, ["gitdiff --here"]);
+    w.handle(Input::Left);
+    let cursor = w.prompt().unwrap().cursor;
     w.handle(Input::Up);
     w.handle(Input::Down);
+    assert_eq!(w.prompt().unwrap().text, "gitdiff --here");
+    w.handle(Input::Escape);
     assert_eq!(w.prompt().unwrap().text, "gitdiff --h");
+    assert_eq!(w.prompt().unwrap().cursor, cursor);
+    assert_eq!(w.prompt().unwrap().mode, Mode::Insert);
     w.handle(Input::Up);
     w.handle(Input::Tab);
     assert_eq!(w.prompt().unwrap().text, "gitdiff --here");
     keys(&mut w, " --tree\x03");
 
-    keys(&mut w, "ix\x1b:quit\n:qa\n:q");
-    assert_eq!(&w.prompt_suggestions().unwrap().rows[..2], ["qa", "quit"]);
-    w.handle(Input::Down);
-    w.handle(Input::Down);
-    assert_eq!(w.prompt_suggestions().unwrap().selected, Some(1));
-    assert!(w.handle(Input::Enter).is_none());
+    w.restore_command_history(vec!["q!".into()]);
+    keys(&mut w, "ix\x1b:");
+    assert_eq!(w.prompt_suggestions().unwrap().selected, None);
+    w.handle(Input::Enter);
     assert!(!w.should_quit);
-    assert!(w.message.contains("Unsaved changes"));
     keys(&mut w, ":");
-    assert_eq!(w.prompt_suggestions().unwrap().rows[0], "q");
-    w.handle(Input::Up);
-    assert!(
-        w.handle(Input::Enter).is_none(),
-        "empty input must not run highlighted history"
-    );
+    w.handle(Input::Down);
+    assert_eq!(w.prompt().unwrap().text, "q!");
+    assert!(!w.should_quit);
+    w.handle(Input::Enter);
+    assert!(w.should_quit);
+    assert_eq!(w.take_command_history_delta()[0], "q!");
 }
 
 #[test]
-fn ambiguous_commands_need_a_choice_and_enter_never_accepts_a_completion() {
+fn ambiguous_commands_need_a_choice_and_enter_ignores_implicit_matches() {
     let mut w = Workspace::new(Document::from_text("keep"));
     keys(&mut w, ":pi");
     assert_eq!(
@@ -228,7 +234,7 @@ fn ambiguous_commands_need_a_choice_and_enter_never_accepts_a_completion() {
     assert!(w.handle(Input::Tab).is_none());
     assert_eq!(w.prompt().unwrap().text, "pi");
     w.handle(Input::Up);
-    assert_eq!(w.prompt().unwrap().text, "pi");
+    assert_eq!(w.prompt().unwrap().text, "pitools");
     assert!(w.handle(Input::Tab).is_none());
     assert_eq!(w.prompt().unwrap().text, "pitools");
     keys(&mut w, "\x03:qu");
@@ -242,6 +248,19 @@ fn ambiguous_commands_need_a_choice_and_enter_never_accepts_a_completion() {
 }
 
 #[test]
+fn a_sole_builtin_needs_explicit_navigation_for_enter_to_run_it() {
+    let mut w = Workspace::new(Document::from_text("keep"));
+    keys(&mut w, ":histo\n");
+    assert_eq!(w.history_selection, None);
+    assert_eq!(w.prompt().unwrap().text, "histo");
+    w.handle(Input::Down);
+    assert_eq!(w.prompt().unwrap().text, "history");
+    w.handle(Input::Enter);
+    assert_eq!(w.history_selection, Some(0));
+    assert_eq!(w.take_command_history_delta(), ["history"]);
+}
+
+#[test]
 fn command_completion_deduplicates_visible_history_and_respects_visual_context() {
     let mut w = Workspace::new(Document::from_text("keep"));
     keys(&mut w, ":render\n:rend");
@@ -250,8 +269,8 @@ fn command_completion_deduplicates_visible_history_and_respects_visual_context()
     assert_eq!(suggestions.selected, None);
     keys(&mut w, "\x03v:cop");
     let suggestions = w.prompt_suggestions().unwrap();
-    assert_eq!(suggestions.rows, ["copylink"]);
-    assert_eq!(suggestions.selected, Some(0));
+    assert_eq!(suggestions.rows, ["'<,'>copylink"]);
+    assert_eq!(suggestions.selected, None);
 }
 
 #[test]
@@ -296,6 +315,55 @@ fn command_tab_without_a_match_does_not_edit_and_parse_errors_keep_the_draft() {
     keys(&mut w, "\x03:");
     w.handle(Input::Tab);
     assert_eq!(w.prompt().unwrap().text, "");
+}
+
+#[test]
+fn command_paths_follow_directories_preserve_spaces_and_ignore_stale_reads() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("my folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("α note.txt"), "").unwrap();
+    fs::write(dir.path().join("other"), "").unwrap();
+    let root = dir.path().display();
+    let mut w = Workspace::new(Document::from_text("keep"));
+    keys(&mut w, &format!(":w {root}/"));
+    let stale = w.next_prompt_path_completion().unwrap();
+    keys(&mut w, "my");
+    let fresh = w.next_prompt_path_completion().unwrap();
+    w.finish_completion(stale.run());
+    assert!(w.prompt_suggestions().unwrap().rows.is_empty());
+    w.finish_completion(fresh.run());
+    let path = format!("w {root}/my folder/");
+    assert_eq!(w.prompt_suggestions().unwrap().rows, [path.as_str()]);
+    w.handle(Input::Tab);
+    assert_eq!(w.prompt().unwrap().text, path);
+    let request = w.next_prompt_path_completion().unwrap();
+    w.finish_completion(request.run());
+    w.handle(Input::Down);
+    assert_eq!(w.prompt().unwrap().text, format!("{path}α note.txt"));
+    w.handle(Input::Escape);
+    assert_eq!(w.prompt().unwrap().text, path);
+    w.handle(Input::Down);
+    keys(&mut w, ".bak");
+    assert_eq!(w.prompt().unwrap().text, format!("{path}α note.txt.bak"));
+
+    keys(&mut w, &format!("\x03:project {root}/"));
+    let request = w.next_prompt_path_completion().unwrap();
+    w.finish_completion(request.run());
+    assert_eq!(
+        w.prompt_suggestions().unwrap().rows,
+        [format!("project {root}/my folder/")]
+    );
+    keys(&mut w, &format!("\x03:e {root}/ot"));
+    let request = w.next_prompt_path_completion().unwrap();
+    w.finish_completion(request.run());
+    w.handle(Input::Down);
+    assert!(matches!(w.handle(Input::Enter), Some(Effect::Open(_))));
+    assert_eq!(w.take_command_history_delta(), [format!("e {root}/other")]);
+    keys(&mut w, ":e https://example.com/");
+    assert!(w.next_prompt_path_completion().is_none());
 }
 
 #[test]
@@ -386,7 +454,7 @@ fn prompt_search_results_apply_to_the_input_not_the_document() {
 }
 
 #[test]
-fn picker_query_undo_and_redo_refilter_without_replacing_regex_query() {
+fn picker_query_undo_and_redo_refilter_then_seed_untouched_regex_query() {
     let mut w = Workspace::new(Document::from_text(""));
     let complete = |w: &mut Workspace, mut effect| {
         while let Some(Effect::Picker(request)) = effect {
@@ -419,5 +487,5 @@ fn picker_query_undo_and_redo_refilter_without_replacing_regex_query() {
     let effect = w.handle(Input::Control('t'));
     complete(&mut w, effect);
     assert_eq!(w.picker().unwrap().filter_mode(), "Regex");
-    assert_eq!(w.picker().unwrap().query(), "");
+    assert_eq!(w.picker().unwrap().query(), "Name ");
 }

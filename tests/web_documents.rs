@@ -111,6 +111,73 @@ async fn edit_url_lands_a_read_only_document_without_a_local_file() {
 }
 
 #[tokio::test]
+async fn edit_refetches_in_place_and_failed_refresh_preserves_the_snapshot() {
+    let (base, server) = serve_many(vec![
+        ok("first\nsecond\nthird"),
+        b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ok("longer first\nupdated\nthird"),
+    ]);
+    let mut w = Workspace::new(Document::from_text("source"));
+    let request = open(&mut w, &format!("{base}/example?raw=1"));
+    w.finish_open(request.load(None).await);
+    let id = w.active_document_id();
+    keys(&mut w, "j2l");
+    let position = (w.view.cursor, w.view.top_line);
+    let revision = w.document.revision();
+    let Some(Effect::Open(request)) = keys(&mut w, ":e\n") else {
+        panic!("expected refresh: {}", w.message)
+    };
+    assert!(w.command_opening());
+    w.finish_open(request.load(None).await);
+    assert!(w.message.contains("HTTP 503"), "{}", w.message);
+    assert_eq!(w.document.snapshot().to_string(), "first\nsecond\nthird");
+    assert_eq!(w.document.revision(), revision);
+    assert_eq!((w.view.cursor, w.view.top_line), position);
+    follow(&mut w, ":edit\n").await;
+    assert_eq!(w.active_document_id(), id);
+    assert!(w.document.revision() > revision);
+    assert_eq!(
+        w.document.snapshot().to_string(),
+        "longer first\nupdated\nthird"
+    );
+    assert_eq!((w.cursor_line(), w.cursor_column()), (1, 2));
+    assert_eq!(
+        server.join().unwrap(),
+        "GET /example?raw=1 HTTP/1.1\r\n".repeat(3)
+    );
+}
+
+#[tokio::test]
+async fn canceled_web_reader_refresh_does_not_replace_text_or_move_the_caret() {
+    let (base, server) = serve_many(vec![
+        ok("# Original\n\nRead here"),
+        ok("# Reader\n\nRead here"),
+        ok("# Canceled"),
+        ok("# Refreshed"),
+    ]);
+    let mut w = Workspace::new(Document::from_text(&format!("{base}/example.md")));
+    follow(&mut w, "gf").await;
+    let Some(Effect::Open(render)) = keys(&mut w, " m") else {
+        panic!("expected web reader")
+    };
+    w.finish_open(render.load(None).await);
+    keys(&mut w, "G2l");
+    let id = w.active_document_id();
+    let cursor = w.view.cursor;
+    let Some(Effect::Open(request)) = keys(&mut w, ":e\n") else {
+        panic!("expected web reader refresh")
+    };
+    w.handle(Input::Escape);
+    w.finish_open(request.load(None).await);
+    assert_eq!(w.view.cursor, cursor);
+    assert_eq!(w.document.snapshot().to_string(), "Reader\n\nRead here");
+    follow(&mut w, ":e\n").await;
+    assert_eq!(w.active_document_id(), id);
+    assert_eq!(w.document.snapshot().to_string(), "Refreshed");
+    server.join().unwrap();
+}
+
+#[tokio::test]
 async fn follows_plain_urls_and_gf_with_line_uses_the_link_fragment() {
     let (base, server) = serve_many(vec![ok("first\nsecond\nthird")]);
     let mut w = Workspace::new(Document::from_text(&format!(

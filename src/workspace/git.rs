@@ -2,12 +2,15 @@
 //! may modify the index; previews and signs never read unsaved text from disk.
 mod bulk_stage;
 mod index_lock;
+mod project_stage;
+pub use project_stage::GitStageOutcome;
+use project_stage::{ProjectReview, ProjectStage};
 mod read;
 pub(super) mod viewer;
 use super::{DocumentId, Effect, GitPreviewLine, PreviewContent, Workspace, subprocess};
 use crate::document::{
     Document,
-    rendered_markdown::{SavedMarkdown, Source},
+    rendered_markdown::{MarkdownSnapshot, Source},
 };
 use crop::Rope;
 pub(crate) use read::{BlameTable, FullBlame};
@@ -118,6 +121,8 @@ pub(super) struct GitState {
     generation: u64,
     cached: VecDeque<(GitSnapshot, Arc<GitChanges>)>,
     staging: Option<StageScope>,
+    review: Option<ProjectReview>,
+    pub(super) review_allowed: bool,
     read: read::State,
 }
 
@@ -138,14 +143,14 @@ pub struct GitRefresh {
 
 enum GitInput {
     Source(Rope),
-    Reader(Arc<SavedMarkdown>),
+    Reader(Arc<MarkdownSnapshot>),
 }
 
 impl GitInput {
     fn text(&self) -> &Rope {
         match self {
             Self::Source(text) => text,
-            Self::Reader(saved) => &saved.text,
+            Self::Reader(snapshot) => &snapshot.text,
         }
     }
 }
@@ -153,7 +158,7 @@ impl GitInput {
 fn git_path(document: &Document) -> Option<&Path> {
     if let Some(reader) = document.rendered_markdown() {
         return match &reader.source {
-            Source::Local(path) if reader.saved.is_some() => Some(path),
+            Source::Local(path) if reader.snapshot.is_some() => Some(path),
             _ => None,
         };
     }
@@ -172,7 +177,7 @@ pub struct GitStage(StageWork);
 
 enum StageWork {
     Patch(PatchStage),
-    Project(PathBuf),
+    Project(ProjectStage),
 }
 
 struct PatchStage {
@@ -208,7 +213,7 @@ struct IndexEntry {
 impl Workspace {
     pub fn git_snapshot(&self) -> Option<GitSnapshot> {
         let document = &self.document;
-        // A local reader already bounds its saved source; padding in the
+        // A local reader already bounds its source snapshot; padding in the
         // projected text does not count toward the Git snapshot limit.
         (document.rendered_markdown().is_some() || document.len() <= SOURCE_LIMIT).then_some(())?;
         let path = git_path(document)?.to_owned();
@@ -231,12 +236,12 @@ impl Workspace {
         }
         let previous = self.git_pane_changes(snapshot.id);
         let input = match document.rendered_markdown() {
-            Some(reader) => GitInput::Reader(reader.saved.clone()?),
+            Some(reader) => GitInput::Reader(reader.snapshot.clone()?),
             None => GitInput::Source(document.snapshot()),
         };
         let lines = match &input {
             GitInput::Source(_) => document.line_count(),
-            GitInput::Reader(saved) => saved.text.line_len(),
+            GitInput::Reader(source) => source.text.line_len(),
         };
         Some(GitRefresh {
             snapshot,
@@ -354,19 +359,6 @@ impl Workspace {
         self.stage_git(PatchScope::All)
     }
 
-    pub(super) fn stage_git_project(&mut self) -> Option<Effect> {
-        if self.any_saving_buffers() || self.git.staging.is_some() || self.switching_branch {
-            self.message = "Wait for the save or Git operation before staging".into();
-            return None;
-        }
-        let Some(directory) = self.git_project_directory().map(Path::to_owned) else {
-            self.message = "No project directory for Git staging".into();
-            return None;
-        };
-        self.message = "Staging project changes from disk…".into();
-        Some(self.start_git_stage(StageScope::Project, StageWork::Project(directory)))
-    }
-
     fn stage_git(&mut self, scope: PatchScope) -> Option<Effect> {
         if self.saving || self.git.staging.is_some() || self.switching_branch {
             self.message = "Wait for the save or Git operation before staging".into();
@@ -426,16 +418,34 @@ impl Workspace {
         self.git.cached.clear();
     }
 
-    pub fn finish_git_stage(&mut self, result: Result<(), String>) {
+    pub fn finish_git_stage(&mut self, result: Result<GitStageOutcome, String>) {
         let Some(scope) = self.git.staging.take() else {
             return;
         };
+        let result = match result {
+            Ok(GitStageOutcome::Review(review)) => {
+                if self.git.review_allowed {
+                    self.git.review = Some(review);
+                } else {
+                    self.message = "Project staging canceled; press Space ga to review".into();
+                }
+                return;
+            }
+            Ok(GitStageOutcome::Nothing) => {
+                self.message = "No saved changes to stage; unsaved edits are not included".into();
+                return;
+            }
+            Ok(GitStageOutcome::Staged) => {
+                self.refresh_git_diffs();
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
         self.git.cached.clear();
-        if result.is_ok() {
-            self.invalidate_diff_baseline();
-        }
         self.message = match (scope, result) {
-            (StageScope::Project, Ok(())) => "Project changes staged from disk".into(),
+            (StageScope::Project, Ok(())) => {
+                "Project changes staged from disk · :gitdiffall --staged to review".into()
+            }
             (StageScope::Project, Err(error)) => format!("Cannot stage project changes: {error}"),
             (StageScope::Patch(PatchScope::All), Ok(())) => "All buffer hunks staged".into(),
             (StageScope::Patch(PatchScope::All), Err(error)) => {
@@ -556,9 +566,9 @@ impl GitRefresh {
                 hunks,
                 projected: None,
             },
-            GitInput::Reader(saved) => GitChanges {
+            GitInput::Reader(source) => GitChanges {
                 index,
-                projected: Some(project_hunks(&hunks, &saved.rows)),
+                projected: Some(project_hunks(&hunks, &source.rows)),
                 ..GitChanges::default()
             },
         };
@@ -611,21 +621,15 @@ fn project_hunks(hunks: &[Hunk], rows: &[(usize, usize)]) -> ProjectedHunks {
 }
 
 impl GitStage {
-    pub async fn run(self) -> Result<(), String> {
+    pub async fn run(self) -> Result<GitStageOutcome, String> {
         let budget = match &self.0 {
             StageWork::Patch(_) => Duration::from_secs(5),
             StageWork::Project(_) => Duration::from_secs(30),
         };
         tokio::time::timeout(budget, async {
             match self.0 {
-                StageWork::Patch(patch) => patch.stage().await,
-                // With no pathspec Git stages from the whole worktree, even
-                // when the project directory is a subdirectory.
-                StageWork::Project(directory) => {
-                    checked_git(&directory, &["add", "--all"], None, 64 * 1024)
-                        .await
-                        .map(|_| ())
-                }
+                StageWork::Patch(patch) => patch.stage().await.map(|()| GitStageOutcome::Staged),
+                StageWork::Project(request) => request.run().await,
             }
         })
         .await
@@ -1195,14 +1199,24 @@ mod tests {
             panic!("expected a project stage request")
         };
         assert!(
-            stage(&mut workspace).is_none(),
+            workspace.stage_git_project().is_none(),
             "do not start a second Git writer"
         );
+        workspace.finish_git_stage(request.run().await);
         assert!(staged().is_empty());
-        let result = request.run().await;
-        assert_eq!(result, Ok(()));
-        workspace.finish_git_stage(result);
-        assert_eq!(workspace.message, "Project changes staged from disk");
+        let rows = workspace.git_stage_review().unwrap().0.join("\n");
+        assert!(rows.contains("Unsaved") && rows.contains("src/active.txt"));
+        assert!(rows.contains("removed.txt") && rows.contains("new.txt"));
+        assert!(!rows.contains("local.ignored"));
+        let Some(Effect::GitStage(request)) = workspace.handle(Input::Char('s')) else {
+            panic!("expected confirmation to stage saved files")
+        };
+        workspace.finish_git_stage(request.run().await);
+        assert!(
+            workspace.message.contains(":gitdiffall --staged"),
+            "{}",
+            workspace.message
+        );
         assert_eq!(staged(), b"A\tnew.txt\nD\tremoved.txt\nM\tsrc/active.txt\n");
         assert_eq!(git(&["show", ":src/active.txt"]), b"saved change\n");
         assert_eq!(std::fs::read(&focus).unwrap(), b"saved change\n");

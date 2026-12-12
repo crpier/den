@@ -47,11 +47,35 @@ impl SearchMode {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::workspace) enum SearchCase {
+    #[default]
+    Default,
+    Sensitive,
+    Insensitive,
+}
+
+impl SearchCase {
+    pub(in crate::workspace) fn insensitive(self, mode: SearchMode, text: &str) -> bool {
+        match self {
+            Self::Sensitive => false,
+            Self::Insensitive => true,
+            Self::Default => match mode {
+                SearchMode::Exact => exact_literal(text, false).1,
+                SearchMode::Fuzzy => !text.chars().any(char::is_uppercase),
+                SearchMode::Regex => false,
+            },
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Query {
     pub(super) mode: SearchMode,
     pub(super) text: Arc<str>,
     verbatim: bool,
+    pub(super) case: SearchCase,
+    pub(super) word: Option<Arc<str>>,
 }
 
 impl Query {
@@ -60,6 +84,8 @@ impl Query {
             mode,
             text: text.into(),
             verbatim: false,
+            case: SearchCase::Default,
+            word: None,
         }
     }
 
@@ -68,31 +94,63 @@ impl Query {
             mode: SearchMode::Exact,
             text: text.into(),
             verbatim: true,
+            case: SearchCase::Default,
+            word: None,
+        }
+    }
+
+    pub(super) fn substitute_pattern(&self) -> Result<(String, bool), String> {
+        match self.mode {
+            SearchMode::Exact => {
+                let (literal, smart) = exact_literal(&self.text, self.verbatim);
+                let insensitive = match self.case {
+                    SearchCase::Default => smart,
+                    SearchCase::Insensitive => true,
+                    SearchCase::Sensitive => false,
+                };
+                Ok((literal_pattern(literal, false), insensitive))
+            }
+            SearchMode::Regex => Ok((self.text.to_string(), self.case == SearchCase::Insensitive)),
+            SearchMode::Fuzzy => Err("Cannot substitute a Fuzzy search; enter a pattern".into()),
         }
     }
 
     pub(super) fn scan(&self, text: &str, canceled: &AtomicBool) -> Result<Hits, String> {
         match self.mode {
             SearchMode::Exact => {
-                let (literal, insensitive) = exact_literal(&self.text, self.verbatim);
+                let (literal, smart) = exact_literal(&self.text, self.verbatim);
+                let insensitive = match self.case {
+                    SearchCase::Default => smart,
+                    SearchCase::Insensitive => true,
+                    SearchCase::Sensitive => false,
+                };
                 if literal.is_empty() {
                     return Ok(Hits::ordered(Vec::new()));
                 }
                 if !insensitive || (literal.is_ascii() && text.is_ascii()) {
                     return literal_hits(literal, text, insensitive, canceled);
                 }
-                let pattern = exact_pattern(&self.text, self.verbatim).expect("nonempty literal");
+                let pattern = literal_pattern(literal, insensitive);
                 super::pcre::match_ranges(&pattern, text, canceled).map(Hits::ordered)
             }
-            SearchMode::Regex => {
-                super::pcre::match_ranges(&self.text, text, canceled).map(Hits::ordered)
-            }
-            SearchMode::Fuzzy => fuzzy_hits(&self.text, text, canceled),
+            SearchMode::Regex => super::pcre::regex_ranges(
+                &self.text,
+                text,
+                canceled,
+                self.case == SearchCase::Insensitive,
+            )
+            .map(Hits::ordered),
+            SearchMode::Fuzzy => fuzzy_hits(
+                &self.text,
+                text,
+                canceled,
+                self.case.insensitive(self.mode, &self.text),
+            ),
         }
     }
 }
 
-fn exact_literal(query: &str, verbatim: bool) -> (&str, bool) {
+pub(crate) fn exact_literal(query: &str, verbatim: bool) -> (&str, bool) {
     // Escape only the reserved leading marker. Everything after it is literal.
     let escaped = !verbatim && query.starts_with(r"\\C");
     let forced = !verbatim && query.starts_with(r"\C");
@@ -111,6 +169,10 @@ pub(crate) fn exact_pattern(query: &str, verbatim: bool) -> Option<String> {
     if text.is_empty() {
         return None;
     }
+    Some(literal_pattern(text, insensitive))
+}
+
+fn literal_pattern(text: &str, insensitive: bool) -> String {
     let mut pattern = String::new();
     if insensitive {
         pattern.push_str("(?i)");
@@ -121,7 +183,7 @@ pub(crate) fn exact_pattern(query: &str, verbatim: bool) -> Option<String> {
         }
         pattern.push(ch);
     }
-    Some(pattern)
+    pattern
 }
 
 const MAX_HITS: usize = 250_000;
@@ -216,7 +278,12 @@ impl Hits {
     }
 }
 
-fn fuzzy_hits(query: &str, text: &str, canceled: &AtomicBool) -> Result<Hits, String> {
+fn fuzzy_hits(
+    query: &str,
+    text: &str,
+    canceled: &AtomicBool,
+    ignore_case: bool,
+) -> Result<Hits, String> {
     const WORK_BUDGET: usize = 64 * 1024 * 1024;
     let deadline = Instant::now() + Duration::from_millis(750);
     // Nucleo scores scalar sequences. Encode exceptional clusters as opaque
@@ -229,7 +296,6 @@ fn fuzzy_hits(query: &str, text: &str, canceled: &AtomicBool) -> Result<Hits, St
         (scalars.next().is_none() && !(OPAQUE..=u32::from(MISSING)).contains(&u32::from(first)))
             .then_some(first)
     };
-    let ignore_case = !query.chars().any(char::is_uppercase);
     fn cluster_key(g: &str, ignore_case: bool) -> std::borrow::Cow<'_, str> {
         if ignore_case
             && g.chars()

@@ -75,10 +75,13 @@ impl Terminals {
             .terminal_programs()
             .map(|(id, program)| (id, program.clone()))
             .collect();
-        self.sessions.retain(|id, _| buffers.contains_key(id));
+        // Discard the previous worker before accepting frames for a restart.
+        self.sessions
+            .retain(|id, _| buffers.contains_key(id) && !workspace.terminal_needs_start(*id));
         for (id, program) in buffers {
             let size = workspace.terminal_sizes().get(&id).copied();
             if let Some(size) = size
+                && workspace.terminal_needs_start(id)
                 && let std::collections::btree_map::Entry::Vacant(entry) = self.sessions.entry(id)
             {
                 match Session::spawn(program, self.shell.clone(), size, wake.clone()) {
@@ -299,7 +302,9 @@ fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let lazygit = matches!(kind, TerminalProgram::LazyGit(_));
     let program = if lazygit {
-        PathBuf::from("lazygit")
+        resolve_shell(Some("lazygit"), std::env::var_os("PATH").as_deref()).map_err(|_| {
+            io::Error::other("Cannot launch lazygit; :health lazygit; use Space gd for Git changes")
+        })?
     } else {
         resolve_shell(configured_shell, std::env::var_os("PATH").as_deref())?
     };
@@ -376,7 +381,8 @@ fn run(
     let mut output_dirty = true;
     let mut output = OutputTracker::default();
     let mut painted_history = BTreeSet::new();
-    let mut exited_at = None;
+    let mut exit_status = None;
+    let mut finishing_since = None;
     let mut buf = [0; READ_CHUNK];
     loop {
         if shared.stopped.load(Ordering::Acquire) {
@@ -422,11 +428,18 @@ fn run(
                 Err(error) => return Err(error.into()),
             }
         }
-        if exited_at.is_none() && pty.child.try_wait()?.is_some() {
-            exited_at = Some(Instant::now());
+        // EOF can precede waitpid, and descendants can keep the PTY open
+        // after the shell exits. Give the other side a bounded time to settle.
+        if exit_status.is_none() {
+            exit_status = pty.child.try_wait()?;
         }
-        if eof || exited_at.is_some_and(|time| time.elapsed() > Duration::from_millis(80)) {
-            if !lazygit {
+        if eof || exit_status.is_some() {
+            finishing_since.get_or_insert_with(Instant::now);
+        }
+        if (eof && exit_status.is_some())
+            || finishing_since.is_some_and(|time| time.elapsed() > Duration::from_millis(80))
+        {
+            if !lazygit && exit_status.as_ref().is_some_and(|status| status.success()) {
                 *shared.screen.lock().unwrap() = status("Shell exited", ShellState::Exited);
                 shared.exited.store(true, Ordering::Release);
                 return Ok(());
@@ -434,8 +447,17 @@ fn run(
             output.publish(&terminal, shared);
             let mut screen = renderer.snapshot(&terminal)?;
             screen.viewport = output.live_viewport(&terminal);
-            screen.state = ShellState::Exited;
-            screen.status = Some("LazyGit exited · :bd to close".into());
+            if lazygit && exit_status.as_ref().is_some_and(|status| status.success()) {
+                screen.state = ShellState::Exited;
+                screen.status = Some("LazyGit exited · :bd to close".into());
+            } else {
+                screen.state = ShellState::Failed;
+                let reason = exit_status.map_or_else(
+                    || "Terminal closed without exit status".into(),
+                    |status| status.to_string(),
+                );
+                screen.status = Some(format!("{reason} · :restart"));
+            }
             *shared.screen.lock().unwrap() = Arc::new(screen);
             shared.exited.store(true, Ordering::Release);
             let _ = wake.try_send(());

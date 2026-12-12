@@ -101,6 +101,7 @@ pub enum PiEvent {
     Busy,
     Ready,
     Model(Option<PiModel>),
+    SessionFile(PathBuf),
     SessionInfo {
         name: Option<String>,
         thinking: Option<String>,
@@ -214,7 +215,7 @@ async fn run(
     }
     let mut child = command
         .spawn()
-        .map_err(|error| io::Error::other(format!("Cannot launch pi: {error}")))?;
+        .map_err(|error| super::tool_start_error("pi", Some(&directory), error))?;
     let mut writer = child
         .stdin
         .take()
@@ -385,7 +386,12 @@ async fn run(
                                             thinking: thinking(&data["model"], &data["thinkingLevel"]),
                                         }).await;
                                         if id == "state" { refresh_stats = true; }
-                                        if let Some(path) = saved_session_file(data) { session_file = Some(path); }
+                                        if let Some(path) = saved_session_file(data) {
+                                            if session_file.as_ref() != Some(&path) {
+                                                let _ = report(PiEvent::SessionFile(path.clone())).await;
+                                            }
+                                            session_file = Some(path);
+                                        }
                                         if model != next_model {
                                             model = next_model;
                                             let _ = report(PiEvent::Model(model.clone())).await;
@@ -430,7 +436,12 @@ async fn run(
                                     }
                                     Some(id) if stats_pending.as_ref().is_some_and(|(key, _)| key == id) => {
                                         stats_pending = None;
-                                        if success && let Some(path) = saved_session_file(&message["data"]) { session_file = Some(path); }
+                                        if success && let Some(path) = saved_session_file(&message["data"]) {
+                                            if session_file.as_ref() != Some(&path) {
+                                                let _ = report(PiEvent::SessionFile(path.clone())).await;
+                                            }
+                                            session_file = Some(path);
+                                        }
                                         if !refresh_stats {
                                             let stats = success.then(|| PiSessionStats::parse(&message["data"]));
                                             let _ = report(PiEvent::SessionStats(stats)).await;

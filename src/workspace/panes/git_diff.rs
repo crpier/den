@@ -6,7 +6,8 @@ use crate::{
         panes::{DiffColumns, DiffStage, Direction, GitDiffOptions, PaneCommand},
     },
     workspace::{
-        git::viewer::{Change, DiffData, DiffReply, DiffRequest, LineCounts},
+        coverage::{Scope, diff::locate},
+        git::viewer::{Change, DiffData, DiffReply, DiffRequest, LineCounts, ReviewSpec},
         tree_listing,
     },
 };
@@ -36,23 +37,35 @@ struct Pending {
     document: DocumentId,
     revision: u64,
     revisions: BTreeMap<PathBuf, (DocumentId, u64)>,
+    inspection: bool,
+    review_target: Option<(PathBuf, usize)>,
     kind: Load,
 }
 
-#[derive(Clone, Copy)]
 enum Load {
     Open(GitDiffOptions),
     Refresh(GitDiffOptions),
-    RefreshList,
+    Review {
+        spec: ReviewSpec,
+        reuse: bool,
+        ordinal: Option<usize>,
+    },
+    RefreshList {
+        automatic: bool,
+    },
     Conflict(DiffStage),
     ShowTree(GitDiffOptions),
-    Select { from_tree: bool },
+    Select {
+        from_tree: bool,
+    },
     Live,
 }
 
 pub(crate) struct DiffViewer {
     pub(crate) editable: bool,
     pub(crate) compared_revision: Option<u64>,
+    refresh_list: bool,
+    inspection: bool,
     document: DocumentId,
     options: GitDiffOptions,
     pub(crate) data: DiffData,
@@ -197,6 +210,8 @@ impl DiffViewer {
         let mut viewer = Self {
             editable,
             compared_revision: None,
+            refresh_list: false,
+            inspection: false,
             document,
             data,
             options,
@@ -229,6 +244,23 @@ impl DiffViewer {
             DiffColumns::SideBySide => true,
         };
         (tree, split)
+    }
+
+    fn refresh_path(&self) -> Option<PathBuf> {
+        // Snapshots have no live editor buffer to schedule a follow-up diff.
+        self.data
+            .selected
+            .as_ref()
+            .filter(|_| !self.editable)
+            .map(|file| file.path.clone())
+    }
+
+    pub(crate) fn review_spec(&self) -> ReviewSpec {
+        self.data.spec.clone()
+    }
+
+    fn matches_review(&self, root: &Path, spec: &ReviewSpec) -> bool {
+        self.data.root == root && self.data.spec == *spec
     }
 
     pub(super) fn document_id(&self) -> DocumentId {
@@ -502,6 +534,20 @@ pub(crate) fn visible_lines(hunk: &crate::workspace::git::viewer::DiffHunk, spli
     hunk.before.len() + changes + hunk.after.len()
 }
 
+fn same_change(
+    a: &crate::workspace::git::viewer::DiffHunk,
+    b: &crate::workspace::git::viewer::DiffHunk,
+) -> bool {
+    let rows = |a: &[crate::workspace::git::viewer::DiffLine],
+                b: &[crate::workspace::git::viewer::DiffLine]| {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(a, b)| a.text == b.text && a.no_newline == b.no_newline)
+    };
+    rows(&a.old, &b.old) && rows(&a.new, &b.new)
+}
+
 fn step(at: usize, down: bool, count: usize, last: usize) -> usize {
     if down {
         at.saturating_add(count).min(last)
@@ -526,7 +572,11 @@ impl Workspace {
             pending.pane == self.active_pane()
                 && matches!(
                     pending.kind,
-                    Load::RefreshList | Load::Conflict(_) | Load::ShowTree(_) | Load::Select { .. }
+                    Load::RefreshList { automatic: false }
+                        | Load::Review { .. }
+                        | Load::Conflict(_)
+                        | Load::ShowTree(_)
+                        | Load::Select { .. }
                 )
         })
     }
@@ -689,6 +739,141 @@ impl Workspace {
         Some(self.diff_request(start, path, options.tree, options.all, kind))
     }
 
+    pub(in crate::workspace) fn show_review_diff(
+        &mut self,
+        root: PathBuf,
+        spec: ReviewSpec,
+        target: Option<(PathBuf, usize)>,
+    ) -> Option<Effect> {
+        let preferred = if target.is_none() {
+            self.fence_coverage();
+            self.review_activation_path(&root, &spec)
+                .map(Path::to_path_buf)
+        } else {
+            None
+        };
+        // The live editor has no caret on removed rows. Explicit review jumps
+        // use the snapshot layout so either side can be positioned exactly.
+        let reuse = self.focus_matching_review(&root, &spec, target.is_some());
+        if reuse && self.quickfix_focused() {
+            self.leave_quickfix_window();
+        }
+        if reuse
+            && target.is_none()
+            && (preferred.is_none()
+                || self.review_selected_path() == self.review_activation_path(&root, &spec))
+        {
+            let pane = self.active_pane();
+            if let Some(viewer) = self.panes.diffs.items.get_mut(&pane) {
+                viewer.tree_focus = false;
+            }
+            self.refresh_review_diff(&root, &spec);
+            self.prepare_active_viewport();
+            return None;
+        }
+        if !reuse && !self.can_add_tab() {
+            return None;
+        }
+        let first_changed = target.is_none() && preferred.is_none();
+        let (path, ordinal) = match target {
+            Some((path, ordinal)) => (Some(path), Some(ordinal)),
+            None => (
+                preferred.or_else(|| self.document.path().map(Path::to_path_buf)),
+                None,
+            ),
+        };
+        Some(self.diff_request(
+            root,
+            path,
+            true,
+            first_changed,
+            Load::Review {
+                spec,
+                reuse,
+                ordinal,
+            },
+        ))
+    }
+
+    fn review_selected_path(&self) -> Option<&Path> {
+        let file = self
+            .diff_viewer(self.active_pane())?
+            .data
+            .selected
+            .as_ref()?;
+        Some(&file.path)
+    }
+
+    fn review_activation_path(&self, root: &Path, spec: &ReviewSpec) -> Option<&Path> {
+        let set = self.active_coverage()?;
+        if set.root != root || !matches!(&set.scope, Scope::Diff(active) if active == spec) {
+            return None;
+        }
+        let eligible = |path: &Path| {
+            set.files.contains_key(path)
+                && !path
+                    .ancestors()
+                    .any(|ancestor| set.excluded.contains(ancestor))
+        };
+        self.review_selected_path()
+            .or_else(|| self.document.path())
+            .filter(|path| eligible(path))
+            .or_else(|| {
+                set.files
+                    .keys()
+                    .map(PathBuf::as_path)
+                    .find(|path| eligible(path))
+            })
+    }
+
+    fn focus_matching_review(&mut self, root: &Path, spec: &ReviewSpec, exact: bool) -> bool {
+        let matches = |viewer: &DiffViewer| {
+            viewer.matches_review(root, spec)
+                && (!exact || viewer.inspection || viewer.data.spec != ReviewSpec::Unstaged)
+        };
+        let active = self.active_pane();
+        let pane = std::iter::once(active)
+            .chain(self.panes.ids())
+            .find(|&pane| self.diff_viewer(pane).is_some_and(matches));
+        if let Some(pane) = pane {
+            if pane != active {
+                self.focus_existing_pane(pane);
+            }
+            return true;
+        }
+        // A placeholder is generally private to its comparison. Do not route
+        // through a buffer shared by other windows, which could focus a clone.
+        let parked = self.panes.diffs.items.iter().find_map(|(&pane, _)| {
+            let viewer = self.diff_viewer(pane).filter(|viewer| matches(viewer))?;
+            let document = viewer.document;
+            (document != self.active_document_id()
+                && self
+                    .panes
+                    .views
+                    .values()
+                    .filter(|view| view.document == document)
+                    .count()
+                    == 1)
+                .then_some((pane, document))
+        });
+        if let Some((pane, document)) = parked {
+            return self.focus_buffer_window(document) && self.active_pane() == pane;
+        }
+        false
+    }
+
+    pub(in crate::workspace) fn refresh_review_diff(&mut self, root: &Path, spec: &ReviewSpec) {
+        for viewer in self.panes.diffs.items.values_mut() {
+            if viewer.matches_review(root, spec) {
+                if viewer.options.all || viewer.options.tree || !viewer.editable {
+                    viewer.refresh_list = true;
+                } else {
+                    viewer.compared_revision = None;
+                }
+            }
+        }
+    }
+
     pub(in crate::workspace) fn cancel_diff_request(&mut self) {
         self.panes.diffs.pending = None;
     }
@@ -721,21 +906,28 @@ impl Workspace {
             .document_by_id(document)
             .expect("window has a buffer")
             .revision();
+        let viewer = self.diff_viewer(pane);
+        let spec = match &kind {
+            Load::Open(options) | Load::Refresh(options) if options.staged => ReviewSpec::Staged,
+            Load::Open(_) | Load::Refresh(_) => ReviewSpec::Unstaged,
+            Load::Review { spec, .. } => spec.clone(),
+            _ => viewer.map_or(ReviewSpec::Unstaged, DiffViewer::review_spec),
+        };
+        let inspection = match kind {
+            Load::Open(_) | Load::Refresh(_) => false,
+            Load::Review { .. } => true,
+            _ => viewer.is_some_and(|viewer| viewer.inspection),
+        };
         let mut revisions = BTreeMap::new();
-        let buffers = std::iter::once((self.active_document_id(), &self.document))
-            .chain(
-                self.panes
-                    .documents
-                    .iter()
-                    .map(|(&id, slot)| (id, &slot.document)),
-            )
+        let buffers = self
+            .open_documents()
+            .filter(|_| spec == ReviewSpec::Unstaged)
             .filter_map(|(id, doc)| {
                 let path = doc.path()?;
                 revisions.insert(path.to_owned(), (id, doc.revision()));
                 Some((path.to_owned(), doc.snapshot()))
             })
             .collect();
-        let viewer = self.diff_viewer(pane);
         let rename_from = if matches!(kind, Load::Select { .. } | Load::Live) {
             path.as_ref()
                 .and_then(|path| viewer?.data.renames.get(path))
@@ -745,10 +937,21 @@ impl Workspace {
         };
         let stage = match kind {
             Load::Conflict(stage) => stage,
-            Load::ShowTree(_) | Load::Refresh(_) => viewer
+            Load::ShowTree(_) | Load::Refresh(_) | Load::RefreshList { .. } => viewer
                 .and_then(|viewer| viewer.data.selected.as_ref()?.conflict)
                 .map_or(DiffStage::Ours, |side| side.stage),
             _ => DiffStage::Ours,
+        };
+        let list_refresh = matches!(kind, Load::RefreshList { .. });
+        if list_refresh && let Some(viewer) = self.panes.diffs.items.get_mut(&pane) {
+            viewer.refresh_list = false;
+        }
+        let review_target = match kind {
+            Load::Review {
+                ordinal: Some(ordinal),
+                ..
+            } => path.clone().map(|path| (path, ordinal)),
+            _ => None,
         };
         self.panes.diffs.pending = Some(Pending {
             serial,
@@ -756,6 +959,8 @@ impl Workspace {
             document,
             revision,
             revisions,
+            inspection,
+            review_target,
             kind,
         });
         DiffRequest {
@@ -766,6 +971,8 @@ impl Workspace {
             first_changed,
             rename_from,
             stage,
+            spec,
+            read_only: inspection || list_refresh,
             buffers,
         }
     }
@@ -776,6 +983,18 @@ impl Workspace {
         }
         self.panes.areas().into_iter().find_map(|(pane, _)| {
             let viewer = self.diff_viewer(pane)?;
+            if viewer.refresh_list {
+                let root = viewer.data.root.clone();
+                let path = viewer.refresh_path();
+                return Some(self.diff_job(
+                    pane,
+                    root,
+                    path,
+                    true,
+                    false,
+                    Load::RefreshList { automatic: true },
+                ));
+            }
             if !viewer.editable {
                 return None;
             }
@@ -789,9 +1008,16 @@ impl Workspace {
         })
     }
 
-    pub(in crate::workspace) fn invalidate_diff_baseline(&mut self) {
-        self.cancel_diff_request();
+    /// Queue a rescan for each visible or parked comparison. Never preempt a
+    /// user-initiated file jump, prompt or guarded load on focus return.
+    pub fn refresh_git_diffs(&mut self) {
+        if self.panes.diffs.pending.as_ref().is_some_and(|job| {
+            matches!(job.kind, Load::Live | Load::RefreshList { automatic: true })
+        }) {
+            self.cancel_diff_request();
+        }
         for diff in self.panes.diffs.items.values_mut() {
+            diff.refresh_list = diff.options.tree || diff.options.all || diff.inspection;
             diff.compared_revision = None;
         }
     }
@@ -810,11 +1036,13 @@ impl Workspace {
             return;
         };
         let live = matches!(pending.kind, Load::Live);
+        let automatic = matches!(pending.kind, Load::RefreshList { automatic: true });
         if self.pane_document_id(pending.pane) != Some(pending.document)
             || self
                 .document_by_id(pending.document)
                 .is_none_or(|doc| doc.revision() != pending.revision)
             || !live
+                && !automatic
                 && (self.active_pane() != pending.pane
                     || self.modal.mode() != Mode::Normal
                     || self.picker.is_some()
@@ -832,15 +1060,17 @@ impl Workspace {
                             file.hunks = Err(error);
                         }
                     }
-                } else if matches!(pending.kind, Load::RefreshList) {
-                    self.message = format!("Cannot refresh changed files: {error}");
+                } else if matches!(pending.kind, Load::RefreshList { .. }) {
+                    if !automatic {
+                        self.message = format!("Cannot refresh changed files: {error}");
+                    }
                 } else {
                     self.message = format!("Cannot open Git diff: {error}");
                 }
                 return;
             }
         };
-        if matches!(pending.kind, Load::RefreshList) {
+        if matches!(pending.kind, Load::RefreshList { .. }) {
             self.finish_diff_list_refresh(pending, data);
             return;
         }
@@ -939,13 +1169,33 @@ impl Workspace {
             self.message = "Working buffer changed; reopen the conflict comparison".into();
             return;
         }
+        if let Some((path, ordinal)) = &pending.review_target
+            && !selected.is_some_and(|file| {
+                file.path == *path
+                    && file
+                        .hunks
+                        .as_ref()
+                        .is_ok_and(|hunks| locate(hunks, *ordinal, false).is_some())
+                    && pending.revisions.get(path).is_none_or(|&(id, revision)| {
+                        self.document_by_id(id).is_some_and(|doc| {
+                            doc.revision() == revision && doc.path() == Some(path)
+                        })
+                    })
+            })
+        {
+            self.message = "That Git review region changed; refresh the exploration".into();
+            return;
+        }
         self.message.clear();
-        let new_tab = matches!(pending.kind, Load::Open(options) if !options.here);
+        let new_tab = matches!(pending.kind, Load::Open(options) if !options.here)
+            || matches!(pending.kind, Load::Review { reuse: false, .. });
         if new_tab && !self.can_add_tab() {
             return;
         }
         let path = selected
-            .filter(|file| file.conflict.is_none())
+            .filter(|file| {
+                !pending.inspection && data.spec == ReviewSpec::Unstaged && file.conflict.is_none()
+            })
             .map(|file| file.path.as_path());
         let existing = path.and_then(|path| {
             std::iter::once((self.active_document_id(), &self.document))
@@ -980,7 +1230,18 @@ impl Workspace {
                         == Some(&(document, *revision))
             });
         let changing_buffer = document != pending.document;
+        let ordinal = pending.review_target.map(|(_, ordinal)| ordinal);
         let mut viewer = match pending.kind {
+            Load::Review { reuse: false, .. } => {
+                let options = GitDiffOptions {
+                    all: true,
+                    tree: true,
+                    here: false,
+                    staged: false,
+                    columns: DiffColumns::Auto,
+                };
+                DiffViewer::new(data, options, None, document, editable)
+            }
             Load::Open(options) => {
                 let restore = options.here.then(|| Restore {
                     document: self.active_document_id(),
@@ -988,11 +1249,20 @@ impl Workspace {
                 });
                 DiffViewer::new(data, options, restore, document, editable)
             }
-            Load::Refresh(_) | Load::ShowTree(_) | Load::Select { .. } | Load::Conflict(_) => {
+            Load::Review { reuse: true, .. }
+            | Load::Refresh(_)
+            | Load::ShowTree(_)
+            | Load::Select { .. }
+            | Load::Conflict(_) => {
                 let Some(mut viewer) = self.panes.diffs.items.remove(&pending.pane) else {
                     return;
                 };
                 match pending.kind {
+                    Load::Review { .. } => {
+                        viewer.options.all = true;
+                        viewer.data = data;
+                        viewer.tree_focus = false;
+                    }
                     Load::Refresh(options) | Load::ShowTree(options) => {
                         viewer.options = options;
                         viewer.data = data;
@@ -1027,8 +1297,11 @@ impl Workspace {
                 viewer.reveal_selected();
                 viewer
             }
-            Load::Live | Load::RefreshList => unreachable!("in-place replies were handled above"),
+            Load::Live | Load::RefreshList { .. } => {
+                unreachable!("in-place replies were handled above")
+            }
         };
+        viewer.inspection = pending.inspection;
         viewer.compared_revision = compared;
         let first_hunk = compared
             .and_then(|_| viewer.hunks().first())
@@ -1048,11 +1321,13 @@ impl Workspace {
                         .line_start(line.min(self.document.line_count() - 1)),
                 );
             }
+            self.position_review_row(ordinal);
             self.bind_current_jumps();
             self.prepare_active_viewport();
             return;
         }
         self.panes.diffs.items.insert(self.active_pane(), viewer);
+        self.position_review_row(ordinal);
         if editable && let Some(line) = first_hunk {
             self.land_at(
                 self.document
@@ -1062,12 +1337,26 @@ impl Workspace {
         self.prepare_active_viewport();
     }
 
+    fn position_review_row(&mut self, ordinal: Option<usize>) {
+        let Some(ordinal) = ordinal else { return };
+        let pane = self.active_pane();
+        let width = self.active_pane_area().width;
+        if let Some(viewer) = self.panes.diffs.items.get_mut(&pane)
+            && let Some((hunk, offset)) = locate(viewer.hunks(), ordinal, viewer.layout(width).1)
+        {
+            (viewer.hunk, viewer.offset) = (hunk, offset);
+        }
+    }
+
     fn finish_diff_list_refresh(&mut self, pending: Pending, data: DiffData) {
         let Some(viewer) = self.diff_viewer(pending.pane) else {
             return;
         };
-        if viewer.data.root != data.root {
-            self.message = "Cannot refresh changed files: repository root changed".into();
+        let automatic = matches!(pending.kind, Load::RefreshList { automatic: true });
+        if viewer.data.root != data.root || viewer.data.spec != data.spec {
+            if !automatic {
+                self.message = "Cannot refresh changed files: repository root changed".into();
+            }
             return;
         }
         if pending.revisions.iter().any(|(path, &(id, revision))| {
@@ -1076,9 +1365,18 @@ impl Workspace {
                     .document_by_id(id)
                     .is_none_or(|doc| doc.revision() != revision || doc.path() != Some(path))
         }) {
-            self.message = "Cannot refresh changed files: an open buffer changed; try again".into();
+            if !automatic {
+                self.message =
+                    "Cannot refresh changed files: an open buffer changed; try again".into();
+            }
             return;
         }
+        let width = self
+            .panes
+            .areas()
+            .into_iter()
+            .find_map(|(pane, area)| (pane == pending.pane).then_some(area.width))
+            .unwrap_or_default();
         let Some(viewer) = self.panes.diffs.items.get_mut(&pending.pane) else {
             return;
         };
@@ -1093,6 +1391,31 @@ impl Workspace {
             .tree_rows
             .get(viewer.selected_row)
             .map(TreeRow::location);
+        if viewer.editable {
+            viewer.compared_revision = None;
+        } else {
+            let preserved = viewer.hunks().get(viewer.hunk).and_then(|current| {
+                let mut matches = data
+                    .selected
+                    .as_ref()?
+                    .hunks
+                    .as_ref()
+                    .ok()?
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, hunk)| same_change(current, hunk));
+                let (index, _) = matches.next()?;
+                matches.next().is_none().then_some(index)
+            });
+            viewer.data.selected = data.selected;
+            viewer.hunk = preserved
+                .unwrap_or_else(|| viewer.hunk.min(viewer.hunks().len().saturating_sub(1)));
+            let last = viewer
+                .hunks()
+                .get(viewer.hunk)
+                .map_or(0, |hunk| visible_lines(hunk, viewer.layout(width).1));
+            viewer.offset = viewer.offset.min(last);
+        }
         viewer.data.changes = data.changes;
         viewer.data.renames = data.renames;
         viewer.data.counts = data.counts;
@@ -1103,6 +1426,9 @@ impl Workspace {
             && let Some(row) = viewer.row_index(&location)
         {
             viewer.selected_row = row;
+        }
+        if automatic {
+            return;
         }
         self.message = if current_unlisted {
             "List refreshed; current file is no longer listed".into()
@@ -1226,7 +1552,11 @@ impl Workspace {
         }
     }
 
-    fn tab_diff_pane(&self) -> Option<PaneId> {
+    pub(in crate::workspace) fn comparison_root(&self) -> Option<&Path> {
+        Some(&self.diff_viewer(self.active_pane())?.data.root)
+    }
+
+    pub(crate) fn tab_diff_pane(&self) -> Option<PaneId> {
         let active = self.active_pane();
         if self.diff_viewer(active).is_some() {
             return Some(active);
@@ -1272,12 +1602,16 @@ impl Workspace {
             && !self.quickfix_focused()
             && let Some(pane) = self.tab_diff_pane()
         {
-            if matches!(action, PaneCommand::ContextExplorer { .. }) {
+            let in_comparison = pane == self.active_pane();
+            if matches!(action, PaneCommand::ContextExplorer { left: true })
+                && (in_comparison || self.is_explorer(self.active_document_id()))
+            {
                 return Some(self.show_or_focus_changes(pane));
             }
-            self.message =
-                "Open the project explorer in another tab; Space e focuses Changes here".into();
-            return Some(None);
+            // Never install Explorer over the comparison; keep both viewports.
+            if in_comparison {
+                return Some(self.open_explorer(true));
+            }
         }
         let pane = self.active_pane();
         self.diff_viewer(pane)?;
@@ -1315,22 +1649,27 @@ impl Workspace {
                     Load::Conflict(*stage),
                 )));
             }
-            Command::Pane(PaneCommand::RefreshDiffList) | Command::Reload { .. }
+            Command::GitStageProject
                 if !quickfix_focused
-                    && match command {
-                        Command::Reload { .. } => tree_focus,
-                        _ => viewer.options.all,
-                    } =>
+                    && !viewer.inspection
+                    && viewer.data.spec == ReviewSpec::Unstaged =>
             {
+                return None;
+            }
+            Command::Pane(PaneCommand::RefreshDiffList) if !quickfix_focused => {
                 let root = viewer.data.root.clone();
+                let path = viewer.refresh_path();
                 self.invalidate_macro_recording();
                 return Some(Some(self.diff_request(
                     root,
-                    None,
+                    path,
                     true,
                     false,
-                    Load::RefreshList,
+                    Load::RefreshList { automatic: false },
                 )));
+            }
+            Command::Reload { .. } if !quickfix_focused && (tree_focus || !viewer.editable) => {
+                self.message = "Use :gitdiffrefresh to refresh changes".into();
             }
             Command::Pane(PaneCommand::Focus(direction, _)) if !quickfix_focused => match direction
             {
@@ -1534,29 +1873,17 @@ impl Workspace {
                 );
                 viewer.offset = 0;
             }
-            Command::Reload { .. } => {
-                let start = viewer.data.root.clone();
-                let path = viewer
-                    .data
-                    .selected
-                    .as_ref()
-                    .map(|selected| selected.path.clone());
-                let options = viewer.options;
-                return Some(Some(self.diff_request(
-                    start,
-                    path,
-                    options.tree,
-                    options.all,
-                    Load::Refresh(options),
-                )));
-            }
             Command::Pane(_)
             | Command::Quit { .. }
             | Command::QuitAll { .. }
             | Command::PickDocuments
             | Command::PickKeybindings
+            | Command::ProjectRoot(_)
+            | Command::AutoProjectRoot
+            | Command::ToggleBottomTerminal
             | Command::ShowUsage
-            | Command::ShowHealth
+            | Command::ShowMessages
+            | Command::ShowHealth(_)
             | Command::Message(_)
             | Command::CancelSelection => return None,
             Command::CloseBuffer { .. } if !tree_focus => return None,

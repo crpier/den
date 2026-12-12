@@ -1,7 +1,7 @@
 //! Prompt recall and registered command-name completion.
 use crate::editing::{Command, usage::EX_NAMES};
 
-use super::SearchMode;
+use super::{SearchMode, VISUAL_RANGE, is_substitution};
 use std::collections::VecDeque;
 
 pub const PROMPT_HISTORY_LIMIT: usize = 64;
@@ -14,16 +14,25 @@ pub(super) struct History(VecDeque<String>);
 pub(in crate::workspace) struct PromptHistories {
     pub(super) commands: History,
     pub(super) submitted_commands: History,
-    pub(super) last_ex: Option<Command>,
+    pub(super) last_ex: Option<LastEx>,
     pub(super) local: [History; SearchMode::COUNT],
     pub(super) tree: History,
     pub(super) project: History,
+}
+
+#[derive(Clone)]
+pub(super) enum LastEx {
+    Command(Command),
+    Substitute(String),
 }
 
 pub struct PromptSuggestions<'a> {
     pub rows: Vec<&'a str>,
     pub selected: Option<usize>,
     history_count: usize,
+    sole_completion: bool,
+    pub(crate) path_completions: bool,
+    pub(super) directory: Option<std::path::PathBuf>,
 }
 
 impl<'a> PromptSuggestions<'a> {
@@ -31,8 +40,13 @@ impl<'a> PromptSuggestions<'a> {
         (self.history_count..self.rows.len()).contains(&index)
     }
 
+    pub fn path_directory(&self) -> Option<&std::path::Path> {
+        self.directory.as_deref()
+    }
+
     pub(super) fn accepted(&self) -> Option<&'a str> {
         self.selected
+            .or(self.sole_completion.then_some(0))
             .and_then(|index| self.rows.get(index).copied())
     }
 }
@@ -62,17 +76,40 @@ impl History {
         filter: &str,
         selected: Option<usize>,
         visual: bool,
+        paths: &'a [String],
     ) -> PromptSuggestions<'a> {
-        let mut suggestions =
-            self.filtered_suggestions(selected, |entry| entry != filter && entry.contains(filter));
+        let mut suggestions = self.filtered_suggestions(selected, |entry| {
+            entry != filter
+                && entry.contains(filter)
+                && (!visual
+                    || is_substitution(entry)
+                    || entry.strip_prefix(VISUAL_RANGE).unwrap_or(entry) == "copylink")
+        });
+        if !paths.is_empty() {
+            suggestions.path_completions = true;
+            for path in paths {
+                if !suggestions.rows.contains(&path.as_str()) {
+                    suggestions.rows.push(path);
+                }
+            }
+            suggestions.sole_completion =
+                suggestions.history_count == 0 && suggestions.rows.len() == 1;
+            return suggestions;
+        }
         if filter.is_empty() || filter.contains(char::is_whitespace) {
             return suggestions;
         }
         let history_count = suggestions.history_count;
-        let mut names: Vec<_> = EX_NAMES
+        let registered = if visual && filter.starts_with(VISUAL_RANGE) {
+            &["'<,'>copylink", "'<,'>s"][..]
+        } else if visual {
+            &["copylink", "s"][..]
+        } else {
+            EX_NAMES
+        };
+        let mut names: Vec<_> = registered
             .iter()
             .copied()
-            .filter(|&name| !visual || name == "copylink")
             .filter(|&name| name != filter && name.starts_with(filter))
             .filter(|name| !suggestions.rows.contains(name))
             .collect();
@@ -80,11 +117,8 @@ impl History {
         suggestions.rows.extend(names);
         // Tab can accept a sole completion without an arrow press. Keep history
         // opt-in, and never extend a complete name (e.g. quit into quit!).
-        let unique =
-            history_count == 0 && suggestions.rows.len() == 1 && !EX_NAMES.contains(&filter);
-        suggestions.selected = selected
-            .filter(|&index| index < suggestions.rows.len())
-            .or(unique.then_some(0));
+        suggestions.sole_completion =
+            history_count == 0 && suggestions.rows.len() == 1 && !registered.contains(&filter);
         suggestions
     }
 
@@ -108,7 +142,10 @@ impl History {
             .filter(|entry| matches(entry))
             .collect();
         PromptSuggestions {
-            selected: selected.filter(|&index| index < rows.len()),
+            selected,
+            path_completions: false,
+            sole_completion: false,
+            directory: None,
             history_count: rows.len(),
             rows,
         }

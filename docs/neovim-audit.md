@@ -41,7 +41,6 @@ A configured headless run confirmed the sampled picker and everyday bindings, pl
 ### TODOs for later design
 
 - **File explorer:** Design the interaction afresh later. Use `Space e` as workflow evidence, not approval to port Snacks. Consider a read-only keyboard browser that can reveal the current file; placement and mutations are open.
-- **File-local replacement:** Revisit `:s` / `:%s` for the current line or buffer, optional confirmation, and one undo. No automatic save or project-wide replacement.
 - **Rust type definition:** Revisit `grt` for the type behind a value, with a direct jump for one result and a preview picker for several.
 - **Search another project directly:** Revisit a one-repository Files or Grep action after `sp`, without opening a file, changing cwd, or retargeting later commands.
 - **Markers and marks (workspace tools #1):** defer markers generally, including named buffer-local positions and an `sm` picker. Existing project bookmarks are unchanged.
@@ -82,11 +81,11 @@ The configured Neovim 0.12.6 was exercised headless on temporary files, with Sha
 
 ## Proposed next batch — navigation and search
 
-This menu is closed: smart-case `/` and `?` went ahead as part of [unified search modes](design.md#unify-search-modes), which also shipped Visual `//`. All non-search-redesign items below are deferred; see [TODOs for later design](#todos-for-later-design).
+This menu is closed: smart-case `/` and `?` went ahead as part of [unified search modes](design.md#unify-search-modes), which also shipped Visual `//`. Substitution was approved separately; see [TODOs for later design](#todos-for-later-design) for deferred items.
 
 1. **Find selected text — implemented:** Visual `//` jumps straight to the next Exact occurrence instead of opening a prompt. Unlike the reference, use the selection directly rather than yanking it. See the [search-mode design](design.md#unify-search-modes).
 2. **Smart case — implemented for Exact and Fuzzy:** lowercase queries ignore case; uppercase makes them case-sensitive. Applies to Exact and Fuzzy in both local search and picker filters. Regex stays case-sensitive by default, with explicit `(?i)` available.
-3. **File-local replacement — deferred.**
+3. **File-local replacement — subsequently implemented:** `:s` and `:%s` with live preview, optional confirmation and one undo. See the [decision record](design.md#decision-record).
 4. **Rust type definition — deferred.**
 5. **Buffer cycling aliases — deferred.**
 6. **Named positions and `sm` — deferred.**

@@ -162,7 +162,7 @@ fn quit_from_terminal_input_keeps_shell_text_and_protects_dirty_buffers() {
     dirty.handle(Input::Enter);
     quit(&mut dirty);
     assert!(!dirty.should_quit);
-    assert!(dirty.message.contains("unsaved changes"));
+    assert!(dirty.confirming_buffer_close());
 }
 
 #[test]
@@ -241,6 +241,13 @@ fn bottom_shell_toggles_from_any_window_without_unloading_its_buffer() {
     w.handle(Input::Control('/'));
     assert_eq!(w.modal.mode(), Mode::Normal);
     assert!(w.terminal_input_mode());
+    assert_eq!(
+        w.message,
+        format!(
+            "Shell starts in {}",
+            std::env::current_dir().unwrap().display()
+        )
+    );
     let shell = w.active_document_id();
     let bottom = w.active_pane();
     let shown = w.layout_panes(100, 30);
@@ -249,17 +256,18 @@ fn bottom_shell_toggles_from_any_window_without_unloading_its_buffer() {
     assert_eq!(shown.len(), 3);
     w.handle(Input::Control('/'));
     assert!(!w.terminal_input_mode());
-    assert_eq!(w.active_pane(), bottom);
-    w.handle(Input::Control('/'));
     assert_eq!(w.active_pane(), right);
     assert_eq!(w.layout_panes(100, 30), before);
     assert_eq!(w.terminal_programs().next().unwrap().0, shell);
 
     w.handle(Input::Control('_'));
+    let bottom = w.active_pane();
     assert_eq!(w.active_document_id(), shell);
     assert!(w.terminal_input_mode());
-    w.handle(Input::Control('/'));
+    w.handle(Input::Control('\\'));
+    w.handle(Input::Control('n'));
     assert!(!w.terminal_input_mode());
+    assert_eq!(w.active_pane(), bottom);
     assert_eq!(w.pane_count(), 3);
     w.handle(Input::Control('k'));
     if w.active_pane() != left {
@@ -274,7 +282,8 @@ fn bottom_shell_toggles_from_any_window_without_unloading_its_buffer() {
     assert_eq!(w.active_document_id(), shell);
     assert_eq!(w.terminal_programs().count(), 1);
     assert!(w.terminal_input_mode());
-    w.handle(Input::Control('/'));
+    w.handle(Input::Control('\\'));
+    w.handle(Input::Control('n'));
     keys(&mut w, ":only");
     w.handle(Input::Enter);
     w.handle(Input::Control('/'));
@@ -297,7 +306,8 @@ fn entering_an_existing_live_terminal_window_resumes_input() {
     w.handle(Input::Control('j'));
     assert_eq!(w.active_pane(), bottom);
     assert!(w.terminal_input_mode());
-    w.handle(Input::Control('/'));
+    w.handle(Input::Control('\\'));
+    w.handle(Input::Control('n'));
     w.handle(Input::Control('j'));
     assert!(!w.terminal_input_mode()); // A failed move does not refocus the window.
 
@@ -317,6 +327,58 @@ fn entering_an_existing_live_terminal_window_resumes_input() {
     w.handle(Input::Control('j'));
     assert_eq!(w.active_pane(), bottom);
     assert!(!w.terminal_input_mode());
+}
+
+#[test]
+fn hidden_job_remains_available_and_failure_is_inspectable_until_restart_or_stop() {
+    let mut w = Workspace::new(Document::from_text("editor"));
+    let editor = w.active_document_id();
+    keys(&mut w, ":term");
+    w.handle(Input::Enter);
+    let shell = w.active_document_id();
+    w.set_terminal_screen(shell, Arc::new(ShellScreen::default()));
+    w.handle(Input::Control('/'));
+    keys(&mut w, ":restart");
+    w.handle(Input::Enter);
+    assert!(w.message.contains("still running"));
+    keys(&mut w, ":hide");
+    w.handle(Input::Enter);
+    assert_eq!(w.active_document_id(), editor);
+    let effect = keys(&mut w, "s ");
+    settle(&mut w, effect);
+    let picker = w.picker().unwrap();
+    assert!((0..picker.len()).any(|row| picker.label(row).unwrap().contains("hidden · running")));
+    w.handle(Input::Control('c'));
+    w.set_terminal_output(
+        shell,
+        Arc::new(ShellOutput {
+            epoch: 1,
+            first_row: 0,
+            text: "failure details".into(),
+        }),
+    );
+    w.set_terminal_screen(
+        shell,
+        Arc::new(ShellScreen {
+            state: ShellState::Failed,
+            status: Some("Exited with code 7 · :restart".into()),
+            ..ShellScreen::default()
+        }),
+    );
+    w.handle(Input::Control('6'));
+    assert_eq!(w.active_document_id(), shell);
+    assert!(!w.terminal_input_mode());
+    assert_eq!(w.document.snapshot().to_string(), "failure details");
+    keys(&mut w, ":restart");
+    w.handle(Input::Enter);
+    assert!(w.terminal_input_mode());
+    assert!(w.terminal_needs_start(shell));
+    assert_eq!(w.document.snapshot().to_string(), "");
+    w.handle(Input::Control('/'));
+    keys(&mut w, ":stop");
+    w.handle(Input::Enter);
+    assert_eq!(w.active_document_id(), editor);
+    assert_eq!(w.terminal_programs().count(), 0);
 }
 
 #[test]

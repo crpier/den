@@ -84,6 +84,7 @@ pub(crate) enum Preview {
 enum Input {
     File(PathBuf, Option<usize>),
     Grep(super::grep::Hit),
+    GrepBuffer(super::grep::Hit, Rope),
     Buffer(Rope, Option<PathBuf>, Option<usize>),
     Directory(PathBuf),
     Diff(PathBuf, String),
@@ -107,6 +108,7 @@ pub(crate) enum RowKind<'a> {
         id: usize,
         status: &'static str,
         dirty: bool,
+        tabs: &'a [(usize, bool)],
     },
     Project,
     CurrentChoice(bool),
@@ -128,7 +130,13 @@ pub(crate) enum RowKind<'a> {
 impl Picker {
     pub(crate) fn row_kind(&self, row: usize) -> Option<RowKind<'_>> {
         Some(match self.target(row)? {
-            Target::Document { id, status, dirty } => RowKind::Buffer {
+            Target::Document {
+                id,
+                status,
+                dirty,
+                tabs,
+            } => RowKind::Buffer {
+                tabs,
                 id: *id,
                 status,
                 dirty: *dirty,
@@ -228,6 +236,13 @@ impl Workspace {
                 }
                 Target::ChangedPath { path, status } => Input::Diff(path.clone(), status.clone()),
                 Target::Project(path) => Input::Directory(path.clone()),
+                Target::Grep(hit) if hit.modified() => {
+                    let path = hit.path();
+                    let (_, doc) = self.open_documents().find(|(_, doc)| {
+                        doc.path() == Some(path.as_path()) && doc.len() <= MAX_BYTES
+                    })?;
+                    Input::GrepBuffer(hit.clone(), doc.snapshot())
+                }
                 Target::Grep(hit) => Input::Grep(hit.clone()),
                 Target::Pinned(location) => {
                     if let Some((_, doc)) = self
@@ -390,6 +405,14 @@ impl PickerPreviewRequest {
         let preview = match self.input {
             Input::File(path, line) => {
                 read_text(&path).map(|text| text_preview(text.into(), Some(&path), line))
+            }
+            Input::GrepBuffer(hit, text) => {
+                let line = hit.position().0;
+                if line < text.line_len() && text.line(line) == hit.text() {
+                    Ok(text_preview(text, Some(&hit.path()), Some(line)))
+                } else {
+                    Err(io::Error::other("use captured grep context"))
+                }
             }
             Input::Grep(hit) => {
                 let path = hit.path();

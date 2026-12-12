@@ -21,18 +21,24 @@ use std::{
     time::SystemTime,
 };
 
+#[path = "rename.rs"]
+mod rename;
+pub use rename::RenameSave;
+
 const NAME_LIMIT: usize = 256;
 
 #[derive(Default)]
 pub(in crate::workspace) struct RefactorState {
     next: u64,
     phase: Option<Phase>,
+    renamed: Vec<rename::Member>,
+    saving: Vec<DocumentId>,
 }
 
 enum Phase {
     Naming {
         origin: Origin,
-        prompt: PromptEditor,
+        prompt: Box<PromptEditor>,
     },
     Waiting {
         id: u64,
@@ -61,7 +67,13 @@ struct Review {
     first: usize,
 }
 
+enum Change {
+    Apply(Transaction),
+    UndoRename,
+}
+
 enum Choices {
+    AppliedRename,
     Rename(RefactorPlan),
     QuickFixes(Vec<RefactorPlan>),
 }
@@ -88,6 +100,7 @@ pub struct RefactorCheck {
 
 pub struct CheckedRefactor {
     id: u64,
+    root: PathBuf,
     result: Result<Vec<CheckedFile>, String>,
 }
 
@@ -112,18 +125,27 @@ enum Destination {
 
 impl RefactorCheck {
     pub fn run(self, history_dir: Option<&Path>) -> CheckedRefactor {
-        let id = self.id;
-        let result = Self::check(self.plan, history_dir).map_err(|error| error.to_string());
-        CheckedRefactor { id, result }
+        let root = self.plan.root;
+        let result =
+            Self::check(&root, self.plan.files, history_dir).map_err(|error| error.to_string());
+        CheckedRefactor {
+            id: self.id,
+            root,
+            result,
+        }
     }
 
-    fn check(plan: RefactorPlan, history_dir: Option<&Path>) -> io::Result<Vec<CheckedFile>> {
+    fn check(
+        root: &Path,
+        files: Vec<RefactorFile>,
+        history_dir: Option<&Path>,
+    ) -> io::Result<Vec<CheckedFile>> {
         // No buffer changes occur during this phase. Recheck even dirty buffers'
         // saved baseline; their edit offsets still use their unsaved snapshot.
-        plan.files
+        files
             .into_iter()
             .map(|file| {
-                let disk = read_refactor_disk(&plan.root, &file.path, None).map_err(|error| {
+                let disk = read_refactor_disk(root, &file.path, None).map_err(|error| {
                     io::Error::other(format!("{}: {error}", file.path.display()))
                 })?;
                 let target = match (file.base, disk) {
@@ -167,6 +189,10 @@ impl RefactorCheck {
 
 impl Workspace {
     pub(in crate::workspace) fn start_rename(&mut self) -> Option<Effect> {
+        if !self.refactor.saving.is_empty() {
+            self.message = "Wait for Save rename to finish".into();
+            return None;
+        }
         if !self.can_start_refactor() {
             return None;
         }
@@ -178,7 +204,7 @@ impl Workspace {
         let origin = self.refactor_origin();
         self.refactor.phase = Some(Phase::Naming {
             origin,
-            prompt: PromptEditor::new(&name, NAME_LIMIT),
+            prompt: Box::new(PromptEditor::new(&name, NAME_LIMIT)),
         });
         None
     }
@@ -299,7 +325,7 @@ impl Workspace {
     fn handle_refactor_name(
         &mut self,
         origin: Origin,
-        mut prompt: PromptEditor,
+        mut prompt: Box<PromptEditor>,
         input: Input,
     ) -> Option<Effect> {
         if prompt.editor.discard_rejected_insert_input(&input) {
@@ -337,8 +363,19 @@ impl Workspace {
             Input::Char('k') | Input::Up => review.selected = review.selected.saturating_sub(1),
             Input::Home => review.selected = 0,
             Input::End => review.selected = review.rows.len() - 1,
+            Input::Char('s' | 'u') if matches!(review.choices, Choices::AppliedRename) => {
+                return self.act_on_rename(if input == Input::Char('s') {
+                    rename::Action::Save
+                } else {
+                    rename::Action::Undo
+                });
+            }
             Input::Enter => {
                 let plan = match review.choices {
+                    Choices::AppliedRename => {
+                        self.visit_rename_member(review.selected);
+                        return None;
+                    }
                     Choices::Rename(plan) => plan,
                     Choices::QuickFixes(mut plans) => plans.swap_remove(review.selected),
                 };
@@ -366,6 +403,12 @@ impl Workspace {
     }
 
     pub fn refactor_review(&mut self, visible: usize) -> Option<RefactorReview<'_>> {
+        if self.reviewing_rename_files() {
+            let rows = self.rename_member_rows();
+            if let Some(Phase::Reviewing(review)) = &mut self.refactor.phase {
+                review.rows = rows;
+            }
+        }
         let Phase::Reviewing(review) = self.refactor.phase.as_mut()? else {
             return None;
         };
@@ -375,6 +418,10 @@ impl Workspace {
             .min(review.selected)
             .max((review.selected + 1).saturating_sub(visible));
         let (title, footer) = match review.choices {
+            Choices::AppliedRename => (
+                "Rename review · :renamereview",
+                "s Save rename · u Undo rename · Enter Visit · Esc Hide",
+            ),
             Choices::Rename(_) => ("Rename preview", "↑↓ Review · Enter Apply all · Esc Cancel"),
             Choices::QuickFixes(_) => ("Quick fixes", "↑↓ Select · Enter Apply · Esc Cancel"),
         };
@@ -545,6 +592,7 @@ impl Workspace {
         // Resolve every destination before mutating any buffer. Decoded ranges
         // are disjoint and exact; IDs cannot change during this synchronous commit.
         let count = destinations.len();
+        let mut renamed = Vec::new();
         for (path, transaction, destination) in destinations {
             let id = match destination {
                 Destination::Loaded(id) => id,
@@ -571,7 +619,26 @@ impl Workspace {
                     id
                 }
             };
-            self.apply_refactor_file(id, transaction);
+            let document = self.document_by_id(id).expect("resolved refactor target");
+            let prior_dirty = document.is_dirty();
+            let revision = document.revision();
+            self.change_refactor_file(id, Change::Apply(transaction));
+            let document = self.document_by_id(id).expect("applied refactor target");
+            // Ignore no-op edits: their undo head belongs to unrelated work.
+            if count > 1 && document.revision() != revision {
+                renamed.push(rename::Member::new(
+                    id,
+                    path,
+                    &checked.root,
+                    document,
+                    prior_dirty,
+                ));
+            }
+        }
+        if !renamed.is_empty() {
+            self.refactor.renamed = renamed;
+            self.show_rename_review();
+            return;
         }
         self.message = format!(
             "Applied edits to {count} buffer{} (not saved)",
@@ -579,7 +646,7 @@ impl Workspace {
         );
     }
 
-    fn apply_refactor_file(&mut self, id: DocumentId, transaction: Transaction) {
+    fn change_refactor_file(&mut self, id: DocumentId, change: Change) {
         let current = id == self.active_document_id();
         let (document, parked_position) = if current {
             (&mut self.document, None)
@@ -594,24 +661,29 @@ impl Workspace {
         let jumps = &mut self.panes.jumps;
         let views = &mut self.panes.views;
         let before = normal_offset(document, view.cursor);
-        let after = transaction.edits.iter().fold(before, |at, edit| {
-            translate(at, edit.range.start, edit.range.len(), edit.text.len())
-        });
         document.end_group(before);
-        document
-            .apply_observing(
-                transaction,
-                before,
-                after,
-                |start, removed, inserted, following| {
-                    view.map_positions(start, removed, inserted, following);
-                    jumps.translate(id, |at| translate(at, start, removed, inserted));
-                    for pane in views.values_mut().filter(|pane| pane.document == id) {
-                        pane.view.map_positions(start, removed, inserted, following);
-                    }
-                },
-            )
-            .expect("checked refactor transaction and mapped cursor");
+        let mut map = |start, removed, inserted, following| {
+            view.map_positions(start, removed, inserted, following);
+            jumps.translate(id, |at| translate(at, start, removed, inserted));
+            for pane in views.values_mut().filter(|pane| pane.document == id) {
+                pane.view.map_positions(start, removed, inserted, following);
+            }
+        };
+        match change {
+            Change::Apply(transaction) => {
+                let after = transaction.edits.iter().fold(before, |at, edit| {
+                    translate(at, edit.range.start, edit.range.len(), edit.text.len())
+                });
+                document
+                    .apply_observing(transaction, before, after, map)
+                    .expect("checked refactor transaction and mapped cursor");
+            }
+            Change::UndoRename => {
+                document
+                    .undo_observing(|start, removed, inserted| map(start, removed, inserted, None))
+                    .expect("verified rename undo head");
+            }
+        }
         view.normalize_positions(document, false);
         for pane in views.values_mut().filter(|pane| pane.document == id) {
             pane.view.normalize_positions(document, false);
@@ -733,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn rename_previews_then_leaves_each_buffer_dirty_and_undoable() {
+    fn rename_review_protects_prior_dirty_text_and_undo_restores_it() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let active = root.join("main.rs");
@@ -771,10 +843,149 @@ mod tests {
         assert!(workspace.document.is_dirty());
         assert_eq!(fs::read_to_string(&active).unwrap(), "old\n");
         assert_eq!(fs::read_to_string(&other).unwrap(), "old\n");
-        parked.undo().unwrap();
-        assert!(!parked.is_dirty());
-        workspace.document.undo().unwrap();
+        let review = workspace.refactor_review(10).unwrap();
+        assert_eq!(review.rows[0].label, "Earlier unsaved edits · main.rs");
+        assert_eq!(review.rows[1].label, "Unsaved rename · other.rs");
+        assert!(workspace.handle(Input::Char('s')).is_none());
+        assert!(workspace.message.contains("Earlier edits"));
+        assert!(workspace.reviewing_rename_files());
+        assert!(workspace.handle(Input::Char('u')).is_none());
         assert_eq!(workspace.document.line(0), "old // unsaved");
+        assert!(workspace.document.is_dirty());
+        let parked = &workspace.panes.documents.values().next().unwrap().document;
+        assert_eq!(parked.line(0), "old");
+        assert!(!parked.is_dirty());
+    }
+
+    fn applied_rename() -> (tempfile::TempDir, Workspace, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let active = root.join("main.rs");
+        let other = root.join("other.rs");
+        fs::write(&active, "old\n").unwrap();
+        fs::write(&other, "old\n").unwrap();
+        let mut workspace = Workspace::open(&active).unwrap();
+        let response = plan(&mut workspace, &other);
+        workspace.finish_refactor(response);
+        let Some(Effect::CheckRefactor(check)) = workspace.handle(Input::Enter) else {
+            panic!("expected confirmation");
+        };
+        workspace.finish_refactor_check(check.run(None));
+        (dir, workspace, active, other)
+    }
+
+    fn reopen(workspace: &mut Workspace) {
+        for key in ":renamereview".chars() {
+            workspace.handle(Input::Char(key));
+        }
+        workspace.handle(Input::Enter);
+        assert!(workspace.reviewing_rename_files());
+    }
+
+    #[test]
+    fn a_blocked_group_action_selects_the_member_requiring_review() {
+        let (_dir, mut workspace, _, other) = applied_rename();
+        workspace.handle(Input::Char('j'));
+        workspace.handle(Input::Enter);
+        assert_eq!(workspace.document.path(), Some(other.as_path()));
+        workspace.handle(Input::Char('x'));
+        reopen(&mut workspace);
+        for action in ['s', 'u'] {
+            assert!(workspace.handle(Input::Char(action)).is_none());
+            assert_eq!(workspace.message, "Changed since rename: other.rs");
+            let review = workspace.refactor_review(1).unwrap();
+            assert_eq!(review.first, 1);
+            assert_eq!(
+                review.rows[review.selected].label,
+                "Changed since rename · other.rs"
+            );
+        }
+        assert_eq!(workspace.document.line(0), "ew");
+    }
+
+    #[test]
+    fn rename_save_preflights_every_disk_then_saves_only_reviewed_snapshots() {
+        let (_dir, mut workspace, active, other) = applied_rename();
+        let Some(Effect::SaveRename(save)) = workspace.handle(Input::Char('s')) else {
+            panic!("expected group save");
+        };
+        fs::write(&other, "outside\n").unwrap();
+        workspace.finish_rename_save(save.write());
+        assert!(workspace.message.contains("Disk changed; save refused"));
+        assert!(workspace.message.contains("other.rs"));
+        assert_eq!(fs::read_to_string(&active).unwrap(), "old\n");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "outside\n");
+        assert!(!workspace.any_saving_buffers());
+        fs::write(&other, "old\n").unwrap();
+        reopen(&mut workspace);
+        let Some(Effect::SaveRename(save)) = workspace.handle(Input::Char('s')) else {
+            panic!("expected group save");
+        };
+        workspace.handle(Input::Char('x'));
+        workspace.finish_rename_save(save.write());
+        assert_eq!(fs::read_to_string(&active).unwrap(), "new\n");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "new\n");
+        assert_eq!(workspace.document.line(0), "ew");
+        assert!(workspace.document.is_dirty());
+        assert!(
+            !workspace
+                .panes
+                .documents
+                .values()
+                .next()
+                .unwrap()
+                .document
+                .is_dirty()
+        );
+        assert!(workspace.message.contains("newer edits"));
+    }
+
+    #[test]
+    fn undo_after_group_save_is_only_an_in_memory_reversal() {
+        let (_dir, mut workspace, active, other) = applied_rename();
+        let Some(Effect::SaveRename(save)) = workspace.handle(Input::Char('s')) else {
+            panic!("expected group save");
+        };
+        workspace.finish_rename_save(save.write());
+        reopen(&mut workspace);
+        assert!(
+            workspace
+                .refactor_review(10)
+                .unwrap()
+                .rows
+                .iter()
+                .all(|row| row.label.starts_with("Saved"))
+        );
+        workspace.handle(Input::Char('u'));
+        for path in [active, other] {
+            let (_, document, _) = workspace.refactor_target(&path).unwrap();
+            assert!(document.is_dirty());
+            assert_eq!(document.line(0), "old");
+            assert_eq!(fs::read_to_string(path).unwrap(), "new\n");
+        }
+    }
+
+    #[test]
+    fn visiting_and_editing_a_member_blocks_both_group_actions() {
+        let (_dir, mut workspace, active, other) = applied_rename();
+        workspace.handle(Input::Down);
+        workspace.handle(Input::Enter);
+        assert_eq!(workspace.document.path(), Some(other.as_path()));
+        workspace.handle(Input::Char('x'));
+        reopen(&mut workspace);
+        assert!(
+            workspace.refactor_review(10).unwrap().rows[1]
+                .label
+                .contains("Changed since")
+        );
+        for key in ['s', 'u'] {
+            assert!(workspace.handle(Input::Char(key)).is_none());
+            assert!(workspace.message.contains("Changed since"));
+            assert_eq!(workspace.document.line(0), "ew");
+            assert_eq!(workspace.refactor_target(&active).unwrap().1.line(0), "new");
+        }
+        assert_eq!(fs::read_to_string(active).unwrap(), "old\n");
+        assert_eq!(fs::read_to_string(other).unwrap(), "old\n");
     }
 
     #[test]

@@ -108,6 +108,38 @@ fn hidden_bookmarks_cannot_be_removed_or_reordered() {
 }
 
 #[test]
+fn visiting_a_project_scopes_only_its_file_picker() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("den_visit_a");
+    let b = dir.path().join("den_visit_b");
+    for (root, file) in [(&a, "alpha.txt"), (&b, "beta.txt")] {
+        fs::create_dir(root).unwrap();
+        git_init(root);
+        fs::write(root.join(file), file).unwrap();
+    }
+    let mut w = Workspace::open(&b.join("beta.txt")).unwrap();
+    keys(
+        &mut w,
+        &format!(":e {}\nspden_visit_b\n", a.join("alpha.txt").display()),
+    );
+    assert_eq!(w.picker().unwrap().label(0), Some("beta.txt"));
+    input(&mut w, Input::Control('c'));
+    keys(&mut w, "spden_visit_b");
+    input(&mut w, Input::Control('c'));
+    keys(&mut w, "sr");
+    assert_eq!(w.picker().unwrap().query(), "den_visit_b");
+    keys(&mut w, "\n\n:e ");
+    keys(&mut w, &format!("{}\nsf", a.join("alpha.txt").display()));
+    assert_eq!(w.picker().unwrap().label(0), Some("alpha.txt"));
+    input(&mut w, Input::Control('c'));
+    keys(
+        &mut w,
+        &format!(":project {}\nspden_visit_b\n\nsf", a.display()),
+    );
+    assert_eq!(w.picker().unwrap().label(0), Some("alpha.txt"));
+}
+
+#[test]
 fn vanished_project_keeps_picker_in_control() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("vanishing_checkout");

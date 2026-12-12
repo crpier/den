@@ -255,6 +255,8 @@ impl Workspace {
         let mut old_view = mem::take(&mut buffer.view);
         if keep_search {
             buffer.view.keep_search_query_from(&mut old_view);
+        } else {
+            buffer.accepted_search = Default::default();
         }
         buffer.view.cursor = buffer
             .document
@@ -353,10 +355,20 @@ impl Workspace {
             }
         };
         mem::swap(&mut buffer.registers, &mut self.registers);
+        if let Some(text) = buffer.oversized_copy.take() {
+            self.oversized_copy = Some(text);
+        }
         let effect = match effect {
             Some(Effect::Clipboard { copy: Some(text) }) => {
-                buffer.clipboard_request = None;
-                self.copy_to_clipboard(text)
+                use crate::workspace::ClipboardRequest;
+                let pending = buffer.clipboard_request.take();
+                let effect = self.copy_to_clipboard(text);
+                if effect.is_some()
+                    && let Some(ClipboardRequest::Yank(yank)) = pending
+                {
+                    self.clipboard_request = Some(ClipboardRequest::QuickfixYank(yank));
+                }
+                effect
             }
             Some(effect @ Effect::Search(_)) => Some(effect),
             _ => None,
@@ -365,6 +377,7 @@ impl Workspace {
             // dd rebuilt the text from the authoritative list while the old
             // editing context was temporarily borrowed out.
             mem::swap(&mut new.prompt_histories, &mut buffer.prompt_histories);
+            mem::swap(&mut new.accepted_search, &mut buffer.accepted_search);
             new.view.keep_search_query_from(&mut buffer.view);
         } else if self.panes.quickfix_view.window.is_some() {
             if !self.quickfix_focused() {

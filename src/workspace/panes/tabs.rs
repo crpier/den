@@ -6,6 +6,9 @@ use super::{
 use crate::editing::Input;
 use std::{collections::BTreeMap, mem, path::PathBuf};
 
+mod restoration;
+pub use restoration::ProjectWorkspace;
+
 const MAX_TABS: usize = 64;
 type TabId = usize;
 
@@ -44,11 +47,21 @@ impl Tabs {
     }
 }
 
-pub(super) struct CloseTab {
+#[derive(Default)]
+pub(in crate::workspace) struct CloseTab {
     target: DocumentId,
-    saving_revision: Option<u64>,
+    session: bool,
+    save_all: bool,
+    pub(super) saving_revision: Option<u64>,
     // Do not discard anything until every exclusive dirty buffer is authorized.
     discard: BTreeMap<DocumentId, u64>,
+}
+
+pub(crate) struct CloseRow {
+    pub(crate) id: DocumentId,
+    pub(crate) tabs: String,
+    pub(crate) name: String,
+    pub(crate) scratch: bool,
 }
 
 impl Workspace {
@@ -168,7 +181,33 @@ impl Workspace {
         self.activate_tab(id);
     }
 
-    pub(super) fn focus_buffer_window(&mut self, document: DocumentId) -> bool {
+    pub(super) fn buffer_memberships(&self) -> BTreeMap<DocumentId, Vec<(usize, bool)>> {
+        let tabs = &self.panes.tabs;
+        let mut membership = BTreeMap::<_, Vec<_>>::new();
+        for (index, id) in tabs.ordered_ids().enumerate() {
+            let (tree, buffers) = tabs
+                .parked
+                .get(&id)
+                .map_or((&self.panes.tree, &self.panes.recent), |tab| {
+                    (&tab.tree, &tab.recent)
+                });
+            let mut windows = Vec::new();
+            tree.ids(&mut windows);
+            let visible: Vec<_> = windows
+                .into_iter()
+                .filter_map(|pane| self.pane_document_id(pane))
+                .collect();
+            for &buffer in buffers {
+                membership
+                    .entry(buffer)
+                    .or_default()
+                    .push((index + 1, visible.contains(&buffer)));
+            }
+        }
+        membership
+    }
+
+    pub(in crate::workspace) fn focus_buffer_window(&mut self, document: DocumentId) -> bool {
         if self.active_document_id() == document {
             return true;
         }
@@ -191,6 +230,12 @@ impl Workspace {
         });
         if let Some((id, pane)) = destination {
             self.activate_tab(id);
+            if self.quickfix_focused() {
+                self.leave_quickfix_window();
+                if self.active_pane() == pane && self.is_terminal_buffer(document) {
+                    self.enter_terminal_input();
+                }
+            }
             self.focus_existing_pane(pane);
             return self.active_document_id() == document;
         }
@@ -291,49 +336,175 @@ impl Workspace {
         if force {
             self.finish_tab_close();
         } else {
-            self.continue_tab_close(BTreeMap::new());
+            self.continue_tab_close(CloseTab::default());
         }
     }
 
-    fn continue_tab_close(&mut self, discard: BTreeMap<DocumentId, u64>) {
-        // Start at the focused buffer, then others in most recently used order.
-        let target = self.panes.recent.iter().rev().copied().find(|&id| {
-            !self.panes.tabs.open_elsewhere(id)
-                && self
-                    .document_by_id(id)
-                    .is_some_and(|doc| doc.is_dirty() && discard.get(&id) != Some(&doc.revision()))
+    pub(super) fn review_session_close(&mut self) {
+        self.cancel_open();
+        self.continue_tab_close(CloseTab {
+            session: true,
+            ..Default::default()
         });
-        if let Some(target) = target {
-            self.panes.tabs.closing = Some(CloseTab {
-                target,
-                saving_revision: None,
-                discard,
-            });
+    }
+
+    fn unresolved(&self, close: &CloseTab) -> Vec<DocumentId> {
+        let mut ids = self.panes.recent.iter().rev().copied().collect::<Vec<_>>();
+        if close.session {
+            ids.extend(
+                self.open_documents()
+                    .map(|(id, _)| id)
+                    .filter(|id| !self.panes.recent.contains(id)),
+            );
+        }
+        ids.retain(|&id| {
+            (close.session || !self.panes.tabs.open_elsewhere(id))
+                && self.document_by_id(id).is_some_and(|doc| {
+                    doc.is_dirty() && close.discard.get(&id) != Some(&doc.revision())
+                })
+        });
+        ids
+    }
+
+    fn continue_tab_close(&mut self, mut close: CloseTab) {
+        if let Some(&target) = self.unresolved(&close).first() {
+            close.target = target;
+            close.saving_revision = None;
+            self.panes.tabs.closing = Some(close);
+        } else if close.session {
+            if !self.begin_pi_quit() {
+                self.should_quit = true;
+            }
         } else {
             self.finish_tab_close();
         }
     }
 
-    pub(crate) fn tab_close_prompt(&self) -> Option<(DocumentId, String, bool)> {
-        let close = self.panes.tabs.closing.as_ref()?;
-        let doc = self.document_by_id(close.target)?;
-        if let Some(label) = self.item_label(close.target) {
-            return Some((close.target, label, close.saving_revision.is_some()));
-        }
-        let label = doc
-            .path()
-            .and_then(|path| path.file_name())
-            .filter(|name| {
-                !self.open_buffers().any(|(id, other)| {
-                    id != close.target
-                        && other.path().and_then(|path| path.file_name()) == Some(*name)
+    pub(crate) fn reviewing_quit(&self) -> bool {
+        self.panes.tabs.closing.as_ref().is_some_and(|c| c.session)
+    }
+
+    pub(crate) fn close_rows(&self) -> Vec<CloseRow> {
+        let Some(close) = &self.panes.tabs.closing else {
+            return Vec::new();
+        };
+        let memberships = self.buffer_memberships();
+        self.unresolved(close)
+            .into_iter()
+            .filter_map(|id| {
+                let doc = self.document_by_id(id)?;
+                let tabs = memberships
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .map(|(tab, _)| tab.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let scratch = doc.path().is_none() && self.is_writable_document(id);
+                let name = if let Some(label) = self.item_label(id) {
+                    label
+                } else if let Some(path) = doc.path() {
+                    self.launch_directory
+                        .as_deref()
+                        .and_then(|dir| path.strip_prefix(dir).ok())
+                        .unwrap_or(path)
+                        .display()
+                        .to_string()
+                } else if scratch {
+                    let snippet: String = doc
+                        .snapshot()
+                        .byte_slice(..doc.line_end(0))
+                        .chunks()
+                        .flat_map(str::chars)
+                        .take(40)
+                        .collect();
+                    format!("Scratch #{id}: {snippet}")
+                } else {
+                    buffer_label(id, doc)
+                };
+                Some(CloseRow {
+                    id,
+                    tabs,
+                    name,
+                    scratch,
                 })
             })
-            .map_or_else(
-                || buffer_label(close.target, doc),
-                |name| name.to_string_lossy().into_owned(),
-            );
-        Some((close.target, label, close.saving_revision.is_some()))
+            .collect()
+    }
+
+    pub(crate) fn tab_close_prompt(&self) -> Option<(DocumentId, bool)> {
+        let close = self.panes.tabs.closing.as_ref()?;
+        Some((close.target, close.saving_revision.is_some()))
+    }
+
+    pub(super) fn visit_close_target(&mut self, id: DocumentId) {
+        if self.quickfix_focused() {
+            self.leave_quickfix_window();
+        }
+        if self.focus_buffer_window(id) {
+            return;
+        }
+        if !self.panes.recent.contains(&id)
+            && let Some((&tab, _)) = self
+                .panes
+                .tabs
+                .parked
+                .iter()
+                .find(|(_, layout)| layout.recent.contains(&id))
+        {
+            self.activate_tab(tab);
+        }
+        self.switch_window_buffer(id);
+    }
+
+    /// The frontend starts one write at a time; a failed write or Esc stops the chain.
+    pub fn next_close_save(&mut self) -> Option<(DocumentId, crate::document::SaveRequest)> {
+        let close = self.panes.tabs.closing.as_ref()?;
+        if !close.save_all || close.saving_revision.is_some() {
+            return None;
+        }
+        // Save all was already authorized. The previous frame hid choices
+        // while saving; it must not gate the next write or require another key.
+        let close = self.panes.tabs.closing.take()?;
+        self.save_close_target(close)
+    }
+
+    fn save_close_target(
+        &mut self,
+        mut close: CloseTab,
+    ) -> Option<(DocumentId, crate::document::SaveRequest)> {
+        let id = close.target;
+        if !self.is_writable_document(id) {
+            let retry = if close.session { ":qa" } else { ":tabclose" };
+            self.review_unsupported_close_save(id, retry);
+            return None;
+        }
+        if self.document_by_id(id)?.path().is_none() {
+            self.visit_close_target(id);
+            if self.active_document_id() == id {
+                self.ask_destination(super::SaveIntent::Close(close));
+            }
+            return None;
+        }
+        let (doc, saving, cursor) = if id == self.active_document_id() {
+            (&mut self.document, &mut self.saving, self.view.cursor)
+        } else {
+            let slot = self.panes.documents.get_mut(&id)?;
+            (&mut slot.document, &mut slot.saving, slot.position.cursor)
+        };
+        match doc.prepare_save(cursor) {
+            Ok(request) => {
+                *saving = true;
+                close.saving_revision = Some(doc.revision());
+                self.panes.tabs.closing = Some(close);
+                Some((id, request))
+            }
+            Err(error) => {
+                self.visit_close_target(id);
+                self.message = format!("Cannot save: {error}");
+                None
+            }
+        }
     }
 
     pub(super) fn tab_close_input(&mut self, input: Input) -> Option<Effect> {
@@ -350,35 +521,28 @@ impl Workspace {
             return None;
         }
         match input {
+            Input::Enter => self.visit_close_target(close.target),
+            Input::Down | Input::Up | Input::Char('j' | 'k') => {
+                let ids = self.unresolved(&close);
+                let current = ids.iter().position(|&id| id == close.target)?;
+                let step = if matches!(input, Input::Down | Input::Char('j')) {
+                    1
+                } else {
+                    ids.len() - 1
+                };
+                close.target = ids[(current + step) % ids.len()];
+                self.panes.tabs.closing = Some(close);
+            }
             Input::Char('d') => {
                 if let Some(doc) = self.document_by_id(close.target) {
                     close.discard.insert(close.target, doc.revision());
                 }
-                self.continue_tab_close(close.discard);
+                self.continue_tab_close(close);
             }
-            Input::Char('s') => {
-                let id = close.target;
-                let (doc, saving, cursor) = if id == self.active_document_id() {
-                    (&mut self.document, &mut self.saving, self.view.cursor)
-                } else {
-                    let slot = self.panes.documents.get_mut(&id)?;
-                    (&mut slot.document, &mut slot.saving, slot.position.cursor)
-                };
-                match doc.prepare_save(cursor) {
-                    Ok(request) => {
-                        *saving = true;
-                        close.saving_revision = Some(doc.revision());
-                        self.panes.tabs.closing = Some(close);
-                        return Some(Effect::SaveTabBuffer {
-                            document: id,
-                            request,
-                        });
-                    }
-                    Err(error) => {
-                        self.message = format!("Cannot save: {error}");
-                        self.panes.tabs.closing = Some(close);
-                    }
-                }
+            Input::Char('s' | 'a') => {
+                close.save_all |= input == Input::Char('a');
+                let (document, request) = self.save_close_target(close)?;
+                return Some(Effect::SaveTabBuffer { document, request });
             }
             _ => self.panes.tabs.closing = Some(close),
         }
@@ -419,7 +583,7 @@ impl Workspace {
             .document_by_id(id)
             .is_some_and(|doc| !doc.is_dirty() && Some(doc.revision()) == close.saving_revision)
         {
-            self.continue_tab_close(close.discard);
+            self.continue_tab_close(close);
         } else {
             self.message = "Written; tab kept open (newer edits remain)".into();
         }

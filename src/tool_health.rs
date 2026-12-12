@@ -1,22 +1,24 @@
 //! An opt-in PATH inventory. Do not run any of the tools being reported.
 use std::path::{Path, PathBuf};
 
-pub(crate) fn report() -> Vec<String> {
+pub(crate) fn report(tool: Option<&str>) -> Vec<String> {
     let path = std::env::var_os("PATH");
     let dirs: Vec<_> = path.iter().flat_map(std::env::split_paths).collect();
     let mut rows = vec!["External tools on PATH".into(), String::new()];
     let mut add = |name, purpose, fallback| {
-        append_tool(&mut rows, &dirs, name, purpose, fallback);
+        if tool.is_none_or(|tool| tool == name) {
+            append_tool(&mut rows, &dirs, name, purpose, fallback);
+        }
     };
     add(
         "git",
         "Git files, project bookmarks, hunks and branches",
-        "Filesystem picker and normal file editing still work",
+        "Use sF for filesystem files (requires rg) or :e PATH",
     );
     add(
         "rg",
-        "Project text search and TODO picker",
-        "File-local search still works",
+        "Filesystem, project text search and TODO pickers",
+        "Use / for file-local search or :e PATH to open a file",
     );
     add(
         "cargo",
@@ -89,7 +91,12 @@ pub(crate) fn report() -> Vec<String> {
         "Move explorer deletions to Trash",
         "Explorer browsing and renames still work",
     );
-    rows.push("OSC 5522: text copy via outer terminal (support not probed)".into());
+    add("pi", "Pi conversations", "Install pi and retry :pi");
+    if tool.is_none() {
+        rows.push("OSC 5522: text copy via outer terminal (support not probed)".into());
+    } else if rows.len() == 2 {
+        rows.push("Unknown tool. Use :health to list supported tools.".into());
+    }
     rows.push(String::new());
     rows.push(
         "Checks executable paths only, not versions, dictionaries, or service readiness.".into(),
@@ -133,6 +140,15 @@ fn is_executable_file(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn targeted_health_reports_only_the_requested_tool_and_its_fallback() {
+        let rows = report(Some("rg"));
+        assert_eq!(rows[2].split_whitespace().nth(1), Some("rg"));
+        assert!(rows[4].contains("Use /"));
+        assert!(!rows.iter().any(|row| row.contains("rustfmt")));
+        assert!(report(Some("unknown"))[2].contains("Unknown tool"));
+    }
 
     #[test]
     fn skips_directories_and_non_executable_entries_and_respects_path_order() {

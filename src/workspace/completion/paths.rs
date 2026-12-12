@@ -48,7 +48,13 @@ pub(super) fn prefix(document: &Document, cursor: usize) -> Option<(usize, PathB
         .then(|| (segment, parent.join(&path[..last]), path[last..].into()))
 }
 
+pub(super) enum Context {
+    Quoted,
+    Command { directories_only: bool },
+}
+
 pub struct PathCompletionRequest {
+    pub(super) context: Context,
     pub(super) id: u64,
     pub(super) directory: PathBuf,
     pub(super) start: usize,
@@ -56,6 +62,22 @@ pub struct PathCompletionRequest {
 }
 
 impl PathCompletionRequest {
+    pub(in crate::workspace) fn command(
+        id: u64,
+        directory: PathBuf,
+        start: usize,
+        query: String,
+        directories_only: bool,
+    ) -> Self {
+        Self {
+            context: Context::Command { directories_only },
+            id,
+            directory,
+            start,
+            query,
+        }
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -77,7 +99,8 @@ impl PathCompletionRequest {
                 if !label.starts_with(&self.query)
                     || (label.starts_with('.') && !self.query.starts_with('.'))
                     || label.len() > 255
-                    || label.contains(['"', '\\'])
+                    || matches!(self.context, Context::Quoted) && label.contains(['"', '\\'])
+                    || matches!(self.context, Context::Command { .. }) && label.trim() != label
                     || label.chars().any(char::is_control)
                 {
                     continue;
@@ -88,7 +111,14 @@ impl PathCompletionRequest {
                 let kind = if ty.is_dir() {
                     label.push('/');
                     Kind::Folder
-                } else if ty.is_file() {
+                } else if ty.is_file()
+                    && !matches!(
+                        self.context,
+                        Context::Command {
+                            directories_only: true
+                        }
+                    )
+                {
                     Kind::File
                 } else {
                     continue;
@@ -141,6 +171,7 @@ mod tests {
         let (start, directory, query) = prefix(&doc, cursor).unwrap();
         assert_eq!(start, cursor);
         let response = PathCompletionRequest {
+            context: Context::Quoted,
             id: 1,
             directory,
             start,

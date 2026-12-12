@@ -1,0 +1,605 @@
+use std::{fs, path::Path, process::Command};
+
+use super::*;
+use crate::workspace::Input;
+
+fn fixture(text: &str) -> (tempfile::TempDir, PathBuf, Workspace) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.txt");
+    fs::write(&path, text).unwrap();
+    let path = path.canonicalize().unwrap();
+    let workspace = Workspace::open(&path).unwrap();
+    (directory, path, workspace)
+}
+
+fn keys(workspace: &mut Workspace, sequence: &str) {
+    for key in sequence.chars() {
+        workspace.handle(Input::Char(key));
+    }
+}
+
+fn dwell(workspace: &mut Workspace, now: Instant) {
+    assert_eq!(
+        workspace.tick_coverage(now),
+        CoverageTick::Wait(now + DWELL)
+    );
+    assert_eq!(workspace.tick_coverage(now + DWELL), CoverageTick::Changed);
+}
+
+async fn scan(workspace: &mut Workspace, now: Instant) {
+    let request = workspace.next_coverage_scan(now).0.expect("scan scheduled");
+    workspace.finish_coverage_scan(request.run().await, now);
+}
+
+#[test]
+fn requires_movement_and_counts_only_the_deliberate_destination() {
+    let (_directory, _, mut workspace) = fixture(&"line text\n".repeat(80));
+    let now = Instant::now();
+    workspace.layout_panes(80, 14);
+    assert!(workspace.coverage_file(workspace.active_pane()).is_none());
+    workspace.coverage_command(CoverageCommand::File);
+    assert_eq!(workspace.tick_coverage(now), CoverageTick::Idle);
+    assert_eq!(workspace.tick_coverage(now + DWELL), CoverageTick::Idle);
+
+    keys(&mut workspace, "G");
+    workspace.layout_panes(80, 14);
+    dwell(&mut workspace, now + 2 * DWELL);
+    let file = workspace.coverage_file(workspace.active_pane()).unwrap();
+    assert_eq!(file.counts(), (5, 81));
+    assert!(file.seen(80));
+    assert!(!file.seen(40));
+    assert!(!file.seen(0));
+}
+
+#[test]
+fn suspended_set_preserves_untouched_lines_not_inserted_copies() {
+    let (_directory, _, mut workspace) = fixture("same\nsame\nthird\nfourth\nfifth\n");
+    workspace.coverage_command(CoverageCommand::File);
+    workspace.coverage_command(CoverageCommand::Mark(true));
+    workspace.coverage_command(CoverageCommand::File);
+    workspace.handle(Input::Char('i'));
+    workspace.handle(Input::Paste("same\n".into()));
+    workspace.handle(Input::Escape);
+    keys(&mut workspace, "3Gx");
+    workspace.coverage_command(CoverageCommand::Previous);
+    let file = workspace.coverage_file(workspace.active_pane()).unwrap();
+    assert_eq!(file.counts(), (5, 7));
+    assert!(!file.seen(0)); // inserted copy
+    assert!(file.seen(1)); // original
+    assert!(!file.seen(2)); // edited
+    assert!((3..7).all(|line| file.seen(line)));
+    workspace.coverage_command(CoverageCommand::Previous);
+    assert_eq!(workspace.coverage_status().unwrap(), "Seen 0/7 lines");
+}
+
+#[test]
+fn unloaded_and_persisted_files_keep_visits_only_on_a_digest_match() {
+    let (_directory, path, mut workspace) = fixture("first\nsecond\nthird");
+    workspace.coverage_command(CoverageCommand::File);
+    workspace.coverage_command(CoverageCommand::Mark(true));
+    assert_eq!(workspace.message, "Exploration complete: 100% visited");
+    let id = workspace.active_coverage().unwrap().id;
+    let doc_id = workspace.active_document_id();
+    let doc = Document::open(&path).unwrap();
+    workspace.park_coverage(doc_id, &doc);
+    assert_eq!(workspace.active_coverage().unwrap().totals(), (3, 3, 1, 1));
+    let mut state = CoverageState::default();
+    workspace.take_coverage_changes().apply(&mut state);
+    let bytes = serde_json::to_vec(&state).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("second"));
+
+    let mut restored = Workspace::open(&path).unwrap();
+    restored.restore_coverage_state(serde_json::from_slice(&bytes).unwrap());
+    assert!(restored.active_coverage().is_none());
+    restored.resume_coverage(id);
+    assert_eq!(restored.active_coverage().unwrap().totals(), (3, 3, 1, 1));
+
+    fs::write(&path, "first\nchanged\nthird").unwrap();
+    let mut changed = Workspace::open(&path).unwrap();
+    changed.restore_coverage_state(serde_json::from_slice(&bytes).unwrap());
+    changed.resume_coverage(id);
+    assert_eq!(changed.active_coverage().unwrap().totals(), (0, 3, 0, 1));
+}
+
+#[test]
+fn prompt_focus_and_manual_unvisit_fence_an_armed_timer() {
+    let (_directory, _, mut workspace) = fixture(&"short\n".repeat(80));
+    workspace.coverage_command(CoverageCommand::File);
+    workspace.layout_panes(80, 3);
+    let now = Instant::now();
+    keys(&mut workspace, "j");
+    assert_eq!(
+        workspace.tick_coverage(now),
+        CoverageTick::Wait(now + DWELL)
+    );
+    keys(&mut workspace, ":");
+    assert_eq!(workspace.tick_coverage(now + DWELL), CoverageTick::Idle);
+    workspace.handle(Input::Control('c'));
+    assert_eq!(workspace.tick_coverage(now + 2 * DWELL), CoverageTick::Idle);
+    keys(&mut workspace, "k");
+    assert!(matches!(
+        workspace.tick_coverage(now + 2 * DWELL),
+        CoverageTick::Wait(_)
+    ));
+    workspace.coverage_command(CoverageCommand::Mark(false));
+    assert_eq!(workspace.tick_coverage(now + 3 * DWELL), CoverageTick::Idle);
+    keys(&mut workspace, "j");
+    dwell(&mut workspace, now + 3 * DWELL);
+    let file = workspace.coverage_file(workspace.active_pane()).unwrap();
+    assert!(file.seen(1));
+    assert!(!file.seen(3));
+}
+
+#[tokio::test]
+async fn project_refresh_excludes_directories_and_rejects_a_stale_reply() {
+    let (_directory, path, mut workspace) = fixture("first\nsecond\nthird");
+    let root = path.parent().unwrap();
+    let excluded = root.join("generated");
+    fs::create_dir(&excluded).unwrap();
+    fs::write(excluded.join("out.txt"), "out").unwrap();
+    let now = Instant::now();
+    workspace.start_coverage(root.into(), Scope::Project, Vec::new());
+    let stale = workspace.next_coverage_scan(now).0.unwrap();
+    workspace.exclude_coverage(excluded.clone());
+    workspace.finish_coverage_scan(stale.run().await, now);
+    assert!(workspace.active_coverage().unwrap().files.is_empty());
+    scan(&mut workspace, now).await;
+    assert_eq!(workspace.active_coverage().unwrap().totals(), (0, 3, 0, 1));
+    workspace.coverage_command(CoverageCommand::Mark(true));
+    assert_eq!(workspace.take_feedback(), COMPLETE_FEEDBACK);
+    assert!(!workspace.coverage_feedback_stale(COMPLETE_FEEDBACK));
+    let new = root.join("new.txt");
+    fs::write(&new, "new addition").unwrap();
+    scan(&mut workspace, now + Duration::from_secs(4)).await;
+    assert_eq!(workspace.active_coverage().unwrap().totals(), (3, 4, 1, 2));
+    assert!(workspace.coverage_feedback_stale(COMPLETE_FEEDBACK));
+    assert!(!workspace.coverage_feedback_stale("Written"));
+    assert!(workspace.message.is_empty());
+    assert_eq!(workspace.coverage_target(false), Some((new, 0)));
+    assert_eq!(workspace.document.path(), Some(path.as_path()));
+    assert_eq!(workspace.cursor_line(), 0);
+}
+
+#[test]
+fn visual_marks_and_navigation_use_unseen_regions_not_each_line() {
+    let (_directory, path, mut workspace) = fixture("a\nb\nc\nd\ne\nf\ng\nh\ni\n");
+    workspace.coverage_command(CoverageCommand::File);
+    keys(&mut workspace, "3GVjj");
+    workspace.coverage_command(CoverageCommand::Mark(true));
+    assert_eq!(workspace.active_coverage().unwrap().totals(), (3, 10, 1, 1));
+    assert_eq!(workspace.coverage_target(false), Some((path.clone(), 5)));
+    assert_eq!(workspace.coverage_target(true), Some((path.clone(), 0)));
+    keys(&mut workspace, "G");
+    assert_eq!(workspace.coverage_target(false), Some((path, 0)));
+    workspace.coverage_command(CoverageCommand::Pause);
+    assert!(workspace.coverage_target(false).is_none());
+    workspace.coverage_command(CoverageCommand::Pause);
+    assert_eq!(workspace.active_coverage().unwrap().totals(), (3, 10, 1, 1));
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn commit_all(root: &Path) {
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Den",
+            "-c",
+            "user.email=den@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn rejected_compare_reactivates_the_previous_review_without_reopening_it() {
+    let (_directory, path, _) = fixture("base\n");
+    let root = path.parent().unwrap();
+    git(root, &["init", "-qb", "main"]);
+    commit_all(root);
+    git(root, &["switch", "-qc", "feature"]);
+    fs::write(&path, "feature\n").unwrap();
+    commit_all(root);
+    let mut workspace = Workspace::open(&path).unwrap();
+    workspace.layout_panes(100, 25);
+    let now = Instant::now();
+    workspace.start_coverage(
+        root.into(),
+        Scope::Diff(ReviewSpec::Compare("main...HEAD".into())),
+        Vec::new(),
+    );
+    scan(&mut workspace, now).await;
+    let Some(Effect::GitDiff(open)) = workspace.next_coverage_open() else {
+        panic!("expected a comparison open");
+    };
+    workspace.finish_coverage_diff_jump(open.run().await);
+    keys(&mut workspace, "j");
+    workspace.coverage_command(CoverageCommand::Mark(true));
+    let original = workspace.active_coverage().unwrap().id;
+    let at = workspace.coverage_location();
+    assert_eq!(workspace.active_coverage().unwrap().totals(), (2, 2, 1, 1));
+
+    keys(&mut workspace, " xxsingle");
+    workspace.handle(Input::Enter);
+    keys(&mut workspace, "no-such-ref");
+    workspace.handle(Input::Enter);
+    let rejected = workspace.active_coverage().unwrap().id;
+    assert_ne!(original, rejected);
+    scan(&mut workspace, now).await;
+    assert_eq!(workspace.active_coverage().unwrap().id, original);
+    assert_eq!(workspace.active_coverage().unwrap().totals(), (2, 2, 1, 1));
+    assert!(workspace.coverage_location() == at);
+    assert!(workspace.next_coverage_open().is_none());
+    assert!(workspace.message.starts_with("Cannot start exploration:"));
+    assert!(workspace.message.contains("no-such-ref"));
+    assert!(workspace.next_coverage_scan(now).0.is_none());
+    scan(&mut workspace, now + Duration::from_secs(4)).await;
+    assert_eq!(workspace.explorations.sets.len(), 1);
+
+    let mut state = CoverageState::default();
+    workspace.take_coverage_changes().apply(&mut state);
+    let mut restarted = Workspace::open(&path).unwrap();
+    restarted.restore_coverage_state(state);
+    assert!(restarted.active_coverage().is_none());
+    assert_eq!(
+        restarted
+            .coverage_sets()
+            .map(|set| set.id)
+            .collect::<Vec<_>>(),
+        [original]
+    );
+}
+
+#[tokio::test]
+async fn rejected_first_scan_cannot_replace_a_newer_activation_or_persist() {
+    let (_directory, path, mut workspace) = fixture("base\n");
+    let root = path.parent().unwrap();
+    git(root, &["init", "-q"]);
+    commit_all(root);
+    let invalid = Scope::Diff(ReviewSpec::Compare("no-such-ref..HEAD".into()));
+    let now = Instant::now();
+    workspace.coverage_command(CoverageCommand::File);
+    let first = workspace.active_coverage().unwrap().id;
+    workspace.start_coverage(root.into(), invalid.clone(), Vec::new());
+    let rejected = workspace.active_coverage().unwrap().id;
+    let scan = workspace.next_coverage_scan(now).0.unwrap();
+    workspace.coverage_command(CoverageCommand::File);
+    let later = workspace.active_coverage().unwrap().id;
+    let feedback = workspace.message.clone();
+    workspace.finish_coverage_scan(scan.run().await, now);
+    assert_eq!(workspace.active_coverage().unwrap().id, later);
+    assert_eq!(workspace.message, feedback);
+    assert_eq!(workspace.explorations.previous, Some(first));
+    assert!(!workspace.explorations.sets.contains_key(&rejected));
+
+    // Quitting before another unverified start returns must not save it either.
+    workspace.start_coverage(root.into(), invalid, Vec::new());
+    let mut state = CoverageState::default();
+    workspace.take_coverage_changes().apply(&mut state);
+    let mut restarted = Workspace::open(&path).unwrap();
+    restarted.restore_coverage_state(state);
+    let ids: BTreeSet<_> = restarted.coverage_sets().map(|set| set.id).collect();
+    assert_eq!(ids, BTreeSet::from([first, later]));
+}
+
+#[test]
+fn a_visual_mark_exits_selection_but_only_a_later_move_starts_dwell() {
+    let (_directory, _, mut workspace) = fixture(&"line text\n".repeat(80));
+    workspace.layout_panes(80, 14);
+    workspace.coverage_command(CoverageCommand::File);
+    workspace.coverage_command(CoverageCommand::Mark(true));
+    let now = Instant::now();
+    keys(&mut workspace, "22GVjj$ xu");
+    assert_eq!(workspace.modal.mode(), Mode::Normal);
+    assert!(workspace.view.selection.is_none());
+    assert_eq!(workspace.active_coverage().unwrap().totals().0, 78);
+    workspace.layout_panes(80, 14);
+    assert_eq!(workspace.tick_coverage(now), CoverageTick::Idle);
+    assert_eq!(workspace.tick_coverage(now + DWELL), CoverageTick::Idle);
+    keys(&mut workspace, "22gg");
+    workspace.layout_panes(80, 14);
+    dwell(&mut workspace, now + 2 * DWELL);
+    assert_eq!(workspace.active_coverage().unwrap().totals().0, 81);
+}
+
+#[tokio::test]
+async fn staging_and_unstaging_save_a_paused_destination_when_no_peer_exists() {
+    for (from, to) in [
+        (ReviewSpec::Unstaged, ReviewSpec::Staged),
+        (ReviewSpec::Staged, ReviewSpec::Unstaged),
+    ] {
+        let (_directory, path, _) = fixture("base\n");
+        let root = path.parent().unwrap();
+        let excluded = root.join("generated");
+        fs::create_dir(&excluded).unwrap();
+        fs::write(excluded.join("out.txt"), "not reviewed before\n").unwrap();
+        git(root, &["init", "-q"]);
+        commit_all(root);
+        fs::write(&path, "after\n").unwrap();
+        fs::write(excluded.join("out.txt"), "not reviewed after\n").unwrap();
+        if from == ReviewSpec::Staged {
+            git(root, &["add", "."]);
+        }
+        let now = Instant::now();
+        let mut workspace = Workspace::new(Document::from_text(""));
+        workspace.start_coverage(root.into(), Scope::Diff(from.clone()), Vec::new());
+        workspace.exclude_coverage(excluded.clone());
+        scan(&mut workspace, now).await;
+        let origin = workspace.active_coverage().unwrap().id;
+        let file = workspace
+            .explorations
+            .active_mut()
+            .unwrap()
+            .files
+            .get_mut(&path)
+            .unwrap();
+        assert_eq!(file.counts(), (0, 2));
+        assert!(file.set_seen(0..2, true));
+        assert_eq!(workspace.coverage_sets().count(), 1);
+        if from == ReviewSpec::Staged {
+            git(root, &["reset", "-q", "HEAD", "--", "."]);
+        } else {
+            git(root, &["add", "."]);
+        }
+        scan(&mut workspace, now + Duration::from_secs(4)).await;
+        assert_eq!(workspace.active_coverage().unwrap().id, origin);
+        assert_eq!(workspace.active_coverage().unwrap().totals(), (0, 0, 0, 0));
+        let scope = Scope::Diff(to);
+        let destination = workspace
+            .coverage_sets()
+            .find(|set| set.scope == scope)
+            .unwrap();
+        let saved = destination.id;
+        assert_eq!(destination.files[&path].counts(), (2, 2));
+        assert_eq!(
+            destination.files[&excluded.join("out.txt")].counts(),
+            (0, 2)
+        );
+        assert_eq!(destination.totals(), (2, 4, 1, 2));
+        assert!(!destination.requested);
+        scan(&mut workspace, now + Duration::from_secs(8)).await;
+        assert_eq!(workspace.coverage_sets().count(), 2);
+
+        let mut state = CoverageState::default();
+        workspace.take_coverage_changes().apply(&mut state);
+        assert!(state.valid());
+        let mut restarted = Workspace::new(Document::from_text(""));
+        restarted.restore_coverage_state(state);
+        assert!(restarted.active_coverage().is_none());
+        restarted.resume_coverage(saved);
+        scan(&mut restarted, now).await;
+        assert_eq!(restarted.active_coverage().unwrap().totals(), (2, 4, 1, 2));
+        restarted.start_coverage(root.into(), scope, Vec::new());
+        scan(&mut restarted, now).await;
+        assert_eq!(restarted.active_coverage().unwrap().totals(), (0, 4, 0, 2));
+        assert_eq!(restarted.explorations.sets[&saved].totals(), (2, 4, 1, 2));
+    }
+}
+
+#[tokio::test]
+async fn a_transfer_does_not_add_a_duplicate_or_exceed_the_set_limit() {
+    for at_limit in [false, true] {
+        let (_directory, path, _) = fixture("base\n");
+        let mut workspace = Workspace::new(Document::from_text(""));
+        let root = path.parent().unwrap();
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        git(root, &["init", "-q"]);
+        commit_all(root);
+        fs::write(&path, "after\n").unwrap();
+        if at_limit {
+            for _ in 1..MAX_SETS {
+                workspace.start_coverage(root.into(), Scope::Files, vec![path.clone()]);
+            }
+        }
+        let now = Instant::now();
+        workspace.start_coverage(root.into(), Scope::Diff(ReviewSpec::Unstaged), Vec::new());
+        scan(&mut workspace, now).await;
+        let origin = workspace.active_coverage().unwrap().id;
+        assert!(
+            workspace
+                .explorations
+                .active_mut()
+                .unwrap()
+                .files
+                .get_mut(&path)
+                .unwrap()
+                .set_seen(0..2, true)
+        );
+        git(root, &["add", "."]);
+        let later = now + Duration::from_secs(4);
+        let refresh = workspace.next_coverage_scan(later).0.unwrap();
+        let destination = Scope::Diff(ReviewSpec::Staged);
+        if !at_limit {
+            // A user-requested New wasn't in this refresh ticket, and its
+            // start directory hasn't been resolved to the checkout root yet.
+            workspace.start_coverage(nested, destination.clone(), Vec::new());
+        }
+        workspace.finish_coverage_scan(refresh.run().await, later);
+        assert_eq!(workspace.explorations.sets[&origin].totals(), (0, 0, 0, 0));
+        if at_limit {
+            assert_eq!(workspace.coverage_sets().count(), MAX_SETS);
+            assert!(
+                !workspace
+                    .coverage_sets()
+                    .any(|set| set.scope == destination)
+            );
+        } else {
+            scan(&mut workspace, later).await;
+            assert_eq!(workspace.coverage_sets().count(), 2);
+            assert_eq!(workspace.active_coverage().unwrap().scope, destination);
+            assert_eq!(workspace.active_coverage().unwrap().totals(), (0, 2, 0, 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn staging_and_unstaging_move_identified_visits_between_existing_sets() {
+    let (_directory, path, _) = fixture("base\n");
+    let root = path.parent().unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "source.txt"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Den",
+            "-c",
+            "user.email=den@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    fs::write(&path, "after\n").unwrap();
+    let mut workspace = Workspace::new(Document::from_text(""));
+    let now = Instant::now();
+    workspace.start_coverage(root.into(), Scope::Diff(ReviewSpec::Staged), Vec::new());
+    scan(&mut workspace, now).await;
+    let staged = workspace.active_coverage().unwrap().id;
+    workspace.start_coverage(root.into(), Scope::Diff(ReviewSpec::Unstaged), Vec::new());
+    scan(&mut workspace, now).await;
+    let unstaged = workspace.active_coverage().unwrap().id;
+    let file = workspace
+        .explorations
+        .active_mut()
+        .unwrap()
+        .files
+        .get_mut(&path)
+        .unwrap();
+    assert_eq!(file.counts(), (0, 2));
+    file.set_seen(1..2, true);
+
+    git(root, &["add", "source.txt"]);
+    scan(&mut workspace, now + Duration::from_secs(4)).await;
+    assert_eq!(workspace.active_coverage().unwrap().id, unstaged);
+    assert_eq!(workspace.active_coverage().unwrap().totals(), (0, 0, 0, 0));
+    let file = &workspace.explorations.sets[&staged].files[&path];
+    assert!(!file.seen(0));
+    assert!(file.seen(1));
+
+    git(root, &["reset", "-q", "HEAD", "--", "source.txt"]);
+    scan(&mut workspace, now + Duration::from_secs(8)).await;
+    let file = &workspace.active_coverage().unwrap().files[&path];
+    assert_eq!(file.counts(), (1, 2));
+    assert!(file.seen(1));
+    workspace.start_coverage(root.into(), Scope::Diff(ReviewSpec::Unstaged), Vec::new());
+    scan(&mut workspace, now + Duration::from_secs(8)).await;
+    assert_eq!(workspace.active_coverage().unwrap().totals(), (0, 2, 0, 1));
+}
+
+#[tokio::test]
+async fn a_diff_launch_is_idle_and_unseen_jumps_dwell_only_at_the_final_hunk() {
+    let original = (0..32)
+        .map(|row| format!("line {row}\n"))
+        .collect::<String>();
+    let (_directory, path, _) = fixture(&original);
+    let root = path.parent().unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "source.txt"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Den",
+            "-c",
+            "user.email=den@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    fs::write(
+        &path,
+        original
+            .replace("line 3\n", "first change\n")
+            .replace("line 24\n", "second change\n"),
+    )
+    .unwrap();
+    git(root, &["add", "source.txt"]);
+    let mut workspace = Workspace::new(Document::from_text(""));
+    workspace.layout_panes(100, 25);
+    let now = Instant::now();
+    workspace.start_coverage(root.into(), Scope::Diff(ReviewSpec::Staged), Vec::new());
+    scan(&mut workspace, now).await;
+    let Some(Effect::GitDiff(open)) = workspace.next_coverage_open() else {
+        panic!("expected a diff open")
+    };
+    workspace.finish_coverage_diff_jump(open.run().await);
+    workspace.layout_panes(100, 25);
+    assert_eq!(workspace.tick_coverage(now), CoverageTick::Idle);
+    assert_eq!(workspace.active_coverage().unwrap().totals(), (0, 4, 0, 1));
+    let mut visited_hunks = Vec::new();
+    for _ in 0..2 {
+        workspace.handle(Input::Char(']'));
+        let Some(Effect::GitDiff(jump)) = workspace.handle(Input::Char('u')) else {
+            panic!("expected an unseen hunk")
+        };
+        workspace.finish_coverage_diff_jump(jump.run().await);
+        workspace.layout_panes(100, 25);
+        visited_hunks.push(workspace.diff_viewer(workspace.active_pane()).unwrap().hunk);
+    }
+    assert_eq!(visited_hunks, [0, 1]);
+    dwell(&mut workspace, now);
+    let file = &workspace.active_coverage().unwrap().files[&path];
+    assert!(!file.seen(0) && !file.seen(1));
+    assert!(file.seen(2) || file.seen(3));
+}
+
+#[tokio::test]
+async fn a_commit_reference_is_pinned_before_persistence_or_viewer_launch() {
+    let (_directory, path, _) = fixture("one\n");
+    let root = path.parent().unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "source.txt"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Den",
+            "-c",
+            "user.email=den@example.invalid",
+            "commit",
+            "-qm",
+            "one",
+        ],
+    );
+    let mut workspace = Workspace::new(Document::from_text(""));
+    let now = Instant::now();
+    workspace.start_coverage(
+        root.into(),
+        Scope::Diff(ReviewSpec::Commit("HEAD".into())),
+        Vec::new(),
+    );
+    assert!(workspace.next_coverage_open().is_none());
+    scan(&mut workspace, now).await;
+    let Scope::Diff(ReviewSpec::Commit(oid)) = &workspace.active_coverage().unwrap().scope else {
+        panic!("expected a commit review");
+    };
+    assert!(matches!(oid.len(), 40 | 64));
+    assert!(matches!(
+        workspace.next_coverage_open(),
+        Some(Effect::GitDiff(_))
+    ));
+    assert_eq!(
+        workspace.next_coverage_scan(now + Duration::from_secs(5)).1,
+        None
+    );
+}

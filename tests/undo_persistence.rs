@@ -125,6 +125,78 @@ fn failed_history_write_warns_without_invalidating_document_save() {
 }
 
 #[test]
+fn history_preview_is_read_only_even_when_canceled_across_a_fork() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = Document::open(&dir.path().join("note")).unwrap();
+    replace(&mut doc, "saved");
+    save(&mut doc);
+    doc.undo().unwrap();
+    let mut w = Workspace::new(doc);
+    for c in "iother".chars() {
+        w.handle(Input::Char(c));
+    }
+    w.handle(Input::Escape);
+    w.handle(Input::Left);
+    let cursor = w.view.cursor;
+    let revision = w.document.revision();
+    for c in ":history".chars() {
+        w.handle(Input::Char(c));
+    }
+    w.handle(Input::Enter);
+    let mut terminal = Terminal::new(TestBackend::new(54, 10)).unwrap();
+    for (key, expected) in [
+        (Input::Up, "+ saved"),
+        (Input::Home, "- other"),
+        (Input::End, "+ other"),
+    ] {
+        w.handle(key);
+        let frame = terminal
+            .draw(|frame| terminal_ui::render(frame, &mut w))
+            .unwrap();
+        let screen = frame
+            .buffer
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(screen.contains("1  from 0 saved"), "{screen}");
+        assert!(screen.contains(expected), "{screen}");
+    }
+    w.handle(Input::Up);
+    w.handle(Input::Escape);
+    assert_eq!(w.history_selection, None);
+    assert_eq!(text(&w.document), "other");
+    assert_eq!(w.view.cursor, cursor);
+    assert_eq!(w.document.revision(), revision);
+    assert_eq!(
+        w.document.history_entry(0).unwrap().preferred_child,
+        Some(2)
+    );
+    assert!(w.document.is_dirty());
+}
+
+#[test]
+fn history_preview_finds_the_difference_after_a_long_shared_prefix() {
+    let mut w = Workspace::new(Document::from_text(""));
+    let prefix = "α".repeat(500);
+    replace(&mut w.document, &format!("{prefix}before"));
+    replace(&mut w.document, &format!("{prefix}after"));
+    w.history_selection = Some(1);
+    let mut terminal = Terminal::new(TestBackend::new(54, 10)).unwrap();
+    let frame = terminal
+        .draw(|frame| terminal_ui::render(frame, &mut w))
+        .unwrap();
+    let screen = frame
+        .buffer
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    assert!(screen.contains("before"), "{screen}");
+    assert!(screen.contains("after"), "{screen}");
+}
+
+#[test]
 fn history_explorer_shows_lineage_and_can_visit_a_sibling() {
     let mut w = Workspace::new(Document::from_text("original"));
     replace(&mut w.document, "branch-one");
@@ -148,6 +220,10 @@ fn history_explorer_shows_lineage_and_can_visit_a_sibling() {
         .collect::<String>();
     assert!(rendered.contains("1  from 0"));
     assert!(rendered.contains("HISTORY"));
+    assert!(rendered.contains("- branch-two"), "{rendered}");
+    assert!(rendered.contains("+ branch-one"), "{rendered}");
+    assert_eq!(text(&w.document), "branch-two");
+    assert_eq!(w.document.current_history_id(), 2);
     w.handle(Input::Enter);
     assert_eq!(w.history_selection, None);
     assert_eq!(text(&w.document), "branch-one");

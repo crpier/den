@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-use super::Position;
+use super::{Position, agent_draft::Destination};
 
 const TRACKED_PROMPT_LIMIT: usize = 8;
 
@@ -169,6 +169,11 @@ impl Workspace {
         self.prepare_active_viewport();
     }
 
+    pub(super) fn has_unsent_nest_drafts(&mut self) -> bool {
+        self.park_nest_draft();
+        !self.nest.drafts.is_empty()
+    }
+
     pub(super) fn park_nest_draft(&mut self) {
         if let Some(text) = self
             .nest_draft_id()
@@ -214,21 +219,21 @@ impl Workspace {
             return None;
         }
         match input {
-            Input::Control(key @ ('s' | 'g')) if self.nest.transcript => {
+            Input::Control(key @ ('y' | '\r' | 'g')) if self.nest.transcript => {
                 self.cancel_search();
                 self.modal.cancel_pending();
                 if self.modal.mode() != Mode::Normal {
                     self.execute(Command::LeaveInsert);
                 }
                 let text = self.document.snapshot().to_string();
-                let mode = if *key == 's' {
+                let mode = if *key != 'g' {
                     PromptMode::FollowUp
                 } else {
                     PromptMode::Steer
                 };
                 Some(self.send_nest_prompt(text, mode))
             }
-            Input::Control('s' | 'g') => {
+            Input::Control('y' | '\r' | 'g') => {
                 self.message = "Attach a Nest conversation before sending".into();
                 Some(None)
             }
@@ -435,28 +440,23 @@ impl Workspace {
                     .into();
             return None;
         }
-        let selection = self.view.selection?;
-        if selection.kind == crate::editing::selection::SelectionKind::Blockwise {
-            self.message = "Use a characterwise or linewise selection for a Nest annotation".into();
-            return None;
-        }
-        let range = selection.range(&self.document, self.view.cursor);
-        if range.is_empty() || range.len() >= crate::workspace::nest::MAX_DRAFT_BYTES {
-            self.message = "Select nonempty text that fits the Nest draft".into();
-            return None;
-        }
-        let line = self.document.line_of(range.start) + 1;
-        let text = self.document.slice(range);
-        let source = if self.document.is_nest() {
-            format!("Nest branch #{id} · rendered transcript line {line}")
-        } else if let Some(path) = self.document.path() {
-            format!("{}:{line}", path.display())
+        self.park_nest_draft();
+        let used = if fork {
+            0
         } else {
-            format!("Selected text · line {line}")
+            self.nest.drafts.get(&id).map_or(0, String::len)
         };
-        let quote = annotation(&source, &text);
-        if quote.len() > crate::workspace::nest::MAX_DRAFT_BYTES {
-            self.message = "Annotation exceeds the Nest draft limit".into();
+        self.quote_selection(Destination::Nest { id, fork }, used)
+    }
+
+    pub(super) fn apply_nest_annotation(
+        &mut self,
+        id: u64,
+        fork: bool,
+        quote: String,
+    ) -> Option<Effect> {
+        if self.nest.attached != Some(id) || !self.nest.transcript {
+            self.message = "Nest conversation changed; annotation canceled".into();
             return None;
         }
         if fork {
@@ -1042,21 +1042,6 @@ impl Workspace {
     }
 }
 
-fn annotation(source: &str, text: &str) -> String {
-    let source: String = source
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect();
-    let longest = text
-        .split(|ch: char| ch != '~')
-        .map(str::len)
-        .max()
-        .unwrap_or_default();
-    let fence = "~".repeat(longest.saturating_add(1).max(3));
-    let newline = if text.ends_with('\n') { "" } else { "\n" };
-    format!("Annotation from {source}:\n\n{fence}\n{text}{newline}{fence}\n\n")
-}
-
 fn request_id(serial: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1093,6 +1078,21 @@ mod tests {
             }),
         });
         w
+    }
+
+    #[test]
+    fn oversized_nest_quote_uses_remaining_room_without_queueing() {
+        let mut w = attached();
+        w.replace_nest_draft(&"x".repeat(8100));
+        for key in "ggVG na".chars() {
+            assert!(w.handle(Input::Char(key)).is_none());
+        }
+        assert!(w.agent_choice.is_some());
+        assert!(w.handle(Input::Char('e')).is_none());
+        assert!(w.nest.pending.is_none());
+        let draft = &w.nest.drafts[&7];
+        assert!(draft.contains("(excerpt)"));
+        assert!(draft.len() <= crate::workspace::nest::MAX_DRAFT_BYTES);
     }
 
     #[test]
@@ -1139,7 +1139,7 @@ mod tests {
         });
         assert_eq!(w.nest.attached, Some(7));
         w.handle(Input::Enter);
-        let Some(Effect::Nest(send)) = w.handle(Input::Control('s')) else {
+        let Some(Effect::Nest(send)) = w.handle(Input::Control('y')) else {
             panic!("expected send");
         };
         assert!(
@@ -1216,7 +1216,10 @@ mod tests {
         w.handle(Input::Enter);
         assert_eq!(w.pane_count(), 2);
         assert_eq!(w.document.snapshot().to_string(), "first\nsecond\nthird");
-        let Some(Effect::Nest(request)) = w.handle(Input::Control('s')) else {
+        assert!(w.handle(Input::Control('s')).is_none());
+        assert_eq!(w.nest.drafts[&7], "first\nsecond\nthird");
+        assert_eq!(w.modal.mode(), Mode::Insert);
+        let Some(Effect::Nest(request)) = w.handle(Input::Control('y')) else {
             panic!("expected a send")
         };
         assert!(

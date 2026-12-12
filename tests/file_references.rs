@@ -73,13 +73,57 @@ fn gf_resumes_gf_with_line_overrides_and_both_preserve_unsaved_source() {
     w.handle(Input::Control('o'));
     visit(&mut w, "gF");
     path_is(&w, &target);
-    assert_eq!((w.cursor_line(), w.cursor_column()), (1, 0));
+    assert_eq!((w.cursor_line(), w.cursor_column()), (1, 6));
     assert_eq!(w.active_pane(), pane);
     assert_eq!(w.pane_count(), 1);
     assert_eq!(
         fs::read_to_string(source).unwrap(),
         "[target](./target.txt:2:7)"
     );
+}
+
+#[test]
+fn gf_columns_use_display_cells_and_report_clamping() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.txt");
+    let source = dir.path().join("source.txt");
+    fs::write(&target, "first\n界a\tb").unwrap();
+    for (location, column, clamped) in [
+        ("2:3", 2, false),
+        ("2:2", 0, true),
+        ("2:5:", 4, false),
+        ("2:30", 4, true),
+        ("10:3", 2, true),
+    ] {
+        fs::write(&source, format!("target.txt:{location}")).unwrap();
+        let mut w = Workspace::open(&source).unwrap();
+        visit(&mut w, "gF");
+        assert_eq!((w.cursor_line(), w.cursor_column()), (1, column));
+        assert_eq!(w.message.contains("clamped"), clamped, "{location}");
+    }
+}
+
+#[test]
+fn gf_rejects_malformed_columns_without_jumping_but_allows_a_diagnostic_colon() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.txt");
+    let source = dir.path().join("source.txt");
+    fs::write(&target, "first\nsecond").unwrap();
+    for suffix in ["-5", "zero", "0", ":5", "5bad"] {
+        fs::write(&source, format!("target.txt:2:{suffix}")).unwrap();
+        let mut w = Workspace::open(&source).unwrap();
+        assert!(keys(&mut w, "gF").is_none());
+        path_is(&w, &source);
+        assert_eq!(w.view.cursor, 0);
+        assert_eq!(w.message, "Invalid file reference column", "{suffix}");
+    }
+    for reference in ["target.txt:2: diagnostic", "target.txt line 2: diagnostic"] {
+        fs::write(&source, reference).unwrap();
+        let mut w = Workspace::open(&source).unwrap();
+        visit(&mut w, "gF");
+        path_is(&w, &target);
+        assert_eq!((w.cursor_line(), w.cursor_column()), (1, 0));
+    }
 }
 
 #[test]
@@ -134,6 +178,8 @@ fn rejects_unsupported_paths_without_opening_and_failed_reads_do_not_jump() {
         ("https://user@host/Cargo.toml", "20l"),
         ("file:///tmp/Cargo.toml", ""),
         ("source.txt:0", ""),
+        ("source.txt:1:0", ""),
+        ("source.txt:1:999999999999999999999999", ""),
         ("source.txt:999999999999999999999999999", ""),
         ("   ", ""),
     ] {
@@ -162,7 +208,7 @@ fn rejects_unsupported_paths_without_opening_and_failed_reads_do_not_jump() {
 }
 
 #[test]
-fn rendered_link_opens_saved_markdown_in_reader_and_returns() {
+fn rendered_link_opens_dirty_markdown_in_reader_and_returns() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.md");
     let target = dir.path().join("other file.md");
@@ -182,7 +228,7 @@ fn rendered_link_opens_saved_markdown_in_reader_and_returns() {
     visit(&mut w, "gf");
     assert_eq!(
         w.document.snapshot().to_string(),
-        "Destination\n\nSaved text."
+        "Dirty Destination\n\nSaved text."
     );
     assert!(w.document.path().is_none());
     assert!(keys(&mut w, "x").is_none());

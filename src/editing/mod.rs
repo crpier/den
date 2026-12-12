@@ -335,16 +335,21 @@ pub enum Command {
     Redo,
     ShowHistory,
     ShowUsage,
-    ShowHealth,
+    ShowMessages,
+    ShowHealth(Option<String>),
     GrepWord,
     LiveGrep {
         whole_word: bool,
     },
     PickRecentFiles,
+    ResumePicker,
     PickProjects,
     PickBookmarks,
     BookmarkCurrent,
     OpenTerminal,
+    HideTerminal,
+    StopTerminal,
+    RestartTerminal,
     ProjectTerminal,
     ToggleBottomTerminal,
     LazyGit,
@@ -356,6 +361,10 @@ pub enum Command {
     VisitHistory(usize),
     Save,
     CopyClipboard,
+    RetryCut,
+    PutCut,
+    ExportCopy(std::path::PathBuf),
+    RenameReview,
     CopyPath,
     CopyLink,
     ShowCwd,
@@ -490,10 +499,17 @@ enum PickerPrefix {
     FileType,
     Git,
     GitLeader,
+    CoverageLeader,
     NestLeader,
     PiLeader,
     Tree,
     Swap,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InsertRejection {
+    Canceled,
+    Comment,
 }
 
 #[derive(Clone)]
@@ -503,7 +519,7 @@ pub struct Modal {
     search_count: usize,
     count: Option<usize>,
     count_overflow: bool,
-    rejecting_insert: bool,
+    pub(crate) insert_rejection: Option<InsertRejection>,
     operator: Option<(Operator, Option<usize>)>,
     pending_g: bool,
     pending_leader: bool,
@@ -533,7 +549,7 @@ impl Default for Modal {
             search_count: 1,
             count: None,
             count_overflow: false,
-            rejecting_insert: false,
+            insert_rejection: None,
             operator: None,
             pending_g: false,
             pending_leader: false,
@@ -563,7 +579,7 @@ impl Modal {
 
     pub(crate) fn is_idle_normal(&self) -> bool {
         self.mode == Mode::Normal
-            && !self.rejecting_insert
+            && !self.rejecting_insert()
             && self.count.is_none()
             && !self.count_overflow
             && !self.pending_register
@@ -602,7 +618,7 @@ impl Modal {
     }
 
     pub(crate) fn rejecting_insert(&self) -> bool {
-        self.rejecting_insert
+        self.insert_rejection.is_some()
     }
 
     pub(crate) fn awaiting_surround_delimiter(&self) -> bool {
@@ -774,6 +790,13 @@ impl Modal {
             return Some(ProjectRoot(Some(path.trim().into())));
         }
         let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        if name == "copyfile" {
+            return Some(if args.trim().is_empty() {
+                Message("Usage: :copyfile PATH".into())
+            } else {
+                ExportCopy(args.trim().into())
+            });
+        }
         if matches!(name, "gitdiff" | "gitdiffall") {
             return Some(
                 panes::GitDiffOptions::parse(name == "gitdiffall", args)
@@ -790,7 +813,8 @@ impl Modal {
             },
             "history" => ShowHistory,
             "usage" => ShowUsage,
-            "health" => ShowHealth,
+            "messages" => ShowMessages,
+            _ if name == "health" => ShowHealth((!args.is_empty()).then(|| args.trim().to_owned())),
             "noh" | "nohlsearch" => ClearSearchHighlight,
             "files" => PickGitFiles { query: "" },
             "buffers" => PickDocuments,
@@ -798,6 +822,9 @@ impl Modal {
             "project!" => AutoProjectRoot,
             "nearback" => NearbyBack,
             "copy" => CopyClipboard,
+            "retrycut" => RetryCut,
+            "putcut" => PutCut,
+            "renamereview" => RenameReview,
             "copypath" => CopyPath,
             "copylink" => CopyLink,
             "blame" | "gitblame" | "Git blame" => GitBlameFile,
@@ -808,6 +835,9 @@ impl Modal {
             "qa!" | "qall!" => QuitAll { force: true },
             "wq" | "x" | "xit" => SaveQuit,
             "terminal" | "term" => OpenTerminal,
+            "hide" => HideTerminal,
+            "stop" => StopTerminal,
+            "restart" => RestartTerminal,
             "bd" | "bdelete" => CloseBuffer { force: false },
             "bd!" | "bdelete!" => CloseBuffer { force: true },
             "" => return None,
@@ -818,15 +848,15 @@ impl Modal {
 
     pub(crate) fn reject_insert_body(&mut self) {
         self.cancel_pending();
-        self.rejecting_insert = true;
+        self.insert_rejection = Some(InsertRejection::Canceled);
     }
 
     pub(crate) fn discard_rejected_insert_input(&mut self, input: &Input) -> bool {
-        if !self.rejecting_insert {
+        if !self.rejecting_insert() {
             return false;
         }
         if matches!(input, Input::Escape | Input::Control('c')) {
-            self.rejecting_insert = false;
+            self.insert_rejection = None;
         }
         true
     }
@@ -987,6 +1017,11 @@ impl Modal {
             self.pending_picker = Some(PickerPrefix::Tree);
             return None;
         }
+        if leader && input == K::Char('x') {
+            self.cancel_pending();
+            self.pending_picker = Some(PickerPrefix::CoverageLeader);
+            return None;
+        }
         if leader && input == K::Char('p') {
             self.cancel_pending();
             self.pending_picker = Some(PickerPrefix::PiLeader);
@@ -1019,6 +1054,11 @@ impl Modal {
             self.operator = Some((Operator::ClipboardYank, self.count.take()));
             return None;
         }
+        if leader && input == K::Char('r') {
+            // Retired Space r must not fall through to character replacement.
+            self.cancel_pending();
+            return None;
+        }
         if let Some(prefix) = self.pending_picker.take() {
             return match (prefix, input) {
                 (PickerPrefix::VisualSearch, K::Char('/')) => Some(SearchSelection),
@@ -1026,6 +1066,9 @@ impl Modal {
                 (PickerPrefix::Bookmark, K::Char('q')) => Some(PickBookmarks),
                 (PickerPrefix::Bookmark, K::Char('g')) => Some(ProjectTerminal),
                 (PickerPrefix::Bookmark, K::Char(c)) => "asdf".find(c).map(VisitBookmark),
+                (PickerPrefix::Search, K::Char('r')) if self.mode == Mode::Normal => {
+                    Some(ResumePicker)
+                }
                 (PickerPrefix::Search, K::Char('o')) if self.mode == Mode::Normal => {
                     Some(PickRecentFiles)
                 }
@@ -1074,6 +1117,19 @@ impl Modal {
                 (PickerPrefix::GitLeader, K::Char('a')) => Some(GitStageProject),
                 (PickerPrefix::GitLeader, K::Char('d')) => {
                     Some(Pane(PaneCommand::GitDiff(panes::GitDiffOptions::new(true))))
+                }
+                (PickerPrefix::CoverageLeader, K::Char(key)) => {
+                    use crate::workspace::CoverageCommand;
+                    let command = match key {
+                        'v' | 'u' => CoverageCommand::Mark(key == 'v'),
+                        'x' if self.mode == Mode::Normal => CoverageCommand::Menu,
+                        'f' if self.mode == Mode::Normal => CoverageCommand::Files,
+                        'p' if self.mode == Mode::Normal => CoverageCommand::Pause,
+                        'e' if self.mode == Mode::Normal => CoverageCommand::Exclude,
+                        'r' if self.mode == Mode::Normal => CoverageCommand::Refresh,
+                        _ => return None,
+                    };
+                    Some(Pane(PaneCommand::Coverage(command)))
                 }
                 (PickerPrefix::LazyGit, K::Char('g')) => Some(LazyGit),
                 (PickerPrefix::NestLeader, K::Char('b')) if self.mode == Mode::Normal => {
@@ -1392,6 +1448,7 @@ impl Modal {
                     }
                     (Mode::Normal, K::Char('d')) => Some(Lookup(LookupKind::Definition)),
                     (Mode::Normal, K::Char('q')) => Some(FormatDocument),
+                    (Mode::Normal, K::Char(';')) => Some(DiagnosticDetails),
                     (Mode::Normal, K::Char('/')) => Some(GitPreview),
                     (Mode::Normal, K::Char('.')) => Some(GitStage),
                     (Mode::Normal, K::Char('>')) => Some(GitStageAll),
@@ -1464,6 +1521,9 @@ impl Modal {
                 K::Char('d') => Some(DiagnosticJump { backward, count }),
                 K::Char('c') => Some(GitJump { backward, count }),
                 K::Char('f') => Some(DiffFileJump { backward, count }),
+                K::Char('u') => Some(Pane(PaneCommand::Coverage(
+                    crate::workspace::CoverageCommand::Jump { backward },
+                ))),
                 K::Char('b') => Some(Pane(PaneCommand::SwitchDocument { backward, count })),
                 K::Char('q') => Some(QuickfixJump { backward, count }),
                 K::Char('Q') => Some(QuickfixEdge { last: !backward }),
@@ -1510,15 +1570,6 @@ impl Modal {
             }
             self.pending_extra = Some(PendingExtra::WindowOption(None));
             return None;
-        }
-        if self.mode == Mode::Normal
-            && self.operator == Some((Operator::Delete, None))
-            && self.count.is_none()
-            && self.register.is_none()
-            && input == K::Char(';')
-        {
-            self.cancel_pending();
-            return Some(DiagnosticDetails);
         }
         if let K::Char(c @ '0'..='9') = input
             && (c != '0' || self.count.is_some())
@@ -1677,7 +1728,7 @@ impl Modal {
             });
             return None;
         }
-        if input == K::Enter && !leader && self.mode == Mode::Normal && self.operator.is_none() {
+        if input == K::Enter && self.mode == Mode::Normal && self.operator.is_none() {
             self.cancel_pending();
             return Some(ToggleMarkdownVideo);
         }
@@ -1917,7 +1968,7 @@ impl Modal {
             K::Char('u') => Undo,
             K::Control('r') => Redo,
             K::Char('.') => return Some(Repeat(count)),
-            K::Char('Q') => Quit { force: true },
+            K::Char('Q') => Quit { force: false },
             K::Char('Z') if self.mode == Mode::Normal => {
                 self.pending_extra = Some(PendingExtra::Quit);
                 return None;

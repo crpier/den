@@ -99,7 +99,13 @@ pub(super) fn paint(frame: &mut Frame, area: Rect, picker: &mut Picker, theme: &
         inner.width,
         inner.height.saturating_sub(1),
     );
-    if bordered && list.height >= 2 {
+    // A compact empty picker can use both rows for recovery feedback. Keep
+    // the mark summary if that feedback fits the one row left below it.
+    let needs_feedback_row = picker.is_empty()
+        && picker.status().is_some_and(|status| {
+            picker.marked_count() == 0 || display_width(status, 0) >= usize::from(list.width)
+        });
+    if bordered && list.height >= 2 && (list.height > 2 || !needs_feedback_row) {
         let header = Rect { height: 1, ..list };
         if picker.is_keymaps() {
             let columns = KeymapColumns::new(header.width, picker.shows_all_keymaps());
@@ -113,8 +119,20 @@ pub(super) fn paint(frame: &mut Frame, area: Rect, picker: &mut Picker, theme: &
                 )),
                 header.width,
             );
+        } else if picker.reviewing_marks() && list.height == 2 {
+            // With room for only one result, keep the escape hatch in the
+            // header rather than replacing that result with feedback.
+            separator(
+                frame.buffer_mut(),
+                header,
+                "Ctrl-g back · Tab unmark",
+                theme,
+            );
+        } else if picker.marked_count() == 0 {
+            separator(frame.buffer_mut(), header, picker.grep_controls(), theme);
         } else {
-            separator(frame.buffer_mut(), header, "", theme);
+            let summary = picker.mark_summary(usize::from(header.width.saturating_sub(2)));
+            separator(frame.buffer_mut(), header, &summary, theme);
         }
         list.y += 1;
         list.height -= 1;
@@ -139,12 +157,19 @@ pub(super) fn paint(frame: &mut Frame, area: Rect, picker: &mut Picker, theme: &
     } else {
         None
     };
-    let detail = (picker.is_keymaps() && list.width < 105 && list.height >= 6).then(|| {
+    let example = picker.keymap_example();
+    let detail = if example.is_some() && list.height >= 3 {
+        let height = (if list.width < 42 { 7 } else { 4 }).min(list.height - 1);
+        list.height -= height;
+        Some(Rect::new(list.x, list.bottom(), list.width, height))
+    } else if picker.is_keymaps() && list.width < 105 && list.height >= 6 {
         let rows = if list.width < 35 { 8 } else { 4 };
         let height = rows.min(list.height - 2);
         list.height -= height;
-        Rect::new(list.x, list.bottom(), list.width, height)
-    });
+        Some(Rect::new(list.x, list.bottom(), list.width, height))
+    } else {
+        None
+    };
     paint_results(frame.buffer_mut(), list, picker, theme);
     if let Some(detail) = detail
         && let Some(binding) = picker.keymap(picker.selection())
@@ -158,14 +183,16 @@ pub(super) fn paint(frame: &mut Frame, area: Rect, picker: &mut Picker, theme: &
             "",
             theme,
         );
-        let text = format!(
-            " {} {} · {} {}\n {}",
-            binding.mode,
-            binding.mapping,
-            binding.context.label(),
-            binding.alias,
-            binding.description
-        );
+        let text = example.unwrap_or_else(|| {
+            format!(
+                " {} {} · {} {}\n {}",
+                binding.mode,
+                binding.mapping,
+                binding.context.label(),
+                binding.alias,
+                binding.description
+            )
+        });
         frame.render_widget(
             Paragraph::new(text)
                 .wrap(Wrap { trim: true })
@@ -337,17 +364,22 @@ fn paint_query(buffer: &mut Buffer, row: Rect, picker: &Picker, theme: &Theme) -
     let mut query = picker.query_view();
     let accent = Style::default().fg(theme.picker_accent.into());
     let muted = Style::default().fg(theme.picker_muted.into());
+    let total = format!("{}/{}", picker.len(), picker.candidate_count());
     let count = if picker.marked_count() == 0 {
-        format!("{}/{}", picker.len(), picker.candidate_count())
+        total
     } else {
-        format!(
-            "{} marked · {}/{}",
+        let marks = format!(
+            "{} marked · {} hidden",
             picker.marked_count(),
-            picker.len(),
-            picker.candidate_count()
-        )
+            picker.hidden_marks()
+        );
+        if display_width(&marks, 0) + total.len() + 12 <= usize::from(row.width) {
+            format!("{marks} · {total}")
+        } else {
+            marks
+        }
     };
-    let count_width = count.len() as u16 + 1;
+    let count_width = display_width(&count, 0) as u16 + 1;
     let mut editor = row;
     if row.width >= count_width + 8 {
         editor.width -= count_width;
@@ -626,9 +658,26 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
             }
             other => {
                 match other {
-                    PickerRowKind::Buffer { id, status, dirty } => {
+                    PickerRowKind::Buffer {
+                        id,
+                        status,
+                        dirty,
+                        tabs,
+                    } => {
                         let modified = if dirty { '+' } else { ' ' };
                         spans.push(Span::styled(format!("{id:<3}{modified}{status} "), muted));
+                        if !tabs.is_empty() {
+                            let membership = tabs
+                                .iter()
+                                .map(|(number, visible)| {
+                                    format!("{number}{}", if *visible { "*" } else { "" })
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let width = usize::from(area.width / 3).min(32);
+                            let membership = clipped(&membership, width);
+                            spans.push(Span::styled(format!("[{membership}] "), muted));
+                        }
                     }
                     PickerRowKind::Changed(status) => {
                         let color = if status.contains('D') {
@@ -695,7 +744,7 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
                         },
                     );
                     let display = safe_text(&display);
-                    let hits = literal_hits(&display, picker.literal_match());
+                    let hits = picker.literal_hits(&display);
                     let colors = picker.row_colors(row);
                     let prefix = if start == 0 { 0 } else { '…'.len_utf8() };
                     matches.push(&mut spans, &display, |byte| {
@@ -727,13 +776,11 @@ fn paint_results(buffer: &mut Buffer, mut area: Rect, picker: &mut Picker, theme
     }
     if !area.is_empty() && picker.is_empty() {
         let status = picker.status().unwrap_or("No matches");
-        buffer.set_stringn(
-            area.x,
-            area.y,
-            format!(" {}", safe_text(status)),
-            area.width.into(),
-            muted,
-        );
+        use ratatui::widgets::Widget;
+        Paragraph::new(format!(" {}", safe_text(status)))
+            .style(muted)
+            .wrap(Wrap { trim: false })
+            .render(area, buffer);
     } else if let Some(row) = feedback
         && let Some(status) = picker.status()
     {
@@ -847,9 +894,9 @@ fn paint_preview(frame: &mut Frame, area: Rect, picker: &Picker, theme: &Theme) 
                 {
                     let excerpt =
                         grep_excerpt(text.trim_end_matches(['\n', '\r']), column - 1, width);
-                    preview_text(&excerpt, 0, &[], width, theme, picker.literal_match())
+                    preview_text(&excerpt, 0, &[], width, theme, picker)
                 } else {
-                    preview_text(&text, offset, colors, width, theme, picker.literal_match())
+                    preview_text(&text, offset, colors, width, theme, picker)
                 };
                 let spans =
                     std::iter::once(Span::styled(format!(" {:>gutter$}   ", number + 1), muted))
@@ -944,11 +991,11 @@ fn preview_text(
     colors: &[syntax::Span],
     width: usize,
     theme: &Theme,
-    literal: Option<&str>,
+    picker: &Picker,
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut column = 0;
-    let hits = literal_hits(text, literal);
+    let hits = picker.literal_hits(text);
     for (byte, grapheme) in text.grapheme_indices(true) {
         let symbol = if grapheme == "\t" {
             " ".repeat(cell_width(grapheme, column))
@@ -1066,16 +1113,6 @@ fn paint_diff(buffer: &mut Buffer, area: Rect, text: &str, name: &str, theme: &T
         next += 1;
     }
     next
-}
-
-fn literal_hits(text: &str, literal: Option<&str>) -> Vec<std::ops::Range<usize>> {
-    let Some(literal) = literal.filter(|literal| !literal.is_empty()) else {
-        return Vec::new();
-    };
-    text.match_indices(literal)
-        .take(128)
-        .map(|(start, matched)| start..start + matched.len())
-        .collect()
 }
 
 fn grep_path(path: &str, width: usize) -> String {

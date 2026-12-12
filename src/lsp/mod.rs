@@ -242,6 +242,7 @@ pub(crate) struct LookupTarget {
     pub revision: Option<u64>,
     pub symbol: Option<(u8, usize)>,
     first_line: usize,
+    complete_line: bool,
     context: Vec<String>,
 }
 
@@ -273,8 +274,13 @@ impl LookupTarget {
             revision,
             symbol: None,
             first_line,
+            complete_line: line_text(text, line).is_some_and(|row| row.byte_len() <= PREVIEW_BYTES),
             context,
         }
+    }
+
+    pub(crate) fn complete_line(&self) -> Option<&str> {
+        self.complete_line.then(|| self.text())
     }
 
     pub(crate) fn text(&self) -> &str {
@@ -617,7 +623,8 @@ async fn cargo_root(path: &Path) -> io::Result<PathBuf> {
             .output(),
     )
     .await
-    .map_err(|_| io::Error::other("Cargo workspace lookup timed out"))??;
+    .map_err(|_| io::Error::other("Cargo workspace lookup timed out"))?
+    .map_err(|error| crate::workspace::tool_start_error("cargo", Some(directory), error))?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(format!(

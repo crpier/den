@@ -78,6 +78,24 @@ fn filesystem_picker_lists_hidden_files_and_respects_ignores_outside_git() {
 }
 
 #[test]
+fn git_files_follow_the_checkout_of_a_rendered_markdown_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("note.md"), "# Project notes\n").unwrap();
+    fs::write(root.join("other.txt"), "also in this checkout\n").unwrap();
+    let mut w = Workspace::open(&root.join("note.md")).unwrap();
+    keys(&mut w, " m");
+    assert!(
+        w.document.path().is_none(),
+        "the reader is not a file buffer"
+    );
+    keys(&mut w, "sf");
+    let names = labels(&w);
+    assert_eq!(names, ["note.md", "other.txt"]);
+}
+
+#[test]
 fn changed_files_include_staged_unstaged_and_untracked_without_touching_the_index() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -175,8 +193,10 @@ fn todo_picker_finds_project_tags_and_jumps_use_live_comments_only() {
     assert!(w.document.is_dirty());
     keys(&mut w, "sto");
     input(&mut w, Input::Paste("newly typed".into()));
+    assert_eq!(labels(&w), [".hidden.rs:1"]);
+    input(&mut w, Input::Control('d'));
     assert!(
         labels(&w).is_empty(),
-        "project TODO picker searches saved files"
+        "disk-only TODOs exclude unsaved edits"
     );
 }

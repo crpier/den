@@ -1,7 +1,8 @@
 use super::super::subprocess;
 use std::{path::Path, time::Duration};
 
-const BACKEND_ERROR: &str = "Hunspell and a local dictionary are required";
+const BACKEND_ERROR: &str =
+    "Hunspell and a local dictionary are required; :health hunspell; install both and retry z=";
 const MAX_SUGGESTIONS: usize = 8;
 
 async fn run(mode: &str, input: &str, limit: usize) -> Result<String, &'static str> {

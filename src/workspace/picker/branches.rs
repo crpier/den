@@ -139,6 +139,7 @@ impl Workspace {
     pub fn finish_branch_switch(&mut self, result: Result<String, String>) {
         self.switching_branch = false;
         self.invalidate_git();
+        self.refresh_git_diffs();
         self.message = match result {
             Ok(name) => format!("On branch {name}"),
             Err(error) => format!("Cannot switch branch: {error}"),
