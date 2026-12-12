@@ -236,14 +236,15 @@ def python_semantic_overlay(binary, root, output):
     (root / "pkg").mkdir(parents=True)
     (root / "pyproject.toml").touch()
     source = root / "pkg/main.py"
-    original = ("class Probe:\n    def method(self):\n        return self, True\n\n"
-                "    @classmethod\n    def make(cls):\n        return cls()\n")
+    original = ("class Probe:\n    def method(self, value):\n        return self.path, value, True\n\n"
+                "    @classmethod\n    def make(cls):\n        return cls()\n\n"
+                "if item.method(limit=1):\n    pass\n")
     source.write_text(original)
     theme_path = root / "config/den/theme.json"
     theme_path.parent.mkdir(parents=True)
     theme_path.write_text(json.dumps({"foreground": "#112233", "syntax": {
         "parameter": "#885566", "literal": "#66aa55", "function": "#224466",
-        "keyword": "#112244",
+        "keyword": "#112244", "receiver": "#aa4455", "property": "#778899",
     }}))
     tools = root / "bin"
     tools.mkdir()
@@ -268,19 +269,24 @@ def python_semantic_overlay(binary, root, output):
         session = Session(source, binary=binary, rows=ROWS, columns=COLUMNS, on_output=receive,
                           extra_env=env if available else {**env, "PATH": str(root / "no-tools")})
         try:
+            session.wait_until(lambda: has_color(8, "method", "224466")
+                               and has_color(8, "limit", "885566")
+                               and has_color(8, "if", "112244")
+                               and has_color(1, "self", "aa4455")
+                               and has_color(5, "cls", "aa4455")
+                               and has_color(6, "cls", "224466"), "Python call, receiver and keyword colors")
+            keyword = screen.display[8].index("if", 2)
+            assert all(cell.italics for cell in screen.cells(keyword, 8, 2))
             if not available:
-                session.wait_until(lambda: has_color(1, "method", "224466"), "Python Tree-sitter fallback")
-                assert not has_color(1, "self", "885566")
+                assert has_color(2, "path", "778899") and has_color(2, "value", "112233")
             else:
-                session.wait_until(lambda: has_color(1, "self", "885566")
-                                   and has_color(2, "self", "885566")
-                                   and has_color(2, "True", "66aa55")
-                                   and has_color(5, "cls", "885566")
-                                   and has_color(6, "cls", "885566"), "ty's Python-specific token colors")
-                session.send(b"3GA, self\x1b[27u")
-                session.wait_until(lambda: screen.display[2].rstrip().endswith("True, self")
+                session.wait_until(lambda: has_color(2, "path", "112233")
+                                   and has_color(2, "value", "885566")
+                                   and has_color(2, "True", "66aa55"), "ty differentiates variables and parameters")
+                session.send(b"3GA, value\x1b[27u")
+                session.wait_until(lambda: screen.display[2].rstrip().endswith("True, value")
                                    and all(cell.fg == "885566" for cell in screen.cells(
-                                       screen.display[2].rfind("self"), 2, 4)), "ty colors a new unsaved receiver")
+                                       screen.display[2].rfind("value"), 2, 5)), "ty colors a new unsaved parameter use")
             session.send(b":qa!\r")
             session.finish()
             assert source.read_text() == original

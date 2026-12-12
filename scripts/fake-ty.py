@@ -53,11 +53,12 @@ while header := sys.stdin.buffer.readline():
         data = []
         if params["textDocument"]["uri"] == source:
             row = column = 0
+            kinds = {"self": 3, "cls": 4, "path": 5, "value": 2, "True": 13}
             for next_row, line in enumerate(latest.splitlines()):
-                for match in re.finditer(r"\b(self|cls|True)\b", line):
+                for match in re.finditer(r"\b(self|cls|path|value|True)\b", line):
                     offset = match.start()
                     data.extend([next_row - row, offset if row != next_row else offset - column,
-                                 len(match[0]), {"self": 3, "cls": 4, "True": 13}[match[0]], 0])
+                                 len(match[0]), kinds[match[0]], 0])
                     row, column = next_row, offset
         send(id=request, result={"data": data})
     elif method == "$/cancelRequest":

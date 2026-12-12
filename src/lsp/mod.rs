@@ -873,8 +873,8 @@ impl Server {
                 ));
             }
         };
-        let semantic =
-            semantic::Legend::parse(&capabilities["semanticTokensProvider"]).map(Arc::new);
+        let semantic = semantic::Legend::parse(&capabilities["semanticTokensProvider"], language)
+            .map(Arc::new);
         let completion = completion::Provider::parse(&capabilities["completionProvider"]);
         connection.notify("initialized", json!({})).await?;
         Ok(Self {

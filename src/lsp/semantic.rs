@@ -1,5 +1,5 @@
 //! The optional semantic-token overlay. Tree-sitter does not depend on it.
-use super::{Client, Encoding, Source, file_uri, line_text};
+use super::{Client, Encoding, Language, Source, file_uri, line_text};
 use crate::{
     syntax::{MAX_SPANS, Role, Span},
     workspace::DocumentId,
@@ -75,7 +75,7 @@ pub(super) struct Legend {
 }
 
 impl Legend {
-    pub(super) fn parse(provider: &Value) -> Option<Self> {
+    pub(super) fn parse(provider: &Value, language: Language) -> Option<Self> {
         if !matches!(&provider["full"], Value::Bool(true) | Value::Object(_)) {
             return None;
         }
@@ -91,7 +91,12 @@ impl Legend {
                 "type" | "class" | "enum" | "interface" | "struct" | "event" | "typeParameter" => {
                     Some(Role::Type)
                 }
-                "parameter" | "selfParameter" | "clsParameter" => Some(Role::Parameter),
+                "parameter" => Some(Role::Parameter),
+                "selfParameter" | "clsParameter" if language == Language::Python => {
+                    Some(Role::Receiver)
+                }
+                // ty distinguishes ordinary variables from actual properties.
+                "variable" if language == Language::Python => Some(Role::Plain),
                 "property" => Some(Role::Property),
                 "enumMember" => Some(Role::EnumMember),
                 "function" | "method" => Some(Role::Function),
@@ -281,10 +286,13 @@ mod tests {
     use super::*;
 
     fn legend() -> Legend {
-        Legend::parse(&json!({"full": true, "legend": {
-            "tokenTypes": ["variable", "parameter", "enumMember", "method"],
-            "tokenModifiers": ["declaration", "defaultLibrary"],
-        }}))
+        Legend::parse(
+            &json!({"full": true, "legend": {
+                "tokenTypes": ["variable", "parameter", "enumMember", "method"],
+                "tokenModifiers": ["declaration", "defaultLibrary"],
+            }}),
+            Language::Rust,
+        )
         .unwrap()
     }
 
@@ -325,7 +333,7 @@ mod tests {
 
     #[test]
     fn malformed_or_unsupported_semantic_tokens_do_not_paint() {
-        assert!(Legend::parse(&json!({"range": true})).is_none());
+        assert!(Legend::parse(&json!({"range": true}), Language::Rust).is_none());
         let text = Rope::from("😀abc\r\nlast");
         for data in [
             vec![0, 1, 1, 1, 0],

@@ -110,6 +110,8 @@ pub struct SyntaxTheme {
     pub punctuation: ThemeColor,
     pub property: ThemeColor,
     pub parameter: ThemeColor,
+    pub receiver: ThemeColor,
+    pub interpolation: ThemeColor,
     pub enum_member: ThemeColor,
 }
 
@@ -160,7 +162,7 @@ impl Default for SyntaxTheme {
 impl SyntaxTheme {
     pub(crate) fn color(&self, role: Role) -> Option<ThemeColor> {
         Some(match role {
-            Role::Keyword => self.keyword,
+            Role::Keyword | Role::Conditional => self.keyword,
             Role::Comment => self.comment,
             Role::Todo => self.literal,
             Role::String => self.string,
@@ -172,8 +174,10 @@ impl SyntaxTheme {
             Role::Punctuation => self.punctuation,
             Role::Property => self.property,
             Role::Parameter => self.parameter,
+            Role::Receiver => self.receiver,
+            Role::Interpolation => self.interpolation,
             Role::EnumMember => self.enum_member,
-            Role::Emphasis | Role::Strong => return None,
+            Role::Plain | Role::Emphasis | Role::Strong => return None,
         })
     }
 }
@@ -244,6 +248,8 @@ impl Theme {
             punctuation: rgb(0x939ab7),
             property: rgb(0xb7bdf8),
             parameter: rgb(0xee99a0),
+            receiver: rgb(0xed8796),
+            interpolation: rgb(0xf5bde6),
             enum_member: rgb(0x8bd5ca),
         },
         git: GitTheme {

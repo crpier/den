@@ -51,6 +51,7 @@ const JSON_HIGHLIGHTS: &str = r#"
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     Keyword,
+    Conditional,
     Comment,
     Todo,
     String,
@@ -62,6 +63,9 @@ pub(crate) enum Role {
     Punctuation,
     Property,
     Parameter,
+    Receiver,
+    Interpolation,
+    Plain,
     EnumMember,
     Module,
     Emphasis,
@@ -72,6 +76,7 @@ pub(crate) enum Role {
 
 const CAPTURES: &[(&str, Role)] = &[
     ("keyword", Role::Keyword),
+    ("den.python.conditional", Role::Conditional),
     ("conditional", Role::Keyword),
     ("repeat", Role::Keyword),
     ("comment", Role::Comment),
@@ -95,6 +100,10 @@ const CAPTURES: &[(&str, Role)] = &[
     ("punctuation", Role::Punctuation),
     ("property", Role::Property),
     ("field", Role::Property),
+    ("den.python.parameter", Role::Parameter),
+    ("den.python.receiver", Role::Receiver),
+    ("den.python.interpolation", Role::Interpolation),
+    ("den.python.plain", Role::Plain),
     ("variable.builtin", Role::Literal),
     ("text.title", Role::Function),
     ("text.literal", Role::String),
@@ -265,14 +274,28 @@ impl Language {
                 "",
                 "",
             ),
-            Self::Python => (
-                &PYTHON,
-                "python",
-                tree_sitter_python::LANGUAGE,
-                tree_sitter_python::HIGHLIGHTS_QUERY,
-                "",
-                "",
-            ),
+            Self::Python => {
+                return PYTHON
+                    .get_or_init(|| {
+                        let highlights = [
+                            tree_sitter_python::HIGHLIGHTS_QUERY,
+                            include_str!("syntax/python.scm"),
+                        ]
+                        .join("\n");
+                        let mut config = HighlightConfiguration::new(
+                            tree_sitter_python::LANGUAGE.into(),
+                            "python",
+                            &highlights,
+                            "",
+                            "",
+                        )
+                        .ok()?;
+                        config
+                            .configure(&CAPTURES.iter().map(|(name, _)| *name).collect::<Vec<_>>());
+                        Some(config)
+                    })
+                    .as_ref();
+            }
             Self::Lua => (
                 &LUA,
                 "lua",
@@ -400,10 +423,10 @@ pub(crate) struct Layers<'a> {
 impl Layers<'_> {
     pub(crate) fn role_at(&self, offset: usize) -> Option<Role> {
         let syntax = role_at(self.syntax, offset);
-        if syntax == Some(Role::Todo) {
-            syntax
-        } else {
-            role_at(self.semantic, offset).or(syntax)
+        let semantic = role_at(self.semantic, offset);
+        match (syntax, semantic) {
+            (Some(Role::Todo), _) | (Some(Role::Function), Some(Role::Receiver)) => syntax,
+            _ => semantic.or(syntax),
         }
     }
 }
@@ -1178,6 +1201,29 @@ mod tests {
         let quiet = limit + Duration::from_secs(1);
         syntax.refresh_semantics_at(quiet, |_| true);
         assert_eq!(syntax.semantic_deadline(|_| true), Some(quiet));
+    }
+
+    #[test]
+    fn python_calls_and_fstring_fields_refine_the_bundled_query() {
+        let source = "if item.path.count(value=f\"Found {result!r} in {item.path}\"):\n    pass\n";
+        let spans = highlight(Language::Python, source, &AtomicUsize::new(0)).unwrap();
+        for (text, role) in [
+            ("if", Role::Conditional),
+            ("path", Role::Property),
+            ("count", Role::Function),
+            ("value", Role::Parameter),
+            ("Found", Role::String),
+            ("{", Role::Interpolation),
+            ("result", Role::Plain),
+            ("!r", Role::Interpolation),
+            ("}", Role::Interpolation),
+        ] {
+            assert_eq!(
+                role_at(&spans, source.find(text).unwrap()),
+                Some(role),
+                "{text}"
+            );
+        }
     }
 
     #[test]

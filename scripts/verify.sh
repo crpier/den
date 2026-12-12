@@ -8,12 +8,19 @@ run() {
     "$@"
 }
 
-for tool in cargo git rg python3 uv; do
+for tool in cargo git rg python3 uv zig; do
     if ! command -v "$tool" >/dev/null; then
         printf 'verify: required tool not found: %s\n' "$tool" >&2
         exit 1
     fi
 done
+
+required_zig=0.15.2
+zig_version=$(zig version)
+if [[ $zig_version != "$required_zig" ]]; then
+    printf 'verify: Zig %s required, found %s on PATH\n' "$required_zig" "$zig_version" >&2
+    exit 1
+fi
 
 # Den resolves local paths. Start fixtures from the real temp root too, so
 # path assertions don't depend on macOS's /var alias (or a symlinked TMPDIR).

@@ -2741,7 +2741,7 @@ fn paint_document(
                         .color(role)
                         .map_or(style, |color| style.fg(color.into())),
                 };
-                if role == syntax::Role::Module {
+                if matches!(role, syntax::Role::Module | syntax::Role::Conditional) {
                     style = style.add_modifier(Modifier::ITALIC);
                 }
             }
