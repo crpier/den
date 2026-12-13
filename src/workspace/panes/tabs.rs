@@ -297,7 +297,7 @@ impl Workspace {
     pub(super) fn unload_buffer_in_parked_tabs(
         &mut self,
         closed: DocumentId,
-        replacement: Option<(TabId, DocumentId)>,
+        replacement: Option<(PaneId, DocumentId)>,
     ) {
         let affected: Vec<_> = self
             .panes
@@ -307,10 +307,7 @@ impl Workspace {
             .filter_map(|(&id, tab)| tab.recent.contains(&closed).then_some(id))
             .collect();
         for id in affected {
-            let preferred = replacement
-                .filter(|&(tab, _)| tab == id)
-                .map(|(_, document)| document);
-            self.unload_buffer_in_tab(id, closed, preferred);
+            self.unload_buffer_in_tab(id, closed, replacement);
         }
     }
 
@@ -377,25 +374,20 @@ impl Workspace {
         document: DocumentId,
         placement: super::Placement,
     ) -> Option<(TabId, PaneId)> {
-        let shows_document = |pane| self.window_shows_item(pane, document, placement);
         let tabs = &self.panes.tabs;
-        if shows_document(self.active_pane()) {
-            return Some((tabs.active, self.active_pane()));
-        }
-        if let Some(pane) = self
-            .panes
-            .ids()
-            .into_iter()
-            .find(|&pane| shows_document(pane))
+        let shows_document = |tab, pane| self.window_shows_item(tab, pane, document, placement);
+        if let Some(pane) = std::iter::once(self.active_pane())
+            .chain(self.panes.ids())
+            .find(|&pane| shows_document(tabs.active, pane))
         {
             return Some((tabs.active, pane));
         }
-        tabs.parked.iter().find_map(|(&id, layout)| {
+        tabs.parked.iter().find_map(|(&tab, layout)| {
             layout
                 .ids()
                 .into_iter()
-                .find(|&pane| shows_document(pane))
-                .map(|pane| (id, pane))
+                .find(|&pane| shows_document(tab, pane))
+                .map(|pane| (tab, pane))
         })
     }
 
@@ -410,10 +402,11 @@ impl Workspace {
             .find_open_item_window(document, placement)
             .ok_or_else(|| placement.missing_window())?;
         if tab == self.panes.tabs.active {
+            if placement != super::Placement::Reusable && self.quickfix_focused() {
+                self.leave_quickfix_window();
+            }
             if pane != self.active_pane() {
                 self.focus_existing_pane(pane);
-            } else if placement == super::Placement::ExistingWindowOnly && self.quickfix_focused() {
-                self.leave_quickfix_window();
             }
             return Ok(());
         }
@@ -802,11 +795,19 @@ impl Workspace {
         let Some(closed) = self.panes.tabs.parked.remove(&old) else {
             return;
         };
+        if self.owns_pi_tab(old) {
+            self.close_pi_tab_view();
+        }
         for (window, _) in closed.windows {
             self.retire_window(window);
         }
         for id in closed.recent {
-            if !self.panes.tabs.layout.recent.contains(&id) && !self.panes.tabs.open_elsewhere(id) {
+            // Closing the layout hides Pi without unloading the session's
+            // buffers. Explicit buffer closure still parks them as before.
+            if !matches!(self.item_placement(id), Some(super::Placement::Pi(_)))
+                && !self.panes.tabs.layout.recent.contains(&id)
+                && !self.panes.tabs.open_elsewhere(id)
+            {
                 self.drop_parked_buffer(id);
             }
         }

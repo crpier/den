@@ -54,6 +54,7 @@ struct Pending {
     den_follow_ups: usize,
     compact: bool,
     recovery: usize,
+    drafts: usize,
 }
 
 impl Workspace {
@@ -66,10 +67,15 @@ impl Workspace {
             .pi
             .session_info
             .filter(|&id| self.document_by_id(id).is_some());
-        let already_visible = existing.is_some_and(|id| {
-            self.pi.tab.is_some_and(|tab| self.focus_tab(tab)) && self.focus_pi_window(id)
+        let info_pane = existing.and_then(|id| {
+            self.pi.tab.filter(|&tab| self.focus_tab(tab))?;
+            self.pi_reader_pane()
+                .filter(|&pane| self.pane_document_id(pane) == Some(id))
         });
-        if !already_visible && !self.show_pi_transcript() {
+        if let Some(pane) = info_pane {
+            self.leave_quickfix_window();
+            self.focus_pane(pane);
+        } else if !self.show_pi_transcript() {
             return;
         }
         let report = Document::from_generated_text(LABEL, self.pi_session_info_text());
@@ -80,7 +86,7 @@ impl Workspace {
             self.register_open_document(report, false).0
         };
         self.pi.session_info = Some(id);
-        self.open_pi_reading_snapshot(id);
+        self.switch_window_buffer(id);
         self.prepare_active_viewport();
     }
 
@@ -92,9 +98,7 @@ impl Workspace {
             State::Closing => PiActivity::Closing,
             _ if self.pi.interaction.waiting() => PiActivity::Question,
             _ if self.pi.delivery.compact_active.is_some() => PiActivity::Compacting,
-            _ if self.pi.submission.is_some() || self.pi.delivery.dispatched.is_some() => {
-                PiActivity::Sending
-            }
+            _ if self.pi.delivery.has_in_flight() => PiActivity::Sending,
             State::Running => PiActivity::Working,
             State::Idle => PiActivity::Idle,
         }
@@ -127,12 +131,13 @@ impl Workspace {
             compact: self.pi.delivery.compact.is_some(),
             ..Pending::default()
         };
-        for row in self.pi.delivery.rows() {
+        for row in self.pi_queue_rows() {
             match row.kind {
                 PiQueueKind::Steer => pending.steers += 1,
                 PiQueueKind::RemoteFollowUp => pending.pi_follow_ups += 1,
                 PiQueueKind::FollowUp => pending.den_follow_ups += 1,
                 PiQueueKind::Recovery => pending.recovery += 1,
+                PiQueueKind::UnsentDraft => pending.drafts += 1,
                 PiQueueKind::Compact => {}
             }
         }
@@ -241,14 +246,12 @@ impl Workspace {
             ("Follow-ups (Pi)", pending.pi_follow_ups),
             ("Follow-ups (Den)", pending.den_follow_ups),
             ("Recoverable, not queued (Den)", pending.recovery),
+            ("Inactive unsent drafts (Den)", pending.drafts),
         ] {
             field(&mut text, label, &count.to_string(), Plain);
         }
         for (label, value) in [
-            (
-                "Sending",
-                self.pi.submission.is_some() || self.pi.delivery.dispatched.is_some(),
-            ),
+            ("Sending", self.pi.delivery.has_in_flight()),
             ("Compaction queued", pending.compact),
             ("Question awaiting answer", self.pi.interaction.waiting()),
             ("Unsent draft", self.has_pi_draft()),
@@ -258,7 +261,7 @@ impl Workspace {
         }
         text.line("", Plain);
         text.line(
-            "Ctrl-6: alternate buffer · Space pS: refresh snapshot",
+            "Ctrl-6: alternate buffer · Space Space S: refresh snapshot",
             Muted,
         );
         text
@@ -337,7 +340,7 @@ mod tests {
         assert!(w.schedule_pi_compaction(String::new()).is_none());
         assert!(w.focus_tab(source_tab));
         w.set_project_root(Some(pinned.path().to_owned()));
-        keys(&mut w, " pS");
+        keys(&mut w, "  S");
         assert!(w.is_pi_tab());
         assert_eq!(w.document.generated_label(), Some(LABEL));
         let id = w.active_document_id();
@@ -411,7 +414,7 @@ mod tests {
             generation,
             event: PiEvent::SessionStats(None),
         });
-        keys(&mut w, " pS");
+        keys(&mut w, "  S");
         assert_eq!(w.active_document_id(), id);
         assert!(
             w.document

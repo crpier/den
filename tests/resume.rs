@@ -66,6 +66,8 @@ fn bookmark_slots_are_per_project_and_picker_moves_and_removes_them() {
     let picker = w.picker().unwrap();
     assert_eq!(picker.label(0), Some("1  b.txt"));
     assert_eq!(picker.label(picker.selection()), Some("2  a.txt"));
+    keys(&mut w, " bdd0"); // The retired suffix cannot arm bookmark removal.
+    assert_eq!(w.picker().unwrap().len(), 2);
     keys(&mut w, "dd");
     assert_eq!(w.picker().unwrap().len(), 1);
     keys(&mut w, "\x1bma");

@@ -121,7 +121,7 @@ export default (pi) => {
         editor.send(b"\r")
         editor.wait_for(b"fixture/fixture-model")
         editor.wait_for(PI_READY)
-        editor.send(b"\x03 pm")
+        editor.send(b"\x03  m")
         editor.wait_for(b"fixture/fixture-model")
         editor.send(b"chosen-model")
         # The query highlight splits the matching model label into separate SGR runs.
@@ -149,7 +149,7 @@ export default (pi) => {
         assert requests.empty(), "Ctrl-s while streaming must not queue or steer"
         editor.send(b"\x03:tabnew " + str(file).encode() + b"\r")
         editor.wait_for(b"ReferenceSource")
-        editor.send(b"ggV pa")
+        editor.send(b"ggV  a")
         editor.wait_for(b"Annotation added to the Pi draft")
         assert requests.empty(), "annotation must not send"
         held.set()
@@ -191,7 +191,7 @@ export default (pi) => {
                           "Pi's native session name")
         editor.drain(0.2)
         assert requests.empty(), "naming must not send a prompt"
-        editor.send(b" pc")
+        editor.send(b"  c")
         editor.wait_for(b"Pi session closed")
         editor.send(b":qa\r")
         editor.finish()
@@ -210,7 +210,7 @@ export default (pi) => {
     try:
         editor.wait_for(b"DifferentCheckoutSource")
         previous = session_file.read_bytes()
-        editor.send(b" ps")
+        editor.send(b"  s")
         editor.wait_for("Pi sessions · Current".encode())
         editor.wait_for(b"No saved Pi")
         repaint(editor, 56, 150, b"No saved Pi conversations here")
@@ -225,7 +225,7 @@ export default (pi) => {
         editor.send(b":pi " + str(checkout / "missing.jsonl").encode() + b"\r")
         editor.wait_for(b"Pi session file not found")
         reopened = len(editor.output)
-        editor.send(b" ps")
+        editor.send(b"  s")
         editor.wait_for("Pi sessions · Current".encode(), since=reopened)
         editor.send(b"\x06")
         editor.wait_for(b"Release planning", since=reopened)
@@ -275,7 +275,7 @@ export default (pi) => {
         editor.send(b":pi " + str(oversized).encode() + b"\r")
         editor.wait_for(b"RPC")
         editor.wait_for(PI_READY)
-        editor.send(b" pc")
+        editor.send(b"  c")
         editor.wait_for(b"Pi session closed")
         editor.send(b":qa\r")
         editor.finish()
@@ -320,7 +320,7 @@ def tool_history(file, env, requests, binary, checkout):
         editor.wait_for(b"ToolHistoryAnswer")
         repaint(editor, 43, 150, b"Read tool-fixture.txt")
         editor.wait_for(PI_READY)
-        editor.send(b"\x03 pt")
+        editor.send(b"\x03  t")
         editor.wait_for(b"1 command")
         editor.send(b"gg/1 command\r")
         editor.drain(0.35)
@@ -339,7 +339,7 @@ def tool_history(file, env, requests, binary, checkout):
         assert requests.empty(), "folding and loading tool history must not run a tool"
         coached = len(editor.output)
         editor.send(b":pitools\r")
-        editor.wait_for(b"Space pt", since=coached)
+        editor.wait_for(b"Space Space t", since=coached)
         editor.send(b":qa\r")
         editor.finish()
     finally:
@@ -362,7 +362,7 @@ def switch_sessions(file, env, requests, binary, tools):
         assert not switch_log.exists(), "invalid path must not close the attached Pi"
 
         opened = len(editor.output)
-        editor.send(b" ps")
+        editor.send(b"  s")
         editor.wait_for("Pi sessions · Current".encode(), since=opened)
         editor.send(b"\x06")
         editor.wait_for(b"Release planning", since=opened)
@@ -484,7 +484,7 @@ def exercise_queue(root, server, requests, release, binary):
         compose(editor, b"QueueFirstFollow", b"\x19")
         compose(editor, b"QueueSteer", b"\x07")
         # A newly prepended steer may sit above the current queue viewport.
-        editor.send(b" pugg")
+        editor.send(b"  ugg")
         editor.wait_for("Steer · Pi".encode())
         editor.send(b"\x1b")
         composing = len(editor.output)
@@ -500,7 +500,7 @@ def exercise_queue(root, server, requests, release, binary):
 
         editor.send(b"\x03:tabnew " + str(file).encode() + b"\r")
         editor.wait_for(b"QueueSnapshotOnly")
-        editor.send(b"ggV pa")
+        editor.send(b"ggV  a")
         editor.wait_for(b"Annotation added to the Pi draft")
         assert requests.empty(), "no queued work should overlap the held model step"
         release.set()
@@ -554,7 +554,9 @@ def exercise_queue(root, server, requests, release, binary):
 def exercise_questions(root, server, requests, binary):
     env, agent, _, checkout = fixture(root, server)
     armed, release, answers = (root / name for name in ("armed", "release", "answers.json"))
-    env.update(DEN_PI_QUESTION_ARMED=str(armed), DEN_PI_QUESTION_RELEASE=str(release), DEN_PI_QUESTION_ANSWERS=str(answers))
+    confirmed_cancellation = root / "confirmation-cancelled"
+    env.update(DEN_PI_QUESTION_ARMED=str(armed), DEN_PI_QUESTION_RELEASE=str(release),
+               DEN_PI_QUESTION_ANSWERS=str(answers), DEN_PI_CONFIRMATION_CANCELLED=str(confirmed_cancellation))
     (agent / "extensions" / "questions.ts").write_text('''
 import { existsSync, writeFileSync } from "node:fs";
 export default (pi) => {
@@ -570,11 +572,13 @@ export default (pi) => {
             }
             const selected = await ctx.ui.select("Choose a fixture color", ["Jade", "Quartz"]);
             const confirmed = await ctx.ui.confirm("Accept fixture color?", "Continue with the selected color?");
+            const cancelledConfirmation = await ctx.ui.confirm("Cancel this confirmation", "Do not accept");
+            writeFileSync(process.env.DEN_PI_CONFIRMATION_CANCELLED, "");
             const input = await ctx.ui.input("Name the fixture", "Short name");
             const multiline = await ctx.ui.editor("Describe the fixture", "Fixture prefill");
             const cancelled = await ctx.ui.input("Cancel this fixture input", "Do not reply");
             writeFileSync(process.env.DEN_PI_QUESTION_ANSWERS,
-                JSON.stringify({selected, confirmed, input, multiline, cancelled: cancelled ?? null}));
+                JSON.stringify({selected, confirmed, cancelledConfirmation, input, multiline, cancelled: cancelled ?? null}));
             ctx.ui.notify("Fixture questions complete", "info");
         },
     });
@@ -596,34 +600,48 @@ export default (pi) => {
         editor.wait_for(b"Before-")
         pending = len(editor.output)
         release.touch()
-        editor.wait_for(b"Space pq", since=pending)
+        editor.wait_for(b"Space Space q", since=pending)
         assert b"Choose a fixture color" not in editor.output[pending:], "background question stole focus"
         editor.send(b"After-\x1b")
         editor.send(b":w\r")
         editor.wait_until(lambda: file.read_text() == "Before-After-QuestionSource\n", "source edit finished while Pi waited")
 
-        def open_question(title, since):
-            editor.wait_for(b"Space pq", since=since)
+        def open_question(title, since, ready=None):
+            editor.wait_for(b"Space Space q", since=since)
             opened = len(editor.output)
-            editor.send(b" pq")
+            editor.send(b"  q")
             editor.wait_for(title, since=opened)
+            if ready is not None:
+                editor.wait_for(ready, since=opened)
             return len(editor.output)
 
         since = open_question(b"Choose a fixture color", pending)
         editor.send(b"Quartz\r")
-        since = open_question(b"Accept fixture color?", since)
+        open_question(b"Accept fixture color?", since, ready=b"y Yes")
+        repaint(editor, 2, 18, "Resize · Esc".encode())
         editor.send(b"y")
+        # If hidden y advanced the extension, this confirmation cannot redraw.
+        repaint(editor, 30, 108, b"y Yes")
+        since = len(editor.output)
+        editor.send(b"Y")
+        open_question(b"Cancel this confirmation", since, ready=b"y Yes")
+        repaint(editor, 2, 18, "Resize · Esc".encode())
+        since = len(editor.output)
+        editor.send(b"\x1b")
+        editor.wait_until(confirmed_cancellation.exists, "confirmation cancelled while hidden")
+        repaint(editor, 30, 108, b"Space Space q")
         since = open_question(b"Name the fixture", since)
-        editor.send(b"OfflineFixture\r")
+        editor.send(b"OfflineFixture\x1b")
+        editor.send(b"3aX\r")
         since = open_question(b"Describe the fixture", since)
         editor.send(b"\x1b")
-        editor.send(b"GA\rSecond line\x19")
+        editor.send(b"3iX\x19")
         open_question(b"Cancel this fixture input", since)
         editor.send(b"\x03")
         editor.wait_until(lambda: answers.exists() and answers.stat().st_size > 0, "native extension's answers")
         assert json.loads(answers.read_text()) == {
-            "selected": "Quartz", "confirmed": True, "input": "OfflineFixture",
-            "multiline": "Fixture prefill\nSecond line", "cancelled": None,
+            "selected": "Quartz", "confirmed": True, "cancelledConfirmation": False,
+            "input": "OfflineFixtureXXX", "multiline": "XXXFixture prefill", "cancelled": None,
         }
         editor.send(b"aBackInSource-\x1b")
         editor.send(b":w\r")

@@ -30,7 +30,7 @@ fn peek(text: &str) -> Workspace {
         generation,
         event: PiEvent::Ready,
     });
-    keys(&mut workspace, "gTggVG pa:pi");
+    keys(&mut workspace, "gTggVG  a:pi");
     key(&mut workspace, Input::Enter);
     keys(&mut workspace, "ggK");
     assert!(!workspace.pi_annotation_overlay().unwrap().1);

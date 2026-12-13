@@ -14,7 +14,7 @@ mod tests;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGES: usize = 16;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PiDeliveryKind {
     Prompt,
     FollowUp,
@@ -75,6 +75,10 @@ impl PiMessage {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { text, images })
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     pub(crate) fn has_images(&self) -> bool {

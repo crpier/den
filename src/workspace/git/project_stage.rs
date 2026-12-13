@@ -157,7 +157,7 @@ impl ProjectStage {
             .as_ref()
             .is_some_and(|approved| *approved != plan)
         {
-            return Err("Worktree paths changed; review Space ga again".into());
+            return Err("Worktree paths changed; review gA again".into());
         }
         if plan.targets.is_empty() {
             return Ok(GitStageOutcome::Nothing);

@@ -113,10 +113,10 @@ async fn actions_set_cycle_rename_and_start_fresh_without_sending_the_draft() {
             .to_string()
             .contains("accepted old prompt")
     );
-    keys(&mut w, " pipending text\x1b");
+    keys(&mut w, "  ipending text\x1b");
     let draft = w.active_document_id();
 
-    let action = control_action(keys(&mut w, " ph"));
+    let action = control_action(keys(&mut w, "  h"));
     assert!(matches!(action, PiAction::Control(PiControl::ListThinking)));
     actions.send(action).await.unwrap();
     ready(&mut w, &mut events, &actions).await;
@@ -138,20 +138,20 @@ async fn actions_set_cycle_rename_and_start_fresh_without_sending_the_draft() {
     );
 
     actions
-        .send(control_action(keys(&mut w, " pH")))
+        .send(control_action(keys(&mut w, "  H")))
         .await
         .unwrap();
     ready(&mut w, &mut events, &actions).await;
     assert_eq!(w.pi_thinking(), Some("max"));
     actions
-        .send(control_action(keys(&mut w, " pM")))
+        .send(control_action(keys(&mut w, "  M")))
         .await
         .unwrap();
     ready(&mut w, &mut events, &actions).await;
     assert_eq!(w.pi_model().unwrap().label(), "fixture/next");
     assert_eq!(w.pi_thinking(), Some("off"));
     actions
-        .send(control_action(keys(&mut w, " pm")))
+        .send(control_action(keys(&mut w, "  m")))
         .await
         .unwrap();
     ready(&mut w, &mut events, &actions).await;
@@ -166,7 +166,7 @@ async fn actions_set_cycle_rename_and_start_fresh_without_sending_the_draft() {
     assert_eq!(w.pi_model().unwrap().label(), "fixture/thinker");
     assert_eq!(w.pi_thinking(), Some("low"));
 
-    assert!(keys(&mut w, " pN").is_none());
+    assert!(keys(&mut w, "  N").is_none());
     let name = w.prompt().unwrap();
     assert_eq!(
         (name.prefix, name.text, name.mode, name.cursor),
@@ -183,7 +183,7 @@ async fn actions_set_cycle_rename_and_start_fresh_without_sending_the_draft() {
     assert_eq!(w.document.snapshot().to_string(), "pending text");
 
     actions
-        .send(control_action(keys(&mut w, " pn")))
+        .send(control_action(keys(&mut w, "  n")))
         .await
         .unwrap();
     assert!(
@@ -233,8 +233,27 @@ async fn actions_set_cycle_rename_and_start_fresh_without_sending_the_draft() {
     let Some(Effect::Pi(PiRequest::Switch(resume))) = keys(&mut w, &resume) else {
         panic!("expected original session resume");
     };
+    let Some(PiRequest::Open {
+        generation,
+        session: Some(path),
+        ..
+    }) = update(&mut w, generation, PiEvent::SwitchClosed(resume))
+    else {
+        panic!("expected to attach to the original session");
+    };
+    assert_eq!(Path::new(&path), original_file);
+    keys(&mut w, "  p");
     assert!(
-        matches!(update(&mut w, generation, PiEvent::SwitchClosed(resume)), Some(PiRequest::Open { session: Some(path), .. }) if Path::new(&path) == original_file)
+        w.document.is_empty(),
+        "a requested path is not a verified attachment"
+    );
+    update(
+        &mut w,
+        generation,
+        PiEvent::SessionSaved(crate::workspace::PiSavedSession {
+            path: original_file,
+            id: "existing".into(),
+        }),
     );
     assert_eq!(w.document.snapshot().to_string(), "pending text!");
 }
@@ -245,17 +264,11 @@ fn unpersisted_draft_is_recoverable_without_becoming_the_next_draft() {
     update(&mut w, generation, PiEvent::Ready);
     keys(&mut w, "iNever sent\x1b");
     assert!(matches!(
-        control_action(keys(&mut w, " pn")),
+        control_action(keys(&mut w, "  n")),
         PiAction::Control(PiControl::New)
     ));
     assert!(keys(&mut w, ":health").is_none());
-    update(
-        &mut w,
-        generation,
-        PiEvent::FreshSession {
-            previous_file: None,
-        },
-    );
+    update(&mut w, generation, PiEvent::FreshSession);
     update(&mut w, generation, PiEvent::Ready);
     assert_eq!(w.prompt().unwrap().text, "health");
     assert!(w.document.is_empty());
@@ -268,13 +281,13 @@ fn unpersisted_draft_is_recoverable_without_becoming_the_next_draft() {
 fn thinking_choices_stale_after_model_changes_and_controls_refuse_busy_pi() {
     let (mut w, generation) = open_pi();
     update(&mut w, generation, PiEvent::Busy);
-    for sequence in [" ph", " pH", " pM", " pn", " pN", ":pinew\n"] {
+    for sequence in ["  h", "  H", "  M", "  n", "  N", ":pinew\n"] {
         assert!(keys(&mut w, sequence).is_none());
         assert!(w.prompt().is_none() && w.picker().is_none());
     }
     update(&mut w, generation, PiEvent::Ready);
     assert!(matches!(
-        control_action(keys(&mut w, " ph")),
+        control_action(keys(&mut w, "  h")),
         PiAction::Control(PiControl::ListThinking)
     ));
     update(

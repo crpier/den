@@ -53,8 +53,9 @@ use panes::{
 mod pi;
 pub(crate) use pi::PiCommandKind;
 pub use pi::{
-    PiAction, PiAnswer, PiControl, PiEvent, PiModel, PiNoticeLevel, PiQuestion, PiQuestionKind,
-    PiReply, PiRequest, PiResume, PiSessionStats, PiThinkingLevels, PiUpdate, run_pi,
+    PiAction, PiAnswer, PiControl, PiDelivery, PiDeliveryKind, PiEvent, PiModel, PiNoticeLevel,
+    PiQuestion, PiQuestionKind, PiReply, PiRequest, PiResume, PiSavedSession, PiSessionStats,
+    PiThinkingLevels, PiUpdate, run_pi,
 };
 mod picker;
 mod preview;

@@ -316,7 +316,7 @@ impl Workspace {
             }
             CoverageCommand::ToggleShading => {
                 if self.active_coverage().is_none() {
-                    self.message = "No active exploration; use Space xx".into();
+                    self.message = "No active exploration; use su".into();
                 } else {
                     self.explorations.show_coverage_shading =
                         !self.explorations.show_coverage_shading;

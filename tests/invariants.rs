@@ -125,6 +125,33 @@ fn backward_graphemes_match_unicode_segmentation_with_prefixes_and_rope_chunks()
 }
 
 #[test]
+fn half_open_byte_ranges_touch_inclusive_logical_lines() {
+    let line = "ée\u{301}👩‍💻";
+    for newline in ["\n", "\r\n"] {
+        let document = Document::from_text(&format!("{line}{newline}next{newline}"));
+        let next = line.len() + newline.len();
+        let eof = document.len();
+        let combining_mark = "ée".len();
+        assert_eq!(document.lines_touched(combining_mark..line.len()), 0..=0);
+        assert_eq!(document.lines_touched(line.len()..next), 0..=0);
+        assert_eq!(document.lines_touched(next - 1..next), 0..=0);
+        assert_eq!(document.lines_touched(0..next + 1), 0..=1);
+        assert_eq!(document.lines_touched(next..next), 1..=1);
+        assert_eq!(document.lines_touched(0..eof), 0..=1);
+        assert_eq!(document.lines_touched(eof..eof), 2..=2);
+    }
+    let unterminated = Document::from_text(line);
+    assert_eq!(unterminated.lines_touched(0..line.len()), 0..=0);
+    assert_eq!(Document::from_text("").lines_touched(0..0), 0..=0);
+}
+
+#[test]
+#[should_panic(expected = "not a char boundary")]
+fn line_of_does_not_round_offsets_inside_utf8_scalars() {
+    Document::from_text("é").line_of(1);
+}
+
+#[test]
 fn invalid_cursor_is_rejected_without_mutation() {
     let mut d = Document::from_text("é");
     assert!(d.apply(Transaction::replace(0..0, "x"), 1, 0).is_err());

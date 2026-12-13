@@ -37,7 +37,7 @@ fn stash_uses_first_free_register_and_survives_replacing_the_draft() {
         true,
     );
 
-    keys(&mut w, " pz");
+    keys(&mut w, "  z");
     assert!(matches!(w.pi.state, State::Running));
     assert!(w.document.is_empty());
     assert_eq!(w.registers.get(a).unwrap().text(), "already in a");
@@ -76,7 +76,7 @@ fn stash_preserves_the_draft_when_named_registers_are_full() {
         );
     }
     let revision = w.document.revision();
-    keys(&mut w, " pz");
+    keys(&mut w, "  z");
     assert_eq!(w.document.revision(), revision);
     assert_eq!(w.document.snapshot().to_string(), "do not lose this draft");
     assert!(w.message.contains("All named registers are occupied"));
@@ -124,7 +124,7 @@ fn stashing_mixed_content_preserves_annotations_and_images_without_sending() {
     )
     .unwrap();
     w.document.replace_rich(0..0, draft.clone(), 0, 0).unwrap();
-    keys(&mut w, " pz");
+    keys(&mut w, "  z");
     assert!(w.document.rich_spans().is_empty());
     assert_eq!(
         w.registers.get(RegisterName::parse('a')).unwrap().content(),
@@ -146,11 +146,13 @@ fn stash_does_not_copy_an_unacknowledged_send() {
     let mut w = Workspace::new(Document::from_pi_draft(
         "already sent, awaiting acknowledgement",
     ));
-    w.pi.submission = Some(Submission::Buffer(
-        w.active_document_id(),
-        w.document.revision(),
+    w.pi.draft = Some(w.active_document_id());
+    w.pi.state = State::Idle;
+    assert!(matches!(
+        w.send_pi_prompt(false),
+        Some(Effect::Pi(super::super::PiRequest::Deliver(_)))
     ));
-    keys(&mut w, " pz");
+    keys(&mut w, "  z");
     assert!(w.registers.get(None).is_none());
     assert_eq!(
         w.document.snapshot().to_string(),

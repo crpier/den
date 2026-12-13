@@ -27,7 +27,7 @@ async fn pi_display_live_feedback_reports_rapid_changes_even_with_no_folds() {
     let draft = w.active_document_id();
     let cursor = w.view.cursor;
 
-    for sequence in [" pT", " pt", " pt", " pt", " pT"] {
+    for sequence in ["  T", "  t", "  t", "  t", "  T"] {
         let action = match keys(&mut w, sequence) {
             Some(Effect::Pi(PiRequest::Tools(None))) => PiAction::Tools(None),
             Some(Effect::Pi(PiRequest::ToggleThinking)) => PiAction::ToggleThinking,

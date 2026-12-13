@@ -93,6 +93,10 @@ impl RichText {
         &self.spans
     }
 
+    pub(super) fn shared_spans(&self) -> Arc<[RichSpan]> {
+        self.spans.clone()
+    }
+
     pub fn is_rich(&self) -> bool {
         !self.spans.is_empty()
     }

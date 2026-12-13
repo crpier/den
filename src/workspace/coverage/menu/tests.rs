@@ -31,14 +31,14 @@ fn exploration_menu_keeps_keys_off_the_source_and_manages_saved_sets() {
     fs::write(&path, "zero\none\ntwo").unwrap();
     let mut workspace = Workspace::open(&path).unwrap();
 
-    keys(&mut workspace, " xx");
+    keys(&mut workspace, "su");
     assert_eq!(workspace.picker().unwrap().title(), "Explorations");
     select(&mut workspace, "current file");
     let first = workspace.active_coverage().unwrap().id;
     keys(&mut workspace, " xv");
     assert_eq!(workspace.active_coverage().unwrap().progress().seen, 3);
 
-    keys(&mut workspace, " xxqq-no-such-exploration");
+    keys(&mut workspace, "suqq-no-such-exploration");
     assert!(!workspace.should_quit);
     assert_eq!(workspace.picker().unwrap().status(), Some("No matches"));
     workspace.handle(Input::Control('c'));
@@ -50,13 +50,13 @@ fn exploration_menu_keeps_keys_off_the_source_and_manages_saved_sets() {
     assert!(workspace.active_coverage().is_none());
     keys(&mut workspace, " xp");
     assert_eq!(workspace.active_coverage().unwrap().id, first);
-    keys(&mut workspace, " xx");
+    keys(&mut workspace, "su");
     select(&mut workspace, "current file");
     let second = workspace.active_coverage().unwrap().id;
     assert_ne!(second, first);
     assert_eq!(workspace.active_coverage().unwrap().progress().seen, 0);
 
-    keys(&mut workspace, " xx");
+    keys(&mut workspace, "su");
     workspace.handle(Input::Down); // The earlier, paused set.
     workspace.handle(Input::Control('r'));
     assert_eq!(
@@ -90,7 +90,7 @@ fn exploration_menu_keeps_keys_off_the_source_and_manages_saved_sets() {
     workspace.handle(Input::Enter);
     assert_eq!(workspace.active_coverage().unwrap().id, first);
 
-    keys(&mut workspace, " xx");
+    keys(&mut workspace, "su");
     workspace.handle(Input::Control('d'));
     assert_eq!(
         workspace.exploration_dialog().unwrap().title(),
@@ -162,7 +162,7 @@ fn file_picker_sorts_by_coverage_lands_async_and_excludes_directories() {
         Scope::Files,
         vec![a.clone(), b.clone()],
     );
-    keys(&mut workspace, " xv xf");
+    keys(&mut workspace, " xvsU");
     let picker = workspace.picker().unwrap();
     assert!(picker.label(0).unwrap().contains("0/2 · generated/b.txt"));
     assert!(picker.label(1).unwrap().contains("3/3 · a.txt"));
@@ -186,7 +186,7 @@ fn file_picker_sorts_by_coverage_lands_async_and_excludes_directories() {
     keys(&mut workspace, " xe");
     select(&mut workspace, "directory");
     assert!(workspace.active_coverage().unwrap().excluded.contains(&dir));
-    keys(&mut workspace, " xf");
+    keys(&mut workspace, "sU");
     assert_eq!(workspace.picker().unwrap().len(), 1);
 }
 
@@ -211,7 +211,7 @@ fn revision_entry_distinguishes_fixed_commit_and_live_comparison() {
     let root = tempfile::tempdir().unwrap();
     let mut workspace = Workspace::new(crate::document::Document::from_text(""));
     workspace.project_root = Some(root.path().to_owned());
-    keys(&mut workspace, " xx");
+    keys(&mut workspace, "su");
     select(&mut workspace, "single commit");
     keys(&mut workspace, "HEAD..main\n");
     assert_eq!(
@@ -232,7 +232,7 @@ fn revision_entry_distinguishes_fixed_commit_and_live_comparison() {
         workspace.active_coverage().unwrap().scope,
         Scope::Diff(ReviewSpec::Commit("HEAD".into()))
     );
-    keys(&mut workspace, " xx");
+    keys(&mut workspace, "su");
     select(&mut workspace, "compare git revisions");
     keys(&mut workspace, "main...HEAD\n");
     assert_eq!(
@@ -272,7 +272,7 @@ async fn unstaged_exploration_reuses_its_parked_pane_even_when_the_buffer_is_sha
     let mut workspace = Workspace::open(&path).unwrap();
     let source = workspace.active_pane();
     let document = workspace.active_document_id();
-    keys(&mut workspace, " xx");
+    keys(&mut workspace, "su");
     select(&mut workspace, "new · unstaged changes");
     let now = std::time::Instant::now();
     let scan = workspace.next_coverage_scan(now).0.unwrap();
@@ -296,7 +296,7 @@ async fn unstaged_exploration_reuses_its_parked_pane_even_when_the_buffer_is_sha
     assert_eq!(workspace.cursor_line(), 1);
     assert!(workspace.active_coverage().is_none());
 
-    keys(&mut workspace, " xx");
+    keys(&mut workspace, "su");
     select(&mut workspace, "paused");
     let resume = workspace.next_coverage_open();
     assert_eq!(workspace.active_pane(), review);
@@ -362,7 +362,7 @@ async fn staged_diff_shares_the_exploration_dispatch_without_stealing_existing_c
     let pane = workspace.active_pane();
     let snapshot = workspace.document.snapshot();
 
-    for mapping in [" xf", " xp", " xe", " xr", " xv", " xu", "]u", "[u"] {
+    for mapping in ["sU", " xp", " xe", " xr", " xv", " xu", "]u", "[u"] {
         keys(&mut workspace, mapping);
         assert!(
             workspace.message.to_lowercase().contains("exploration"),
@@ -371,7 +371,7 @@ async fn staged_diff_shares_the_exploration_dispatch_without_stealing_existing_c
         );
         assert!(!workspace.coverage_menu_open());
     }
-    keys(&mut workspace, " xx");
+    keys(&mut workspace, "su");
     assert_eq!(workspace.picker().unwrap().title(), "Explorations");
     keys(&mut workspace, "q");
     assert!(workspace.diff_tool_focus() && !workspace.should_quit);
@@ -408,7 +408,7 @@ async fn staged_diff_shares_the_exploration_dispatch_without_stealing_existing_c
             .path,
         b
     );
-    keys(&mut workspace, " xx");
+    keys(&mut workspace, "su");
     select(&mut workspace, "open git comparison");
     assert_eq!(
         workspace.active_coverage().unwrap().scope,
@@ -457,7 +457,7 @@ async fn staged_diff_shares_the_exploration_dispatch_without_stealing_existing_c
         workspace.diff_viewer(pane).unwrap().snapshot_position().0,
         0
     );
-    keys(&mut workspace, " xf");
+    keys(&mut workspace, "sU");
     assert_eq!(workspace.picker().unwrap().len(), 2);
     let Some(Effect::GitDiff(jump)) = select(&mut workspace, "a.txt") else {
         panic!("expected a diff target from the file picker");

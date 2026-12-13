@@ -4,14 +4,14 @@ use super::*;
 use crate::{
     document::Document,
     editing::Input,
-    workspace::{Effect, PiEvent, PiQuestion, PiQuestionKind, PiRequest, PiUpdate},
+    workspace::{Effect, PiAnswer, PiEvent, PiQuestion, PiQuestionKind, PiRequest, PiUpdate},
 };
 
 fn ask(kind: PiQuestionKind) -> Workspace {
     let mut workspace = Workspace::new(Document::from_text("Source"));
     workspace.layout_panes(80, 24);
     workspace.handle(Input::Char(' '));
-    workspace.handle(Input::Char('p'));
+    workspace.handle(Input::Char(' '));
     let Some(Effect::Pi(PiRequest::Open { generation, .. })) = workspace.handle(Input::Char('p'))
     else {
         panic!("expected Pi to open")
@@ -35,6 +35,7 @@ fn draw(terminal: &mut Terminal<TestBackend>, workspace: &mut Workspace) -> Stri
     terminal
         .draw(|frame| {
             let area = frame.area();
+            workspace.begin_confirmation_frame(area.width, area.height);
             let (rect, _) = paint_question(frame, area, workspace, &Theme::MACCHIATO);
             assert!(rect.is_some_and(|rect| rect.intersection(area) == rect));
         })
@@ -98,4 +99,8 @@ fn narrow_pi_confirmation_scrolls_details_without_losing_actions() {
     let last = draw(&mut terminal, &mut workspace);
     assert!(last.contains("Details."));
     assert!(last.contains("y/n Esc · ↑↓"));
+    let Some(Effect::Pi(PiRequest::Reply(reply))) = workspace.handle(Input::Char('n')) else {
+        panic!("expected a reply after scrolling");
+    };
+    assert_eq!(reply.answer, PiAnswer::Confirmed(false));
 }

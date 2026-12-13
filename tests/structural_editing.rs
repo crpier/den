@@ -54,11 +54,11 @@ fn function_jumps_use_counts_unsaved_code_and_the_jumplist() {
 fn swap_nested_arguments_and_parameters_keeps_separators_with_undo_and_dot() {
     let source = "fn f(long: i32, short: i64) { call(inner(11, 2), β, 333); }\r\n";
     let (_dir, mut w) = fixture("code.rs", source);
-    keys(&mut w, "fl tsp");
+    keys(&mut w, "flSp");
     assert!(text(&w).starts_with("fn f(short: i64, long: i32)"));
     keys(&mut w, "u");
     assert_eq!(text(&w), source);
-    keys(&mut w, "0f1 tsp");
+    keys(&mut w, "0f1Sp");
     assert!(text(&w).contains("call(inner(2, 11), β, 333)"));
     let swapped = text(&w);
     keys(&mut w, "2.");
@@ -77,14 +77,14 @@ fn function_swaps_take_metadata_but_do_not_cross_non_siblings() {
     let start =
         "/// First.\n#[inline]\nfn a() {}\n\n/// Second.\nfn b() {}\n\nmod other { fn c() {} }";
     let (_dir, mut w) = fixture("code.rs", start);
-    keys(&mut w, "3G tsf");
+    keys(&mut w, "3GSf");
     assert_eq!(
         text(&w),
         "/// Second.\nfn b() {}\n\n/// First.\n#[inline]\nfn a() {}\n\nmod other { fn c() {} }"
     );
-    keys(&mut w, " tsF");
+    keys(&mut w, "SF");
     assert_eq!(text(&w), start);
-    keys(&mut w, "6G tsf");
+    keys(&mut w, "6GSf");
     assert_eq!(text(&w), start);
 }
 
@@ -107,34 +107,62 @@ fn python_objects_use_unsaved_parse_and_include_decorators_on_outer_objects() {
 }
 
 #[test]
+fn visual_python_function_selects_whole_lines_when_the_node_ends_in_unicode() {
+    for result in ["café", "cafe\u{301}", "café  # 👩‍💻"] {
+        for (newline, rest) in [("\n", ""), ("\n", "after()"), ("\r\n", "after()")] {
+            let function = format!(
+                "def echo(café):{newline}    return {result}{}",
+                if rest.is_empty() { "" } else { newline },
+            );
+            let source = format!("{function}{rest}");
+            let (_dir, mut w) = fixture("work.py", &source);
+            keys(&mut w, "vaf");
+            let selection = w.view.selection.unwrap();
+            assert_eq!(w.modal.mode(), Mode::Visual(selection.kind));
+            assert_eq!(
+                selection.kind,
+                den::editing::selection::SelectionKind::Linewise
+            );
+            assert_eq!(w.cursor_line(), 1);
+            assert_eq!(
+                w.document
+                    .slice(selection.range(&w.document, w.view.cursor)),
+                function
+            );
+            keys(&mut w, "d");
+            assert_eq!(text(&w), rest);
+            keys(&mut w, "u");
+            assert_eq!(text(&w), source);
+        }
+    }
+}
+
+#[test]
 fn rust_swap_refuses_counts_and_treats_interleaved_plain_comments_as_a_fence() {
     let source = "fn a() {}\n/// B docs\n// ordinary\nfn b() {}\nfn c() {}\n";
     let (_dir, mut w) = fixture("code.rs", source);
-    for keys_to_try in ["gg0 tsf", "4G0 tsF", "4G0 tsf", "5G0 tsF"] {
+    for keys_to_try in ["gg0Sf", "4G0SF", "4G0Sf", "5G0SF"] {
         keys(&mut w, keys_to_try);
         assert_eq!(text(&w), source);
         assert!(w.message.contains("No adjacent"));
     }
     let params = "fn f(a: i32, b: i32, c: i32) {}";
     let (_dir, mut w) = fixture("params.rs", params);
-    keys(&mut w, "fa2 tsp");
+    keys(&mut w, "fa2Sp");
     assert_eq!(text(&w), params);
     assert!(w.message.contains("no count"));
-    keys(&mut w, " tsp");
+    keys(&mut w, "Sp");
     assert_ne!(text(&w), params);
 }
 
 #[test]
 fn rust_swaps_refuse_comments_that_would_move_or_change_owners() {
     for (source, attempts) in [
-        ("fn a() {}\nfn b() {} // B docs\n", ["gg tsf", "2G tsF"]),
-        (
-            "fn f(a: u32, b: u32 /* bytes */) {}",
-            ["ggfa tsp", "ggfb tsP"],
-        ),
+        ("fn a() {}\nfn b() {} // B docs\n", ["ggSf", "2GSF"]),
+        ("fn f(a: u32, b: u32 /* bytes */) {}", ["ggfaSp", "ggfbSP"]),
         (
             "fn f(\n    a: i32,\n    #[allow(unused)]\n    // ordinary\n    b: i32,\n) {}",
-            ["2G^ tsp", "5G^ tsP"],
+            ["2G^Sp", "5G^SP"],
         ),
     ] {
         let (_dir, mut w) = fixture("code.rs", source);
@@ -228,6 +256,34 @@ fn indent_last_change_tracks_a_group_not_the_current_caret() {
     assert_eq!(text(&w), "intro\nsecond\nfirst\nlast");
     keys(&mut w, "u");
     assert_eq!(text(&w), "  intro\n  second\nfirst\nlast");
+}
+
+#[test]
+fn indent_last_change_tracks_unicode_appends_and_undoes_separately() {
+    for suffix in ["é", "e\u{301}", "👩‍💻"] {
+        for rest in ["", "\nnext", "\r\nnext"] {
+            let source = format!("1é{rest}");
+            let (_dir, mut w) = fixture("data.txt", &source);
+            keys(&mut w, &format!("A{suffix}\x1b>p"));
+            assert_eq!(text(&w), format!("  1é{suffix}{rest}"));
+            keys(&mut w, "u");
+            assert_eq!(text(&w), format!("1é{suffix}{rest}"));
+            keys(&mut w, "u");
+            assert_eq!(text(&w), source);
+        }
+    }
+}
+
+#[test]
+fn indent_last_change_uses_the_deletion_point_when_no_inserted_text_remains() {
+    let source = "head\r\nremove 🦀\r\nkeep e\u{301}";
+    let (_dir, mut w) = fixture("data.txt", source);
+    keys(&mut w, "jddgg>p");
+    assert_eq!(text(&w), "head\r\n  keep e\u{301}");
+    keys(&mut w, "u");
+    assert_eq!(text(&w), "head\r\nkeep e\u{301}");
+    keys(&mut w, "u");
+    assert_eq!(text(&w), source);
 }
 
 #[test]

@@ -1,7 +1,10 @@
 use den::{
     document::Document,
     editing::Input,
-    workspace::{Effect, PiAction, PiEvent, PiRequest, PiUpdate, Workspace},
+    workspace::{
+        Effect, PiAction, PiDelivery, PiDeliveryKind, PiEvent, PiRequest, PiSavedSession, PiUpdate,
+        Workspace,
+    },
 };
 
 fn keys(w: &mut Workspace, sequence: &str) -> Option<Effect> {
@@ -35,11 +38,13 @@ fn started() -> (Workspace, u64) {
     (w, generation)
 }
 
-fn expect_send(w: &mut Workspace, sequence: &str, expected: &str) {
-    let Some(Effect::Pi(PiRequest::Send(text))) = keys(w, sequence) else {
+fn expect_send(w: &mut Workspace, sequence: &str, expected: &str) -> PiDelivery {
+    let Some(Effect::Pi(PiRequest::Deliver(submission))) = keys(w, sequence) else {
         panic!("expected Pi send: {}", w.message);
     };
-    assert_eq!(text, expected);
+    assert_eq!(submission.kind, PiDeliveryKind::Prompt);
+    assert_eq!(submission.message.text(), expected);
+    submission
 }
 
 #[test]
@@ -207,10 +212,11 @@ fn pi_queues_follow_ups_one_at_a_time_after_settlement_and_keeps_new_draft() {
     );
     assert!(event(&mut w, PiEvent::Ready).is_none());
     assert_eq!(w.document.snapshot().to_string(), "not submitted");
-    let Some(Effect::Pi(PiRequest::Send(text))) = w.handle(Input::Control('\r')) else {
+    let Some(Effect::Pi(PiRequest::Deliver(submission))) = w.handle(Input::Control('\r')) else {
         panic!("expected explicit modified Enter send");
     };
-    assert_eq!(text, "not submitted");
+    assert_eq!(submission.kind, PiDeliveryKind::Prompt);
+    assert_eq!(submission.message.text(), "not submitted");
 }
 
 #[test]
@@ -392,7 +398,7 @@ fn pi_auto_compaction_satisfies_only_a_request_for_that_work() {
         "the result is not logged again as command feedback"
     );
     assert!(matches!(
-        keys(&mut w, " pC"),
+        keys(&mut w, "  C"),
         Some(Effect::Pi(PiRequest::CompactCheck { since: 1, .. }))
     ));
 }
@@ -446,18 +452,28 @@ fn pi_drafts_follow_native_sessions_across_switches_and_id_aliases() {
         });
         generation
     };
+    let verified = |w: &mut Workspace, generation, id: &str| {
+        w.finish_pi(PiUpdate {
+            generation,
+            event: PiEvent::SessionSaved(PiSavedSession {
+                path: format!("/tmp/{id}.jsonl").into(),
+                id: id.into(),
+            }),
+        });
+    };
     let a = switch(&mut w, generation, "/tmp/chat-a.jsonl");
+    verified(&mut w, a, "chat-a");
     keys(&mut w, "idraft A\x1b");
     let b = switch(&mut w, a, "chat-b");
+    verified(&mut w, b, "chat-b");
     assert!(w.document.is_empty());
     keys(&mut w, "idraft B\x1b");
     let a = switch(&mut w, b, "chat-a");
-    w.finish_pi(PiUpdate {
-        generation: a,
-        event: PiEvent::SessionFile("/tmp/chat-a.jsonl".into()),
-    });
+    verified(&mut w, a, "chat-a");
     assert_eq!(w.document.snapshot().to_string(), "draft A");
-    switch(&mut w, a, "chat-b");
+    let b = switch(&mut w, a, "/tmp/chat-b.jsonl");
+    assert!(w.document.is_empty());
+    verified(&mut w, b, "chat-b");
     assert_eq!(w.document.snapshot().to_string(), "draft B");
 }
 
@@ -472,11 +488,11 @@ fn pi_oversized_quote_is_optional_bounded_and_keeps_source_focus() {
         generation,
         event: PiEvent::Ready,
     });
-    assert!(keys(&mut w, "iexisting\x1bgTV pa").is_none());
+    assert!(keys(&mut w, "iexisting\x1bgTV  a").is_none());
     assert!(w.confirming_buffer_close());
     keys(&mut w, "\x1b");
     assert!(w.view.selection.is_some());
-    assert!(keys(&mut w, " pae").is_none());
+    assert!(keys(&mut w, "  ae").is_none());
     assert!(w.view.selection.is_none());
     assert_eq!(w.document.len(), 12000);
     keys(&mut w, ":pi\n");
@@ -491,7 +507,7 @@ fn pi_shortcut_popup_teaches_equivalent_commands_but_not_keys_or_refusals() {
     let (mut w, generation) = started();
     assert_eq!(
         w.take_shortcut_tip(),
-        Some("Tip: Space pp starts Pi or focuses its prompt")
+        Some("Tip: Space Space p starts Pi or focuses its prompt")
     );
     assert!(matches!(
         keys(&mut w, ":pitools\n"),
@@ -499,10 +515,10 @@ fn pi_shortcut_popup_teaches_equivalent_commands_but_not_keys_or_refusals() {
     ));
     assert_eq!(
         w.take_shortcut_tip(),
-        Some("Tip: Space pt cycles Pi tool display")
+        Some("Tip: Space Space t cycles Pi tool display")
     );
     assert!(matches!(
-        keys(&mut w, " pt"),
+        keys(&mut w, "  t"),
         Some(Effect::Pi(PiRequest::Tools(None)))
     ));
     assert_eq!(w.take_shortcut_tip(), None);
@@ -525,7 +541,7 @@ fn pi_shortcut_popup_teaches_equivalent_commands_but_not_keys_or_refusals() {
     ));
     assert_eq!(
         w.take_shortcut_tip(),
-        Some("Tip: Space pa in Normal mode aborts the Pi turn")
+        Some("Tip: Space Space a in Normal mode aborts the Pi turn")
     );
 }
 
@@ -533,7 +549,7 @@ fn pi_shortcut_popup_teaches_equivalent_commands_but_not_keys_or_refusals() {
 fn accepted_draft_clears_after_tab_close_but_does_not_clear_new_edits() {
     for edit_during_submission in [false, true] {
         let (mut w, generation) = started();
-        expect_send(&mut w, "\noriginal\x19", "original");
+        let submitted = expect_send(&mut w, "\noriginal\x19", "original");
         keys(&mut w, ":tabclose\n");
         assert_eq!(w.tab_count(), 1);
         assert_eq!(w.document.snapshot().to_string(), "source");
@@ -542,7 +558,10 @@ fn accepted_draft_clears_after_tab_close_but_does_not_clear_new_edits() {
         }
         w.finish_pi(PiUpdate {
             generation,
-            event: PiEvent::Accepted,
+            event: PiEvent::Delivered {
+                id: submitted.id,
+                result: Ok(()),
+            },
         });
         w.finish_pi(PiUpdate {
             generation,
@@ -593,15 +612,20 @@ fn ordinary_quit_waits_for_pi_and_rechecks_edits_after_shutdown() {
 #[test]
 fn failed_submission_preserves_draft_and_only_retries_explicitly() {
     let (mut w, generation) = started();
-    expect_send(&mut w, "\ntext\x19", "text");
+    let first = expect_send(&mut w, "\ntext\x19", "text");
+    let first_id = first.id;
     w.finish_pi(PiUpdate {
         generation,
-        event: PiEvent::DispatchFailed(PiAction::Send("text".into())),
+        event: PiEvent::DispatchFailed(PiAction::Deliver(first)),
     });
-    expect_send(&mut w, "\n\x19", "text");
+    let second = expect_send(&mut w, "\n\x19", "text");
+    assert_ne!(first_id, second.id);
     w.finish_pi(PiUpdate {
         generation,
-        event: PiEvent::Rejected("no model".into()),
+        event: PiEvent::Delivered {
+            id: second.id,
+            result: Err("no model".into()),
+        },
     });
     assert!(
         keys(&mut w, ":pimodel\n").is_none(),

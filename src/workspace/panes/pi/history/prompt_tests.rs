@@ -132,7 +132,7 @@ fn one_page_prompt_extremes_never_change_buffer_or_position() {
     assert_eq!(workspace.message, "No next Pi prompt");
     assert_eq!(position(&workspace), newest);
 
-    let index = work(keys(&mut workspace, " pB"));
+    let index = work(keys(&mut workspace, "  B"));
     let leaf = start_index(&mut workspace, index, "a4");
     let read = complete_index(&mut workspace, leaf, "a4");
     finish(&mut workspace, read);
@@ -227,7 +227,7 @@ fn counted_motion_crosses_tool_only_pages_on_the_verified_compacted_branch() {
     assert_eq!(position(&workspace), newest);
 
     // Explicit paging can visit a tool-only page. A prompt motion must skip it.
-    let read = work(keys(&mut workspace, " pB"));
+    let read = work(keys(&mut workspace, "  B"));
     finish(&mut workspace, read);
     assert_eq!(
         workspace.pi_history_page(workspace.active_document_id()),

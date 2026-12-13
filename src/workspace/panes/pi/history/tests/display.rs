@@ -63,8 +63,8 @@ fn pi_display_saved_modes_follow_the_snapshot_but_individual_folds_do_not() {
     w.land_at(saved_text(&w).find("Saved snapshot").unwrap());
     w.prepare_active_viewport();
     assert!(w.view.top_line > 4, "folds should be offscreen");
-    keys(&mut w, " pt");
-    keys(&mut w, " pT");
+    keys(&mut w, "  t");
+    keys(&mut w, "  T");
     assert_eq!(w.take_feedback(), "Thinking text: shown (saved)");
     assert!(
         w.document
@@ -111,12 +111,12 @@ fn pi_display_saved_modes_follow_the_snapshot_but_individual_folds_do_not() {
     w.land_at(newer.find("▾ Pi thinking").unwrap());
     assert!(w.handle(Input::Enter).is_none());
     let individually_collapsed = saved_text(&w);
-    keys(&mut w, " pT");
+    keys(&mut w, "  T");
     assert_eq!(w.take_feedback(), "Thinking text: collapsed (saved)");
     assert_eq!(saved_text(&w), individually_collapsed);
-    keys(&mut w, " pt");
+    keys(&mut w, "  t");
     assert_eq!(w.take_feedback(), "Tools: expanded (saved)");
-    keys(&mut w, " pt");
+    keys(&mut w, "  t");
     assert_eq!(w.take_feedback(), "Tools: collapsed (saved)");
 
     keys(&mut w, ":messages");
@@ -130,7 +130,7 @@ fn pi_display_saved_modes_follow_the_snapshot_but_individual_folds_do_not() {
             .any(|row| row == "Thinking text: shown (saved)")
     );
     w.handle(Input::Escape);
-    keys(&mut w, " pt pT");
+    keys(&mut w, "  t  T");
     assert_eq!(saved_text(&w), newer);
 
     assert!(action(&mut w, PiHistoryAction::Live).is_none());

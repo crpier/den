@@ -119,16 +119,6 @@ impl Editor<'_> {
         }
         self.view.desired_column = None;
     }
-    pub(super) fn remove_selected_argument(&mut self) -> bool {
-        if let Some(range) = self.selected_argument() {
-            let start = range.start;
-            self.state.call.as_mut().unwrap().selected = false;
-            self.edit(range, String::new(), start);
-            true
-        } else {
-            false
-        }
-    }
     pub(super) fn update_call_after_edit(&mut self, revision: u64) {
         let Some(mut call) = self
             .state

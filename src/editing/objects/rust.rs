@@ -25,7 +25,7 @@ pub(super) fn function(doc: &Document, at: usize, around: bool) -> Option<(Range
         return None;
     }
     let (range, linewise) = if around {
-        whole_node(doc, &text, start, node.end_byte())
+        whole_node(doc, &text, start..node.end_byte())
     } else {
         let start = open.end_byte();
         let interior = &text[start..close.start_byte()];

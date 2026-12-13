@@ -155,6 +155,8 @@ pub(crate) struct PiEntry {
     pub(crate) kind: PiEntryKind,
     pub(crate) native_id: Option<Arc<str>>,
     pub(crate) prompt_fingerprint: Option<[u8; 32]>,
+    // Visible body runs in this projection, excluding synthetic rows.
+    body: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +227,11 @@ impl PiTone {
 
 pub(crate) enum PiFragment<'a> {
     Markdown(&'a str),
+    MessageBody {
+        key: u64,
+        text: &'a str,
+        literal: bool,
+    },
     Line(Vec<(Cow<'a, str>, PiTone)>),
     Literal(Cow<'a, str>, Option<FenceLanguage>, PiTone),
 }
@@ -240,6 +247,14 @@ pub(crate) struct PiSection<'a> {
 }
 
 impl<'a> PiSection<'a> {
+    pub(crate) fn message_body(&mut self, key: u64, text: &'a str) {
+        self.fragments.push(PiFragment::MessageBody {
+            key,
+            text,
+            literal: false,
+        });
+    }
+
     pub(crate) fn line(&mut self, text: impl Into<Cow<'a, str>>, tone: PiTone) {
         self.fragments
             .push(PiFragment::Line(vec![(text.into(), tone)]));
@@ -395,6 +410,17 @@ impl RenderedMarkdown {
         (offset < self.pi_block_ends[index]).then_some(self.pi_blocks[index].1)
     }
 
+    pub(crate) fn pi_passages(&self) -> impl Iterator<Item = (&PiEntry, &[Range<usize>])> {
+        self.pi_entries.iter().filter_map(|entry| {
+            match entry.kind {
+                PiEntryKind::User => {}
+                PiEntryKind::Assistant if !entry.body.is_empty() => {}
+                _ => return None,
+            }
+            Some((entry, entry.body.as_slice()))
+        })
+    }
+
     pub(crate) fn pi_summary_for_hidden_message(&self, key: u64) -> Option<usize> {
         self.pi_hidden_messages.get(&key).copied()
     }
@@ -529,6 +555,7 @@ pub(crate) fn render_pi_transcript<'a>(
     };
     let mut heading_counts = HashMap::new();
     let mut previous_compact = false;
+    let mut bodies: HashMap<u64, Vec<Range<usize>>> = HashMap::new();
     for PiSection {
         block,
         entries,
@@ -542,40 +569,62 @@ pub(crate) fn render_pi_transcript<'a>(
         output.break_at(!(previous_compact && compact));
         previous_compact = compact;
         let start = output.text.len();
+        let mut previous_body = None;
         for fragment in fragments {
-            output.break_at(matches!(fragment, PiFragment::Markdown(_)));
-            match fragment {
-                PiFragment::Markdown(text) => output.agent_markdown(text, &mut heading_counts)?,
+            output.break_at(matches!(
+                fragment,
+                PiFragment::Markdown(_) | PiFragment::MessageBody { literal: false, .. }
+            ));
+            let start = output.text.len();
+            let body = match fragment {
+                PiFragment::Markdown(text) => {
+                    output.agent_markdown(text, &mut heading_counts)?;
+                    None
+                }
+                PiFragment::MessageBody { key, text, literal } => {
+                    if literal {
+                        output.pi_literal(text, None, PiTone::Plain);
+                    } else {
+                        output.agent_markdown(text, &mut heading_counts)?;
+                    }
+                    Some(key)
+                }
                 PiFragment::Line(parts) => {
                     for (text, tone) in parts {
                         output.pi_text(&text, tone);
                     }
+                    None
                 }
                 PiFragment::Literal(text, language, tone) => {
-                    let start = output.text.len();
-                    output.pi_text(&text, tone);
-                    let range = start..output.text.len();
-                    if !range.is_empty() {
-                        output.verbatim.push(range.clone());
-                        if let Some(language) = language
-                            && output.fences.len() < MAX_HIGHLIGHTED_FENCES
-                        {
-                            output.fences.push(CodeFence { range, language });
-                        }
-                    }
+                    output.pi_literal(&text, language, tone);
+                    None
                 }
-            }
+            };
             if output.text.len() > MAX_RENDERED_BYTES {
                 return Err(io::Error::other(
                     "Pi transcript exceeds the rendering limit",
                 ));
             }
+            let end = output.content_end();
+            if previous_body != body {
+                previous_body = None;
+            }
+            if let Some(key) = body
+                && start < end
+                && !output.text[start..end].trim().is_empty()
+            {
+                let ranges = bodies.entry(key).or_default();
+                if previous_body == body
+                    && let Some(last) = ranges.last_mut()
+                {
+                    last.end = end;
+                } else {
+                    ranges.push(start..end);
+                }
+                previous_body = body;
+            }
         }
-        let end = if output.last_break.end == output.text.len() {
-            output.last_break.start
-        } else {
-            output.text.len()
-        };
+        let end = output.content_end();
         if start < end {
             if let Some(block) = block {
                 output.pi_blocks.push((start..end, block));
@@ -594,8 +643,12 @@ pub(crate) fn render_pi_transcript<'a>(
                     kind,
                     native_id,
                     prompt_fingerprint: None,
+                    body: Vec::new(),
                 }));
         }
+    }
+    for entry in &mut output.pi_entries {
+        entry.body = bodies.remove(&entry.key).unwrap_or_default();
     }
     Ok(render_projection(output.finish(), Source::Pi, None))
 }
@@ -720,6 +773,28 @@ impl Projection {
         Ok(())
     }
 
+    fn content_end(&self) -> usize {
+        if self.last_break.end == self.text.len() {
+            self.last_break.start
+        } else {
+            self.text.len()
+        }
+    }
+
+    fn pi_literal(&mut self, text: &str, language: Option<FenceLanguage>, tone: PiTone) {
+        let start = self.text.len();
+        self.pi_text(text, tone);
+        let range = start..self.text.len();
+        if !range.is_empty() {
+            self.verbatim.push(range.clone());
+            if let Some(language) = language
+                && self.fences.len() < MAX_HIGHLIGHTED_FENCES
+            {
+                self.fences.push(CodeFence { range, language });
+            }
+        }
+    }
+
     fn pi_text(&mut self, text: &str, tone: PiTone) {
         let start = self.text.len();
         self.write(text);
@@ -793,6 +868,12 @@ impl Projection {
             fence.range.end = fence.range.end.min(self.text.len());
             !fence.range.is_empty()
         });
+        for entry in &mut self.pi_entries {
+            // Literal fallback may end in newlines, which finish strips.
+            for range in &mut entry.body {
+                range.end = range.end.min(self.text.len());
+            }
+        }
         self.tighten_image_rows();
         self
     }
@@ -845,6 +926,9 @@ impl Projection {
         }
         for entry in &mut self.pi_entries {
             entry.offset = map(entry.offset);
+            for range in &mut entry.body {
+                *range = map(range.start)..map(range.end);
+            }
         }
         for (range, _) in &mut self.pi_tones {
             *range = map(range.start)..map(range.end);

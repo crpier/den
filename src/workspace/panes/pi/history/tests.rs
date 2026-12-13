@@ -189,7 +189,7 @@ fn reading_does_not_replace_live_cursor_or_allow_edits_and_stale_replies_do_not_
     workspace.land_at(workspace.document.line_start(2));
     let cursor = workspace.view.cursor;
     let live = workspace.active_document_id();
-    for key in [' ', 'p'] {
+    for key in [' ', ' '] {
         assert!(workspace.handle(Input::Char(key)).is_none());
     }
     let first = work(workspace.handle(Input::Char('B')));
@@ -365,7 +365,7 @@ fn saved_summary_motions_and_folds_use_only_visible_rows() {
 
     w.land_at(0);
     keys(&mut w, "2]a");
-    keys(&mut w, " pt");
+    keys(&mut w, "  t");
     let first = "▸ Tools · 1 command · 1 read · 1 failure";
     let second = "▸ Tools · 1 read";
     assert_eq!(w.view.cursor, offset(&w, first));
@@ -547,15 +547,15 @@ fn saved_calls_use_local_folds_navigation_inspection_and_file_references() {
     assert!(workspace.handle(Input::Enter).is_none());
     assert!(saved_text(&workspace).contains("Historical thinking text"));
     assert!(workspace.handle(Input::Enter).is_none());
-    keys(&mut workspace, " pT");
+    keys(&mut workspace, "  T");
     assert!(saved_text(&workspace).contains("Historical thinking text"));
-    keys(&mut workspace, " pT");
+    keys(&mut workspace, "  T");
     assert_eq!(saved_text(&workspace), collapsed);
-    keys(&mut workspace, " pt");
+    keys(&mut workspace, "  t");
     assert!(saved_text(&workspace).contains("▸ Tools"));
-    keys(&mut workspace, " pt");
+    keys(&mut workspace, "  t");
     assert!(saved_text(&workspace).contains("Historical command output"));
-    keys(&mut workspace, " pt");
+    keys(&mut workspace, "  t");
     assert_eq!(saved_text(&workspace), collapsed);
     workspace.land_at(collapsed.find("Saved snapshot").unwrap());
     assert!(workspace.handle(Input::Enter).is_none());

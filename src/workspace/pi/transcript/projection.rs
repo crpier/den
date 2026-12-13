@@ -63,7 +63,7 @@ impl SavedLayout {
             if self.page + 1 == self.total {
                 "Oldest saved page"
             } else {
-                "Space pB · Older"
+                "Space Space B · Older"
             },
             PiTone::Muted,
         );
@@ -90,12 +90,18 @@ impl Transcript {
             rows.push(layout.footer());
             if literal {
                 for fragment in rows.iter_mut().flat_map(|row| &mut row.fragments) {
-                    if let PiFragment::Markdown(text) = *fragment {
-                        let (text, tone) = match text {
-                            PI_USER_HEADING | PI_ASSISTANT_HEADING => (&text[3..], PiTone::Field),
-                            _ => (text, PiTone::Plain),
-                        };
-                        *fragment = PiFragment::Literal(text.into(), None, tone);
+                    match fragment {
+                        PiFragment::MessageBody { literal, .. } => *literal = true,
+                        PiFragment::Markdown(text) => {
+                            let (text, tone) = match *text {
+                                PI_USER_HEADING | PI_ASSISTANT_HEADING => {
+                                    (&text[3..], PiTone::Field)
+                                }
+                                _ => (*text, PiTone::Plain),
+                            };
+                            *fragment = PiFragment::Literal(text.into(), None, tone);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -454,7 +460,7 @@ impl Transcript {
                 if row.block.is_none() {
                     row.block = Some(PiBlock::Body(key, index));
                 }
-                row.fragments.push(PiFragment::Markdown(&block.text));
+                row.message_body(key, &block.text);
             }
         }
         if !row.fragments.is_empty() {

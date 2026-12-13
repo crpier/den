@@ -109,7 +109,7 @@ pub(super) fn object(
     }
     let (node, outer) = containing.or(ahead)?;
     let (range, linewise) = if object.around {
-        whole_node(doc, &text, outer.start_byte(), outer.end_byte())
+        whole_node(doc, &text, outer.byte_range())
     } else {
         (node.child_by_field_name("body")?.byte_range(), false)
     };

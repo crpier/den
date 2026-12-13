@@ -63,6 +63,35 @@ fn removed_display_row_aliases_do_not_appear_in_usage() {
 }
 
 #[test]
+fn leader_usage_distinguishes_explorer_from_motion_and_keeps_each_prefix() {
+    let mut w = Workspace::new(Document::from_text("one two"));
+    keys(&mut w, "e e");
+    assert_eq!(
+        w.take_usage_delta(),
+        UsageCounts::from([("Normal e".into(), 1), ("Normal <Space>e".into(), 1)])
+    );
+    // Test each side-effecting binding in isolation without running effects.
+    for (keys_typed, expected) in [
+        (" lg", Some("Normal <Space>lg")),
+        (" nb", Some("Normal <Space>nb")),
+        (" xs", Some("Normal <Space>xs")),
+        ("  t", Some("Normal <Space><Space>t")),
+        ("  C", Some("Normal <Space><Space>C")),
+        (" xx", None),
+        (" pT", None),
+        (" bd", None),
+    ] {
+        let mut w = Workspace::new(Document::from_text("one two"));
+        keys(&mut w, keys_typed);
+        assert_eq!(
+            w.take_usage_delta(),
+            expected.into_iter().map(|id| (id.into(), 1)).collect(),
+            "{keys_typed:?}"
+        );
+    }
+}
+
+#[test]
 fn usage_records_bindings_but_never_their_operands_or_unrecognized_input() {
     let mut w = Workspace::new(Document::from_text("abc xyz xyz"));
     keys(&mut w, "diw\"Zxfr;rλqBq@B@a@@");

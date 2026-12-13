@@ -303,16 +303,7 @@ impl Workspace {
             .map(|reader| reader.document);
         if action == PiHistoryAction::Live {
             self.pi.history.cancel();
-            if reader.is_some_and(|id| self.focus_buffer_window(id))
-                && let Some(live) = self
-                    .pi
-                    .transcript
-                    .filter(|&id| self.document_by_id(id).is_some())
-            {
-                self.switch_window_buffer(live);
-            } else {
-                self.show_pi_transcript();
-            }
+            self.show_pi_transcript();
             return None;
         }
         if self.pi_history_focused() {
@@ -538,7 +529,8 @@ impl Workspace {
                         });
                         let Some(entry) = found else {
                             self.message =
-                                "Cannot display the saved Pi prompt · browse with Space pB".into();
+                                "Cannot display the saved Pi prompt · browse with Space Space B"
+                                    .into();
                             return None;
                         };
                         entry.offset
@@ -650,7 +642,7 @@ impl Workspace {
 }
 
 const UNKNOWN_PROMPT_ANCHOR: &str =
-    "Cannot match the live prompt to saved history · browse with Space pB";
+    "Cannot match the live prompt to saved history · browse with Space Space B";
 
 fn missing_prompt(backward: bool) -> &'static str {
     if backward {

@@ -24,7 +24,7 @@ fn message(key: u64, kind: PiEntryKind, body: &str) -> PiSection<'_> {
         },
         PiTone::Plain,
     );
-    row.line(body, PiTone::Plain);
+    row.message_body(key, body);
     row
 }
 
@@ -177,7 +177,7 @@ fn streamed_render_waits_for_a_pending_motion_or_visual_selection() {
 #[test]
 fn conversation_search_defaults_to_prompts_can_include_replies_and_previews_exchange() {
     let mut w = workspace(fixture(false, "Second answer", "Output"));
-    keys(&mut w, " pf");
+    keys(&mut w, "  f");
     assert_eq!(w.picker().unwrap().title(), "Pi conversation");
     assert_eq!(w.picker().unwrap().len(), 2);
     input(&mut w, Input::Paste("syntax boundary".into()));
@@ -437,7 +437,7 @@ fn enter_inside_fold_and_global_thinking_use_independent_actions() {
     ));
     assert!(w.view.pi_reading);
     assert!(w.handle(Input::Char(' ')).is_none());
-    assert!(w.handle(Input::Char('p')).is_none());
+    assert!(w.handle(Input::Char(' ')).is_none());
     assert!(matches!(
         w.handle(Input::Char('T')),
         Some(Effect::Pi(PiRequest::ToggleThinking))

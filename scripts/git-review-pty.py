@@ -77,7 +77,7 @@ def git_review(binary, root):
 
     try:
         status(base.name)
-        send(b" xx")
+        send(b"su")
         wait("New · Unstaged changes")
         send("New · Unstaged changes\r".encode())
         # The binary sorts first, but the review must open the text patch and
@@ -124,7 +124,7 @@ def git_review(binary, root):
 
         git("add", "--", first.name, second.name)
         status("0% · 0/0 files · Seen 0/0 changed rows")
-        send(b" xx")
+        send(b"su")
         wait("Unstaged changes · Active · 0% · 0/0 files")
         wait("Staged changes · Paused · 100% · 2/2 files")
         send("New · Staged changes\r".encode())

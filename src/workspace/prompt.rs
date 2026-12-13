@@ -177,6 +177,24 @@ impl PromptEditor {
     ) -> (Option<Effect>, bool) {
         let revision = self.editor.document.revision();
         let effect = self.editor.handle_field(input, session);
+        (effect, self.sync_after_edit(revision))
+    }
+
+    pub(super) fn finish_expanding_insert(
+        &mut self,
+        session: &mut EditSession<'_>,
+    ) -> Result<(), super::modal_target::EditRefused> {
+        let revision = self.editor.document.revision();
+        let mut editor = self.editor.editor(session);
+        if !editor.insert_will_expand() {
+            return Ok(());
+        }
+        let result = editor.finish_submission_edit();
+        self.sync_after_edit(revision);
+        result
+    }
+
+    fn sync_after_edit(&mut self, revision: u64) -> bool {
         let changed = revision != self.editor.document.revision();
         if changed {
             self.paths = paths::CommandPaths::default();
@@ -185,7 +203,7 @@ impl PromptEditor {
         if changed || self.editor.modal.mode() != Mode::Insert {
             self.history_selection = None;
         }
-        (effect, changed)
+        changed
     }
 }
 

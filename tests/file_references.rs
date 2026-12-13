@@ -222,7 +222,7 @@ fn rendered_link_opens_dirty_markdown_in_reader_and_returns() {
     keys(&mut w, "ciwDirty");
     w.handle(Input::Escape);
     visit(&mut w, &format!(":e {}\n", source.display()));
-    visit(&mut w, " m");
+    visit(&mut w, "gm");
     let origin = w.active_document_id();
     keys(&mut w, "3G6l");
     visit(&mut w, "gf");
@@ -237,7 +237,7 @@ fn rendered_link_opens_dirty_markdown_in_reader_and_returns() {
     assert_eq!(w.active_document_id(), origin);
     assert_eq!((w.cursor_line(), w.cursor_column()), (2, 6));
     visit(&mut w, "gF");
-    assert!(keys(&mut w, " m").is_none());
+    assert!(keys(&mut w, "gm").is_none());
     path_is(&w, &target);
     assert!(w.document.is_dirty());
 }

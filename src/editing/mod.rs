@@ -507,16 +507,24 @@ enum PickerPrefix {
     VisualSearch,
     LazyGit,
     Bookmark,
-    Buffer,
     Search,
     FileType,
     Git,
-    GitLeader,
     CoverageLeader,
     NestLeader,
     PiLeader,
-    Tree,
     Swap,
+    RetiredLeaderTail,
+    RetiredTreeLeader,
+}
+
+#[derive(Clone, Copy)]
+enum LeaderKey {
+    Explorer { left: bool },
+    CloseBuffer,
+    ClipboardYank,
+    Prefix(PickerPrefix),
+    Ignore,
 }
 
 #[derive(Clone, Copy)]
@@ -989,6 +997,29 @@ impl Modal {
         }
     }
 
+    fn leader_key(&self, input: &Input) -> Option<LeaderKey> {
+        if !self.pending_leader {
+            return None;
+        }
+        use Input::Char;
+        use LeaderKey::*;
+        Some(match (self.mode, input) {
+            (Mode::Normal, Char(key @ ('e' | 'E'))) => Explorer { left: *key == 'e' },
+            (Mode::Normal, Char('d')) => CloseBuffer,
+            (_, Char('y')) => ClipboardYank,
+            (Mode::Normal, Char('l')) => Prefix(PickerPrefix::LazyGit),
+            (_, Char('x')) => Prefix(PickerPrefix::CoverageLeader),
+            (_, Char('n')) => Prefix(PickerPrefix::NestLeader),
+            (_, Char(' ')) => Prefix(PickerPrefix::PiLeader),
+            // Eat the rest of a retired chord without exposing its suffix
+            // as a new edit (e.g. put, delete, or character find).
+            (_, Char('p' | 'b' | 'g')) => Prefix(PickerPrefix::RetiredLeaderTail),
+            (_, Char('t')) => Prefix(PickerPrefix::RetiredTreeLeader),
+            (_, Char('m' | 'r')) => Ignore,
+            _ => return None,
+        })
+    }
+
     fn normal(&mut self, input: Input) -> Option<Command> {
         use Command::*;
         use Input as K;
@@ -1004,71 +1035,28 @@ impl Modal {
             self.cancel_pending();
             return Some(ToggleBottomTerminal);
         }
-        let leader = std::mem::take(&mut self.pending_leader);
-        if leader
-            && self.mode == Mode::Normal
-            && let K::Char(key @ ('e' | 'E')) = input
-        {
+        let leader = self.leader_key(&input);
+        self.pending_leader = false;
+        if let Some(key) = leader {
+            if matches!(key, LeaderKey::ClipboardYank) && self.mode == Mode::Normal {
+                self.register = None;
+                self.operator = Some((Operator::ClipboardYank, self.count.take()));
+                return None;
+            }
             self.cancel_pending();
-            return Some(Pane(PaneCommand::ContextExplorer { left: key == 'e' }));
-        }
-        if leader && self.mode == Mode::Normal && input == K::Char('m') {
-            self.cancel_pending();
-            return Some(Pane(PaneCommand::ToggleRenderedMarkdown));
-        }
-        if leader && self.mode == Mode::Normal && input == K::Char('b') {
-            self.cancel_pending();
-            self.pending_picker = Some(PickerPrefix::Buffer);
-            return None;
-        }
-        if leader && self.mode == Mode::Normal && input == K::Char('t') {
-            let count = self.count.take();
-            self.cancel_pending();
-            self.count = count;
-            self.pending_picker = Some(PickerPrefix::Tree);
-            return None;
-        }
-        if leader && input == K::Char('x') {
-            self.cancel_pending();
-            self.pending_picker = Some(PickerPrefix::CoverageLeader);
-            return None;
-        }
-        if leader && input == K::Char('p') {
-            self.cancel_pending();
-            self.pending_picker = Some(PickerPrefix::PiLeader);
-            return None;
-        }
-        if leader && input == K::Char('n') {
-            self.cancel_pending();
-            self.pending_picker = Some(PickerPrefix::NestLeader);
-            return None;
-        }
-        if leader && self.mode == Mode::Normal && input == K::Char('g') {
-            self.cancel_pending();
-            self.pending_picker = Some(PickerPrefix::GitLeader);
-            return None;
-        }
-        if leader && self.mode == Mode::Normal && input == K::Char('l') {
-            self.cancel_pending();
-            self.pending_picker = Some(PickerPrefix::LazyGit);
-            return None;
-        }
-        if leader && input == K::Char('y') {
-            if matches!(self.mode, Mode::Visual(_)) {
-                self.cancel_pending();
-                return Some(ApplySelection {
+            return match key {
+                LeaderKey::Explorer { left } => Some(Pane(PaneCommand::ContextExplorer { left })),
+                LeaderKey::CloseBuffer => Some(CloseBuffer { force: false }),
+                LeaderKey::ClipboardYank => Some(ApplySelection {
                     operator: Operator::ClipboardYank,
                     register: None,
-                });
-            }
-            self.register = None;
-            self.operator = Some((Operator::ClipboardYank, self.count.take()));
-            return None;
-        }
-        if leader && input == K::Char('r') {
-            // Retired Space r must not fall through to character replacement.
-            self.cancel_pending();
-            return None;
+                }),
+                LeaderKey::Prefix(prefix) => {
+                    self.pending_picker = Some(prefix);
+                    None
+                }
+                LeaderKey::Ignore => None,
+            };
         }
         if let Some(prefix) = self.pending_picker.take() {
             return match (prefix, input) {
@@ -1089,7 +1077,14 @@ impl Modal {
                 (PickerPrefix::Search, K::Char('p')) if self.mode == Mode::Normal => {
                     Some(PickProjects)
                 }
-                (PickerPrefix::Buffer, K::Char('d')) => Some(CloseBuffer { force: false }),
+                (PickerPrefix::Search, K::Char(key @ ('u' | 'U'))) => {
+                    use crate::workspace::CoverageCommand;
+                    Some(Pane(PaneCommand::Coverage(if key == 'u' {
+                        CoverageCommand::Menu
+                    } else {
+                        CoverageCommand::Files
+                    })))
+                }
                 (PickerPrefix::Search, K::Char('w')) if self.mode == Mode::Normal => Some(GrepWord),
                 (PickerPrefix::Search, K::Char(key @ ('l' | 'W'))) if self.mode == Mode::Normal => {
                     Some(LiveGrep {
@@ -1104,8 +1099,8 @@ impl Modal {
                     Some(PickMarkdownHeadings)
                 }
                 (PickerPrefix::Search, K::Char('q')) => Some(PickQuickfix),
-                (PickerPrefix::Tree, K::Char('s')) => {
-                    self.pending_picker = Some(PickerPrefix::Swap);
+                (PickerPrefix::RetiredTreeLeader, K::Char('s')) => {
+                    self.pending_picker = Some(PickerPrefix::RetiredLeaderTail);
                     None
                 }
                 (PickerPrefix::Swap, K::Char(c @ ('p' | 'P' | 'f' | 'F'))) => {
@@ -1118,7 +1113,7 @@ impl Modal {
                         })
                     }
                 }
-                (PickerPrefix::Tree | PickerPrefix::Swap, _) => {
+                (PickerPrefix::Swap, _) => {
                     self.cancel_pending();
                     None
                 }
@@ -1128,16 +1123,10 @@ impl Modal {
                 }
                 (PickerPrefix::Git, K::Char('c')) => Some(PickChangedFiles),
                 (PickerPrefix::Git, K::Char('b')) => Some(PickBranches),
-                (PickerPrefix::GitLeader, K::Char('a')) => Some(GitStageProject),
-                (PickerPrefix::GitLeader, K::Char('d')) => {
-                    Some(Pane(PaneCommand::GitDiff(panes::GitDiffOptions::new(true))))
-                }
                 (PickerPrefix::CoverageLeader, K::Char(key)) => {
                     use crate::workspace::CoverageCommand;
                     let command = match key {
                         'v' | 'u' => CoverageCommand::Mark(key == 'v'),
-                        'x' if self.mode == Mode::Normal => CoverageCommand::Menu,
-                        'f' if self.mode == Mode::Normal => CoverageCommand::Files,
                         's' if self.mode == Mode::Normal => CoverageCommand::ToggleShading,
                         'p' if self.mode == Mode::Normal => CoverageCommand::Pause,
                         'e' if self.mode == Mode::Normal => CoverageCommand::Exclude,
@@ -1478,6 +1467,11 @@ impl Modal {
                         }))
                     }
                     (Mode::Normal, K::Char('d')) => Some(Lookup(LookupKind::Definition)),
+                    (Mode::Normal, K::Char('D')) => {
+                        Some(Pane(PaneCommand::GitDiff(panes::GitDiffOptions::new(true))))
+                    }
+                    (Mode::Normal, K::Char('A')) => Some(GitStageProject),
+                    (Mode::Normal, K::Char('m')) => Some(Pane(PaneCommand::ToggleRenderedMarkdown)),
                     (Mode::Normal, K::Char('q')) => Some(FormatDocument),
                     (Mode::Normal, K::Char(';')) => Some(DiagnosticDetails),
                     (Mode::Normal, K::Char('/')) => Some(GitPreview),
@@ -1774,6 +1768,10 @@ impl Modal {
         }
         if input == K::Char(' ') && self.operator.is_none() {
             self.pending_leader = true;
+            return None;
+        }
+        if input == K::Char('S') && self.mode == Mode::Normal && self.operator.is_none() {
+            self.pending_picker = Some(PickerPrefix::Swap);
             return None;
         }
         if matches!(self.mode, Mode::Visual(_)) {

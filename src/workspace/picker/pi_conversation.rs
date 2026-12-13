@@ -3,16 +3,13 @@ use std::sync::Arc;
 
 use super::{Candidate, Picker, Source, Target};
 use crate::{
-    document::{
-        Document,
-        rendered_markdown::{PiBlock, PiEntryKind, PiTone},
-    },
+    document::{Document, rendered_markdown::PiEntryKind},
     workspace::lookups::Origin,
 };
 
 pub(in crate::workspace) struct Passage {
     pub(in crate::workspace) origin: Origin,
-    pub(in crate::workspace) offset: usize,
+    pub(in crate::workspace) message: u64,
     pub(super) reply: bool,
     pub(super) text: Arc<str>,
     counterpart: Option<Arc<str>>,
@@ -103,58 +100,16 @@ impl Picker {
         document: &Document,
     ) -> Option<Self> {
         let reader = document.rendered_markdown()?;
-        let blocks = &reader.pi_blocks;
         let mut passages: Vec<Passage> = Vec::new();
         let mut prompt = None::<usize>;
-        for entry in &reader.pi_entries {
-            let reply = match entry.kind {
-                PiEntryKind::Assistant => true,
-                PiEntryKind::User => false,
-                _ => continue,
-            };
+        for (entry, ranges) in reader.pi_passages() {
+            let reply = entry.kind == PiEntryKind::Assistant;
             let mut text = String::new();
-            let first = blocks.partition_point(|&(start, _)| start < entry.offset);
-            for (index, &(offset, block)) in blocks.iter().enumerate().skip(first) {
-                let start = match block {
-                    PiBlock::Message(key) if key == entry.key => {
-                        document.line_start(document.line_of(offset) + 1)
-                    }
-                    PiBlock::Body(key, _) if key == entry.key => offset,
-                    PiBlock::Thinking(_) => continue,
-                    _ => break,
-                };
-                let end = blocks
-                    .get(index + 1)
-                    .map_or(document.len(), |&(start, _)| start);
-                if start < end {
-                    let section = document.slice(start..end);
-                    // The next block can be beyond an unowned activity line at
-                    // the live tail. Only consume lines owned by this message.
-                    let (mut body_start, mut body_end) = (start, start);
-                    for line in section.split_inclusive('\n') {
-                        if reader.pi_block_at(body_end) != Some(block) {
-                            break;
-                        }
-                        // Skip the synthetic truncation notice, not user prose.
-                        let leading_notice = body_start == body_end
-                            && (line.trim().is_empty()
-                                || reader.pi_tone_at(body_end) == PiTone::Muted);
-                        body_end += line.len();
-                        if leading_notice {
-                            body_start = body_end;
-                        }
-                    }
-                    let body = section[body_start - start..body_end - start].trim();
-                    if !text.is_empty() && !body.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(body);
+            for range in ranges {
+                if !text.is_empty() {
+                    text.push('\n');
                 }
-            }
-            // An assistant round can contain only calls or thinking. Neither
-            // is a searchable reply, but projected image placeholders are text.
-            if reply && text.is_empty() {
-                continue;
+                text.push_str(&document.slice(range.clone()));
             }
             let text: Arc<str> = text.into();
             let counterpart = if reply {
@@ -169,7 +124,7 @@ impl Picker {
             };
             passages.push(Passage {
                 origin,
-                offset: entry.offset,
+                message: entry.key,
                 reply,
                 text,
                 counterpart,
@@ -256,6 +211,9 @@ impl Picker {
 mod tests {
     use super::*;
     use crate::{
+        document::rendered_markdown::{
+            PiBlock, PiFragment, PiSection, PiTone, render_pi_transcript,
+        },
         editing::Input,
         workspace::{
             Effect, PickerPreview, Workspace,
@@ -286,7 +244,7 @@ mod tests {
     fn open(document: Document) -> Workspace {
         let mut workspace = Workspace::new(document);
         workspace.layout_panes(112, 33);
-        for key in [' ', 'p', 'f'] {
+        for key in [' ', ' ', 'f'] {
             input(&mut workspace, Input::Char(key));
         }
         assert!(workspace.picker().is_some());
@@ -314,8 +272,8 @@ mod tests {
         passage
     }
 
-    fn selected_offset(workspace: &Workspace) -> usize {
-        passage_at(workspace, workspace.picker().unwrap().selection()).offset
+    fn selected_message(workspace: &Workspace) -> u64 {
+        passage_at(workspace, workspace.picker().unwrap().selection()).message
     }
 
     fn preview(workspace: &mut Workspace) -> String {
@@ -388,7 +346,16 @@ mod tests {
                 assert!(exchange.contains("Inspect both paths"));
                 assert!(exchange.contains("Only the first exists."));
                 assert!(!exchange.contains("Recorded payload"));
-                let offset = selected_offset(&workspace);
+                let message = selected_message(&workspace);
+                let offset = workspace
+                    .document
+                    .rendered_markdown()
+                    .unwrap()
+                    .pi_entries
+                    .iter()
+                    .find(|entry| entry.key == message)
+                    .unwrap()
+                    .offset;
                 input(&mut workspace, Input::Enter);
                 assert!(workspace.picker().is_none());
                 assert_eq!(workspace.view.cursor, offset);
@@ -421,9 +388,9 @@ mod tests {
         assert!(workspace.handle(Input::Control('f')).is_none());
         assert_eq!(counts(&workspace), (2, 2));
         input(&mut workspace, Input::Down);
-        let prompt = selected_offset(&workspace);
+        let prompt = selected_message(&workspace);
         assert!(workspace.handle(Input::Control('f')).is_none());
-        assert_eq!(selected_offset(&workspace), prompt);
+        assert_eq!(selected_message(&workspace), prompt);
         assert_eq!(workspace.picker().unwrap().query(), "shared");
 
         // The labels are intentionally duplicated: narrowing and expanding
@@ -436,18 +403,18 @@ mod tests {
         for _ in 0..steps {
             input(&mut workspace, Input::Down);
         }
-        let reply = selected_offset(&workspace);
+        let reply = selected_message(&workspace);
         assert_ne!(reply, prompt);
         assert!(workspace.handle(Input::Control('f')).is_none());
-        assert_ne!(selected_offset(&workspace), reply);
+        assert_ne!(selected_message(&workspace), reply);
         assert!(workspace.handle(Input::Control('f')).is_none());
-        assert_eq!(selected_offset(&workspace), reply);
+        assert_eq!(selected_message(&workspace), reply);
 
         assert!(workspace.handle(Input::Control('f')).is_none());
         input(&mut workspace, Input::Down);
-        let newly_selected = selected_offset(&workspace);
+        let newly_selected = selected_message(&workspace);
         assert!(workspace.handle(Input::Control('f')).is_none());
-        assert_eq!(selected_offset(&workspace), newly_selected);
+        assert_eq!(selected_message(&workspace), newly_selected);
 
         input(&mut workspace, Input::Control('u'));
         input(&mut workspace, Input::Paste("interim note".into()));
@@ -456,6 +423,137 @@ mod tests {
         assert!(exchange.contains("Shared prompt"));
         assert!(exchange.contains("Interim note"));
         assert!(!exchange.contains("Shared reply"));
+    }
+
+    #[test]
+    fn searchable_ranges_ignore_heading_shape_and_notice_styling_even_around_images() {
+        let key = 72;
+        for (heading, tone) in [
+            ("## Pi", PiTone::Muted),
+            ("Renamed speaker\nwith a subtitle", PiTone::Plain),
+        ] {
+            let mut answer = PiSection {
+                block: Some(PiBlock::Message(key)),
+                entries: vec![(key, PiEntryKind::Assistant, Some("reply-id".into()))],
+                fragments: vec![PiFragment::Markdown(heading)],
+                ..PiSection::default()
+            };
+            answer.line("Synthetic lead notice", tone);
+            answer.fragments.push(PiFragment::MessageBody {
+                key,
+                text: "Message truncated in Den. **My own words.**\n\n![diagram β](https://example.invalid/plot.png)\n\nAfter the diagram.",
+                literal: false,
+            });
+            answer.line("Synthetic trailing notice", tone);
+            answer.fragments.push(PiFragment::MessageBody {
+                key,
+                text: "After the notice.",
+                literal: false,
+            });
+            let document = render_pi_transcript([answer], 0).unwrap();
+            let md = document.rendered_markdown().unwrap();
+            let (entry, ranges) = md.pi_passages().next().unwrap();
+            assert_eq!(entry.key, key);
+            assert_eq!(entry.native_id.as_deref(), Some("reply-id"));
+            assert_eq!(ranges.len(), 2);
+            assert_eq!(
+                document.slice(ranges[0].clone()),
+                "Message truncated in Den. My own words.\n[diagram β]\nAfter the diagram."
+            );
+            assert_eq!(document.slice(ranges[1].clone()), "After the notice.");
+            let mut workspace = open(document);
+            input(&mut workspace, Input::Control('f'));
+            assert_eq!(counts(&workspace), (1, 1));
+            input(&mut workspace, Input::Paste("diagram β".into()));
+            assert_eq!(counts(&workspace), (1, 1));
+            assert!(preview(&mut workspace).contains("Message truncated in Den. My own words."));
+            input(&mut workspace, Input::Control('u'));
+            input(&mut workspace, Input::Paste("Synthetic".into()));
+            assert_eq!(counts(&workspace), (0, 1));
+        }
+    }
+
+    #[test]
+    fn folded_and_expanded_thinking_preserve_body_ranges_and_message_identity_on_the_page() {
+        let (mut transcript, mut layout) = history(&[
+            json!({"role":"user", "content":"Outside previous page"}),
+            json!({"role":"assistant", "content":[
+                {"type":"text", "text":"first λ"},
+                {"type":"thinking", "thinking":"internal reasoning only"},
+                {"type":"text", "text":"second β"}
+            ]}),
+            json!({"role":"user", "content":"Outside next page"}),
+        ]);
+        layout.entries = 1..2;
+        let saved = transcript.render_saved(&layout).unwrap();
+        let live = transcript.render(false).unwrap();
+        let expanded = transcript
+            .change_saved_display(&layout, SavedDisplay::Thinking)
+            .unwrap();
+        let live_expanded = transcript.render(true).unwrap();
+        assert!(
+            expanded
+                .snapshot()
+                .to_string()
+                .contains("internal reasoning only")
+        );
+        let mut identity = None;
+        for (saved_page, document) in [
+            (true, saved),
+            (true, expanded),
+            (false, live),
+            (false, live_expanded),
+        ] {
+            let mut workspace = open(document);
+            assert_eq!(counts(&workspace), if saved_page { (0, 0) } else { (2, 2) });
+            input(&mut workspace, Input::Control('f'));
+            assert_eq!(counts(&workspace), if saved_page { (1, 1) } else { (3, 3) });
+            input(&mut workspace, Input::Paste("second β".into()));
+            assert_eq!(workspace.picker().unwrap().len(), 1);
+            let message = selected_message(&workspace);
+            assert_eq!(*identity.get_or_insert(message), message);
+            let preview = preview(&mut workspace);
+            assert!(preview.contains("first λ\nsecond β"));
+            assert!(!preview.contains("internal reasoning"));
+            assert_eq!(preview.contains("No prompt on this page"), saved_page);
+        }
+    }
+
+    #[test]
+    fn saved_plain_text_fallback_exposes_only_the_still_visible_passages() {
+        let wide = format!(
+            "| wide marker {} | other |\n| --- | --- |\n{}\nlast visible β\n",
+            "x".repeat(4096),
+            "| a | β |\n".repeat(600)
+        );
+        let (transcript, mut layout) = history(&[
+            json!({"role":"user", "content":"Not on this page"}),
+            json!({"role":"assistant", "content":wide}),
+        ]);
+        layout.entries = 1..2;
+        let saved = transcript.render_saved(&layout).unwrap();
+        assert!(saved.snapshot().to_string().contains("Showing plain text"));
+        let mut workspace = open(saved);
+        input(&mut workspace, Input::Control('f'));
+        input(&mut workspace, Input::Paste("last visible β".into()));
+        assert_eq!(counts(&workspace), (1, 1));
+        input(&mut workspace, Input::Control('u'));
+        input(&mut workspace, Input::Paste("Showing plain text".into()));
+        assert_eq!(counts(&workspace), (0, 1));
+
+        let live = transcript.render(false).unwrap();
+        assert!(
+            live.snapshot()
+                .to_string()
+                .contains("Some transcript content omitted")
+        );
+        assert!(
+            live.rendered_markdown()
+                .unwrap()
+                .pi_passages()
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

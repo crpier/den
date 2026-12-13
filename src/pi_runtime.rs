@@ -88,7 +88,6 @@ impl PiRuntime {
                 instructions,
                 since,
             },
-            PiRequest::Send(text) => PiAction::Send(text),
             PiRequest::DiscoverCommands(request) => PiAction::DiscoverCommands(request),
             PiRequest::Control(control) => PiAction::Control(control),
             PiRequest::ListModels => PiAction::ListModels,

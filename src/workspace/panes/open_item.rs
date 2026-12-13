@@ -1,5 +1,5 @@
 //! Derive an open item's document policy without consulting the focused window.
-use super::{Document, DocumentId, OpenResult, PaneId, Workspace};
+use super::{Document, DocumentId, OpenResult, PaneId, Workspace, pi::PiWindow, tabs::TabId};
 use crate::workspace::terminals::TerminalProgram;
 use std::path::Path;
 
@@ -23,13 +23,27 @@ enum Kind<'a> {
 pub(super) enum Placement {
     Reusable,
     ExistingWindowOnly,
+    Pi(PiWindow),
 }
 
 impl Placement {
+    pub(super) fn is_text_landing(self) -> bool {
+        !matches!(self, Self::ExistingWindowOnly)
+    }
+
     pub(super) fn missing_window(self) -> &'static str {
         match self {
             Self::Reusable => "Buffer has no window; Enter shows it here",
             Self::ExistingWindowOnly => "Git comparison has no window; reopen with :gitdiff",
+            Self::Pi(_) => "Pi buffer has no window; Enter restores it in the Pi tab",
+        }
+    }
+
+    pub(super) fn require_reusable(self) -> Result<(), &'static str> {
+        match self {
+            Self::Reusable => Ok(()),
+            Self::ExistingWindowOnly => Err("Git comparison can only open in its own window"),
+            Self::Pi(_) => Err("Pi transcript and draft each have one window in the Pi tab"),
         }
     }
 }
@@ -122,6 +136,8 @@ impl Workspace {
     fn resident_item_placement(&self, id: DocumentId) -> Placement {
         if self.panes.diffs.placeholders.contains(&id) {
             Placement::ExistingWindowOnly
+        } else if let Some(window) = self.pi_window_for(id) {
+            Placement::Pi(window)
         } else {
             Placement::Reusable
         }
@@ -134,6 +150,7 @@ impl Workspace {
 
     pub(super) fn window_shows_item(
         &self,
+        tab: TabId,
         pane: PaneId,
         id: DocumentId,
         placement: Placement,
@@ -142,6 +159,7 @@ impl Workspace {
             && match placement {
                 Placement::Reusable => true,
                 Placement::ExistingWindowOnly => self.diff_viewer(pane).is_some(),
+                Placement::Pi(_) => self.owns_pi_tab(tab),
             }
     }
 
@@ -154,7 +172,7 @@ impl Workspace {
             .ok_or("Buffer preview unavailable")?;
         let placement = self.resident_item_placement(id);
         match placement {
-            Placement::Reusable => Ok((document, self.picker_buffer_line(id))),
+            Placement::Reusable | Placement::Pi(_) => Ok((document, self.picker_buffer_line(id))),
             Placement::ExistingWindowOnly => {
                 let (_, pane) = self
                     .find_open_item_window(id, placement)
@@ -172,13 +190,9 @@ impl Workspace {
     }
 
     pub(super) fn reusable_item(&self, id: DocumentId) -> Result<(), &'static str> {
-        match self.item_placement(id) {
-            Some(Placement::Reusable) => Ok(()),
-            Some(Placement::ExistingWindowOnly) => {
-                Err("Git comparison can only open in its own window")
-            }
-            None => Err("This buffer is no longer open"),
-        }
+        self.item_placement(id)
+            .ok_or("This buffer is no longer open")?
+            .require_reusable()
     }
 
     pub(super) fn check_open_landing(&self, target: &OpenResult) -> Result<(), &'static str> {
@@ -200,7 +214,13 @@ impl Workspace {
             .memory
             .alternate
             .map(|alternate| alternate.document)
-            .filter(|&id| id != replaced && recent.contains(&id) && self.reusable_item(id).is_ok())
+            .filter(|&id| {
+                id != replaced
+                    && recent.contains(&id)
+                    && self
+                        .item_placement(id)
+                        .is_some_and(Placement::is_text_landing)
+            })
     }
 
     pub(super) fn window_replacement(
@@ -209,13 +229,15 @@ impl Workspace {
         recent: &[DocumentId],
         replaced: DocumentId,
     ) -> Option<DocumentId> {
-        self.window_alternate(window, recent, replaced).or_else(|| {
-            recent
-                .iter()
-                .rev()
-                .copied()
-                .find(|&id| id != replaced && self.reusable_item(id).is_ok())
-        })
+        self.window_alternate(window, recent, replaced)
+            .filter(|&id| self.reusable_item(id).is_ok())
+            .or_else(|| {
+                recent
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&id| id != replaced && self.reusable_item(id).is_ok())
+            })
     }
 
     /// Run after a window stops showing an item. A window-only item cannot

@@ -98,9 +98,12 @@ fn paint_header(
     let hint = if area.height == 1 && focused {
         " · Resize · Esc draft".to_owned()
     } else if focused {
-        format!(" · {} · Esc draft", panel.action_hint())
+        match panel.selected_origin() {
+            Some(origin) => format!(" · {} · From {origin} · Esc draft", panel.action_hint()),
+            None => format!(" · {} · Esc draft", panel.action_hint()),
+        }
     } else {
-        " · Space pu".to_owned()
+        " · Space Space u".to_owned()
     };
     if x < area.right() {
         frame.buffer_mut().set_stringn(
@@ -130,7 +133,7 @@ fn paint_badge(
         PiQueueKind::Steer => theme.picker_accent,
         PiQueueKind::RemoteFollowUp => theme.overlay_border,
         PiQueueKind::FollowUp => theme.git.added,
-        PiQueueKind::Recovery => theme.virtual_text.warn_foreground,
+        PiQueueKind::Recovery | PiQueueKind::UnsentDraft => theme.virtual_text.warn_foreground,
         PiQueueKind::Compact => theme.syntax.keyword,
     };
     frame.buffer_mut().set_stringn(

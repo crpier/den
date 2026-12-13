@@ -345,7 +345,7 @@ fn picker_project(root: &Path) -> Workspace {
 }
 
 async fn start_project_exploration(w: &mut Workspace) {
-    picker_keys(w, " xx");
+    picker_keys(w, "su");
     input(w, Input::Paste("New · Project".into()));
     input(w, Input::Enter);
     let scan = w.next_coverage_scan(Instant::now()).0.unwrap();
@@ -362,7 +362,7 @@ async fn file_and_exploration_pickers_only_accept_visible_results() {
     for (picker, title) in [
         ("sf", "Git files"),
         (" xe", "Exclude from exploration"),
-        (" xf", "Exploration files"),
+        ("sU", "Exploration files"),
     ] {
         picker_keys(&mut w, picker);
         let wide = frame(&mut terminal, &mut w);
@@ -400,7 +400,7 @@ async fn exploration_acceptance_requests_an_input_fence() {
 
     // A visit can fence Enter before dispatch or guard the open until the
     // frontend can drain the burst on completion.
-    picker_keys(&mut w, " xf");
+    picker_keys(&mut w, "sU");
     input(&mut w, Input::Paste("target".into()));
     frame(&mut terminal, &mut w);
     let fenced = w.picker_accepts_synchronously(&Input::Enter);
@@ -421,7 +421,7 @@ async fn exploration_acceptance_requests_an_input_fence() {
         Some(dir.path().join("target.txt").as_path())
     );
 
-    for picker in [" xf", " xe"] {
+    for picker in ["sU", " xe"] {
         picker_keys(&mut w, picker);
         input(&mut w, Input::Paste("target".into()));
         frame(&mut terminal, &mut w);
@@ -431,7 +431,7 @@ async fn exploration_acceptance_requests_an_input_fence() {
         );
         input(&mut w, Input::Enter);
     }
-    picker_keys(&mut w, " xf");
+    picker_keys(&mut w, "sU");
     input(&mut w, Input::Paste("target".into()));
     let remaining = frame(&mut terminal, &mut w);
     assert!(remaining.contains("No matches"), "{remaining}");
@@ -445,7 +445,7 @@ async fn exploration_acceptance_requests_an_input_fence() {
 fn normal_q_closes_explorations_but_insert_q_edits_its_filter() {
     let mut w = Workspace::new(Document::from_text("first line\nsecond line\n"));
     let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
-    picker_keys(&mut w, "j xxzzQQ");
+    picker_keys(&mut w, "jsuzzQQ");
     let typing = frame(&mut terminal, &mut w);
     assert!(
         typing.contains("Explorations") && typing.contains("zzQQ"),
@@ -470,7 +470,7 @@ fn exploration_keymaps_return_to_the_normal_list_without_replacing_picker_resume
     picker_keys(&mut w, "sf");
     input(&mut w, Input::Paste("target".into()));
     input(&mut w, Input::Control('c'));
-    picker_keys(&mut w, "j xx");
+    picker_keys(&mut w, "jsu");
     input(&mut w, Input::Paste("current file".into()));
     input(&mut w, Input::Escape);
     picker_keys(&mut w, "sk");

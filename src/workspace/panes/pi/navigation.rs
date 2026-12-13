@@ -107,10 +107,17 @@ impl Workspace {
 
     pub(in crate::workspace) fn accept_pi_exchange(&mut self, passage: &Passage) {
         if self.lookup_origin() == passage.origin {
-            self.land_on_pi_entry(passage.offset);
-        } else {
-            self.message = "Pi transcript changed; reopen the conversation picker".into();
+            let offset = self.document.rendered_markdown().and_then(|reader| {
+                reader
+                    .pi_passages()
+                    .find_map(|(entry, _)| (entry.key == passage.message).then_some(entry.offset))
+            });
+            if let Some(offset) = offset {
+                self.land_on_pi_entry(offset);
+                return;
+            }
         }
+        self.message = "Pi transcript changed; reopen the conversation picker".into();
     }
 
     fn pi_block_under_caret(&self) -> Option<PiBlock> {
@@ -184,7 +191,7 @@ impl Workspace {
         };
         self.pi.result = Some(id);
         self.view.pi_reading = true;
-        self.open_pi_reading_snapshot(id);
+        self.switch_window_buffer(id);
         self.view.top_line = 0;
         self.view.wrap_top = None;
         self.land_at(0);

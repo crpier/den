@@ -1,4 +1,4 @@
-use super::{State, Submission, Workspace};
+use super::{State, Workspace};
 use crate::{
     document::Transaction,
     editing::registers::{RegisterKind, RegisterName, RegisterValue},
@@ -14,11 +14,7 @@ impl Workspace {
             return;
         }
         if matches!(self.pi.state, State::Closing | State::Switching)
-            || self.pi.submission
-                == Some(Submission::Buffer(
-                    self.active_document_id(),
-                    self.document.revision(),
-                ))
+            || self.pi_delivering_current_draft()
         {
             self.message = "Wait for the Pi request to finish; draft kept".into();
             return;

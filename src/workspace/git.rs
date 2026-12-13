@@ -414,7 +414,7 @@ impl Workspace {
                     self.git.review = Some(review);
                     self.renew_confirmation();
                 } else {
-                    self.message = "Project staging canceled; press Space ga to review".into();
+                    self.message = "Project staging canceled; press gA to review".into();
                 }
                 return;
             }
@@ -1205,9 +1205,8 @@ mod tests {
         workspace.handle(Input::Paste("unsaved ".into()));
         workspace.handle(Input::Escape);
         let stage = |workspace: &mut Workspace| {
-            assert!(workspace.handle(Input::Char(' ')).is_none());
             assert!(workspace.handle(Input::Char('g')).is_none());
-            workspace.handle(Input::Char('a'))
+            workspace.handle(Input::Char('A'))
         };
         let Some(Effect::GitStage(request)) = stage(&mut workspace) else {
             panic!("expected a project stage request")

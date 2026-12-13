@@ -1,12 +1,6 @@
-use std::path::PathBuf;
-
 use crate::workspace::pi::{self, PiControl, PiModel, PiRequest, PiThinkingLevels};
 
-use super::{
-    DraftKey, Effect, MAX_HELD_DRAFTS, State, Workspace,
-    delivery::{PiQueueKind, empty_draft},
-    questions,
-};
+use super::{DraftAttachment, Effect, State, Workspace, questions};
 
 impl Workspace {
     pub(super) fn pi_can_change_settings(&self) -> bool {
@@ -24,8 +18,8 @@ impl Workspace {
                 self.pi.thinking_pending = true;
             }
             PiControl::New => {
-                if self.pi.held.len() + self.pi.delivery.recovery.len() >= MAX_HELD_DRAFTS {
-                    self.message = "Pi draft storage full; clear or stash a draft first".into();
+                // Reserve room even for an empty draft: edits can arrive during the RPC.
+                if !self.pi_draft_slot_available() {
                     return None;
                 }
                 // Block submission or a second switch until Pi acknowledges this one.
@@ -75,36 +69,17 @@ impl Workspace {
         }
     }
 
-    pub(super) fn finish_pi_fresh_session(&mut self, previous_file: Option<PathBuf>) {
+    pub(super) fn finish_pi_fresh_session(&mut self) {
         if self.pi.state != State::Switching || self.pi.switch_draft.is_some() {
             return;
-        }
-        if Some(self.active_document_id()) == self.pi.draft {
-            self.leave_pi_view_editing();
         }
         self.retire_pi_session_views();
         self.clear_pi_question();
         self.pi.interaction = questions::Interaction::default();
         self.disconnect_pi_delivery();
-        let mut notice = "Fresh Pi session; nothing sent";
-        if self.has_pi_draft() {
-            let draft = self.pi_draft_value();
-            // Pi may report a prospective path before creating a session file.
-            // Don't make those drafts unreachable or seed the new conversation with them.
-            if let Some(path) = previous_file
-                && !self.pi.held.contains_key(&DraftKey::File(path.clone()))
-            {
-                self.pi.held.insert(DraftKey::File(path), draft);
-                notice = "Fresh Pi session; old draft kept for resume";
-            } else {
-                let row = self.pi.delivery.row(PiQueueKind::Recovery, draft);
-                self.pi.delivery.recover(row);
-                notice = "Fresh Pi session; recover the old draft via :piqueue";
-            }
-        }
+        let retained = self.rotate_pi_draft(DraftAttachment::Fresh);
         // Pi's new_session stays in the attached session's logical cwd, even
         // before the new JSONL exists.
-        self.pi.draft_key = None;
         self.pi.session_file = None;
         self.pi.session_id = None;
         self.pi.session_name = None;
@@ -112,12 +87,15 @@ impl Workspace {
         self.pi.model = None;
         self.pi.stats = None;
         self.pi.selection_epoch = self.pi.selection_epoch.wrapping_add(1);
-        self.pi.submitted = false;
         self.pi.state = State::Starting;
         self.pi.cached = pi::starting().ok().map(Box::new);
         self.pi.reset_transcript = true;
-        self.replace_pi_draft(empty_draft());
         self.flush_pi_view();
-        self.message = notice.into();
+        self.message = if retained {
+            "Fresh Pi session; old draft kept, recover via :piqueue"
+        } else {
+            "Fresh Pi session; nothing sent"
+        }
+        .into();
     }
 }

@@ -708,9 +708,7 @@ impl Editor<'_> {
         let cursor = self.view.cursor;
         let mut range = self.document.include_rich_atoms(range);
         if operator == Operator::Change && linewise && !range.is_empty() {
-            let last = self
-                .document
-                .line_of(self.document.previous_grapheme(range.end));
+            let last = *self.document.lines_touched(range.clone()).end();
             range.end = self.document.line_end(last);
         }
         let (mut start, end) = (range.start, range.end);
@@ -723,12 +721,7 @@ impl Editor<'_> {
                 return None;
             }
             let shape = if linewise {
-                let last = if start == end {
-                    end
-                } else {
-                    self.document.previous_grapheme(end)
-                };
-                YankShape::Lines(self.document.line_of(start)..=self.document.line_of(last))
+                YankShape::Lines(self.document.lines_touched(start..end))
             } else {
                 YankShape::Bytes(start..end)
             };

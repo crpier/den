@@ -26,7 +26,7 @@ fn show_pi(workspace: &mut Workspace, cwd: &Path, rows: Vec<PiSection<'_>>) {
     workspace.pi.transcript = Some(id);
     workspace.pi.directory = Some(cwd.to_owned());
     workspace.pi.state = super::super::State::Idle;
-    workspace.open_tab_for(id);
+    assert!(workspace.show_pi_transcript());
     workspace.layout_panes(48, 12);
 }
 

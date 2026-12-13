@@ -303,7 +303,7 @@ fn run(
     let lazygit = matches!(kind, TerminalProgram::LazyGit(_));
     let program = if lazygit {
         resolve_shell(Some("lazygit"), std::env::var_os("PATH").as_deref()).map_err(|_| {
-            io::Error::other("Cannot launch lazygit; :health lazygit; use Space gd for Git changes")
+            io::Error::other("Cannot launch lazygit; :health lazygit; use gD for Git changes")
         })?
     } else {
         resolve_shell(configured_shell, std::env::var_os("PATH").as_deref())?

@@ -44,10 +44,8 @@ impl Editor<'_> {
                 );
                 let mut range = selection.range(self.document, endpoint);
                 if selection.kind == SelectionKind::Linewise && !range.is_empty() {
-                    range.end = self.document.line_end(
-                        self.document
-                            .line_of(self.document.previous_grapheme(range.end)),
-                    );
+                    let last = *self.document.lines_touched(range.clone()).end();
+                    range.end = self.document.line_end(last);
                 }
                 vec![range]
             }
@@ -145,7 +143,7 @@ impl Editor<'_> {
     }
 
     pub(super) fn shift_last_change(&mut self, right: bool) {
-        if let Some(lines) = self.document.last_changed_lines() {
+        if let Some(lines) = self.document.last_changed_lines_for_indent() {
             self.shift_lines(right, lines);
         } else {
             *self.message = "No changed lines in this buffer".into();

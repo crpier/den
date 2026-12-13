@@ -194,7 +194,7 @@ impl TerminalSession {
         }
         if let Some((generation, sequence)) = workspace.take_pi_question_toast() {
             self.toast = Some(toast::Toast::new(
-                "Pi needs an answer · Space pq".into(),
+                "Pi needs an answer · Space Space q".into(),
                 toast::Kind::PiQuestion {
                     generation,
                     sequence,

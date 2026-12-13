@@ -32,7 +32,7 @@ impl Workspace {
             CoverageCommand::Jump { backward } => {
                 let Some((path, line)) = self.coverage_target(backward) else {
                     self.message = if self.active_coverage().is_none() {
-                        "No active exploration; use Space xx"
+                        "No active exploration; use su"
                     } else if backward {
                         "No previous unexplored region"
                     } else {

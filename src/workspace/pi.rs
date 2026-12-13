@@ -64,7 +64,6 @@ pub enum PiRequest {
         instructions: String,
         since: u64,
     },
-    Send(String),
     ListModels,
     SetModel(PiModel),
     Name(String),
@@ -99,7 +98,6 @@ pub enum PiAction {
         instructions: String,
         since: u64,
     },
-    Send(String),
     ListModels,
     SetModel(PiModel),
     Name(String),
@@ -153,6 +151,14 @@ impl PiModel {
     }
 }
 
+/// The native session file was verified off the editing thread. The ID also
+/// prevents restoring a draft into a different session reusing the same path.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PiSavedSession {
+    pub path: PathBuf,
+    pub id: String,
+}
+
 pub struct PiUpdate {
     pub generation: u64,
     pub event: PiEvent,
@@ -168,6 +174,7 @@ pub enum PiEvent {
     Ready,
     Model(Option<PiModel>),
     SessionFile(PathBuf),
+    SessionSaved(PiSavedSession),
     SessionWorkingDirectory(PathBuf),
     HistoryLeaf {
         request: u64,
@@ -181,9 +188,7 @@ pub enum PiEvent {
     SessionStats(Option<PiSessionStats>),
     Models(Result<(Vec<PiModel>, Option<PiModel>), String>),
     ThinkingLevels(Result<PiThinkingLevels, String>),
-    FreshSession {
-        previous_file: Option<PathBuf>,
-    },
+    FreshSession,
     Queue {
         steering: Vec<String>,
         follow_up: Vec<String>,
@@ -207,8 +212,6 @@ pub enum PiEvent {
         window: Option<u64>,
         automatic: u64,
     },
-    Accepted,
-    Rejected(String),
     DispatchFailed(PiAction),
     Notice(String),
     Feedback {
@@ -261,15 +264,20 @@ struct Turn {
     running: bool,
     compacting: bool,
     remote_pending: bool,
-    settled_before_ack: bool,
     pending: Option<Deadline>,
     abort_pending: Option<String>,
     preflight: Option<(String, PiAction)>,
-    prompt: Option<(String, Option<u64>)>,
+    prompt: Option<PendingPrompt>,
     compact: Option<ManualCompact>,
     steer: Option<Steering>,
     sequence: u64,
     dialog: Dialog,
+}
+
+struct PendingPrompt {
+    wire: String,
+    id: u64,
+    settled: bool,
 }
 
 struct ManualCompact {
@@ -330,18 +338,32 @@ impl Turn {
         Ok(())
     }
 
-    async fn prompt(
-        &mut self,
-        writer: &mut ChildStdin,
-        mut command: Value,
-        id: Option<u64>,
-    ) -> io::Result<()> {
+    fn begin_prompt(&mut self, delivery: PiDelivery) -> Value {
         let wire = self.wire_id("prompt");
-        command["id"] = json!(wire);
-        self.settled_before_ack = false;
-        self.prompt = Some((wire, id));
+        let command = delivery.message.wire("prompt", &wire);
+        self.prompt = Some(PendingPrompt {
+            wire,
+            id: delivery.id,
+            settled: false,
+        });
         self.expect("prompt");
-        write(writer, command).await
+        command
+    }
+
+    fn take_prompt_response(&mut self, wire: &str) -> Option<PendingPrompt> {
+        if self.prompt.as_ref()?.wire == wire && self.completed("prompt") {
+            self.prompt.take()
+        } else {
+            None
+        }
+    }
+
+    fn settle(&mut self) {
+        self.running = false;
+        self.abort_pending = None;
+        if let Some(prompt) = &mut self.prompt {
+            prompt.settled = true;
+        }
     }
 
     fn resume_command_timeout(&mut self) {
@@ -375,7 +397,6 @@ fn delivery_refused(action: PiAction, reason: String, busy: bool) -> PiEvent {
         PiAction::Switch(_) => PiEvent::SwitchRefused { reason, busy },
         PiAction::Close | PiAction::Quit => PiEvent::CloseRefused { reason, busy },
         PiAction::Control(control) => controls::failure(control, &reason, busy),
-        PiAction::Send(_) => PiEvent::Rejected(reason),
         _ => PiEvent::Notice(reason),
     }
 }
@@ -460,7 +481,7 @@ async fn run_child(
     let mut leaf_query: Option<LeafQuery> = None;
     let mut refresh_saved = true;
     let mut saved_pending = false;
-    let mut session_file = None;
+    let mut session_file = session_directory::SessionFile::default();
     let (mut saved_tx, mut saved_rx) = mpsc::channel(1);
     let mut pending_control: Option<(String, PiControl, Option<String>)> = None;
     let mut redraw = tokio::time::interval(Duration::from_millis(100));
@@ -626,7 +647,7 @@ async fn run_child(
                         write(&mut writer, command).await?;
                     }
                 }
-                Some(action @ (PiAction::Deliver(_) | PiAction::CompactCheck { .. } | PiAction::Send(_) | PiAction::Close | PiAction::Quit | PiAction::SetModel(_))) => {
+                Some(action @ (PiAction::Deliver(_) | PiAction::CompactCheck { .. } | PiAction::Close | PiAction::Quit | PiAction::SetModel(_))) => {
                     if turn.busy() {
                         let _ = report(PiEvent::Busy).await;
                         let reason = match &action {
@@ -739,14 +760,8 @@ async fn run_child(
                                         let next_model = PiModel::parse(&data["model"]);
                                         context.model_window = data["model"]["contextWindow"].as_u64().filter(|&window| window > 0);
                                         if id == "state" { refresh_stats = true; }
-                                        if let Some(path) = saved_session_file(data) {
-                                            if session_file.as_ref() != Some(&path) {
-                                                if let Some(directory) = session_directory::read(path.clone()).await {
-                                                    let _ = report(PiEvent::SessionWorkingDirectory(directory)).await;
-                                                }
-                                                let _ = report(PiEvent::SessionFile(path.clone())).await;
-                                            }
-                                            session_file = Some(path);
+                                        for event in session_file.observe(data).await {
+                                            let _ = report(event).await;
                                         }
                                         let _ = report(PiEvent::SessionInfo {
                                             id: data["sessionId"].as_str().filter(|id| !id.is_empty()).map(brief),
@@ -779,11 +794,8 @@ async fn run_child(
                                                     if let Err(reason) = delivery.message.validate_model(model.as_ref()) {
                                                         let _ = report(PiEvent::Delivered { id: delivery.id, result: Err(reason.into()) }).await;
                                                     } else {
-                                                        turn.prompt(&mut writer, delivery.message.wire("prompt", ""), Some(delivery.id)).await?;
+                                                        write(&mut writer, turn.begin_prompt(delivery)).await?;
                                                     }
-                                                }
-                                                Some(PiAction::Send(text)) => {
-                                                    turn.prompt(&mut writer, json!({"type":"prompt","message":text}), None).await?;
                                                 }
                                                 Some(PiAction::Close | PiAction::Quit) => closing = true,
                                                 Some(PiAction::Switch(target)) => {
@@ -836,11 +848,10 @@ async fn run_child(
                                     }
                                     Some(id) if stats_pending.as_ref().is_some_and(|(key, _)| key == id) => {
                                         stats_pending = None;
-                                        if success && let Some(path) = saved_session_file(&message["data"]) {
-                                            if session_file.as_ref() != Some(&path) {
-                                                let _ = report(PiEvent::SessionFile(path.clone())).await;
+                                        if success {
+                                            for event in session_file.observe(&message["data"]).await {
+                                                let _ = report(event).await;
                                             }
-                                            session_file = Some(path);
                                         }
                                         if !refresh_stats {
                                             if success {
@@ -870,12 +881,8 @@ async fn run_child(
                                             } else {
                                                 match control.finish(&message["data"], current, busy) {
                                                     ControlReply::Fresh => {
-                                                        let previous_file = match session_file.take() {
-                                                            Some(path) if tokio::time::timeout(Duration::from_secs(1), tokio::fs::metadata(&path)).await
-                                                                .is_ok_and(|result| result.is_ok_and(|metadata| metadata.is_file())) => Some(path),
-                                                            _ => None,
-                                                        };
-                                                        let _ = report(PiEvent::FreshSession { previous_file }).await;
+                                                        session_file = session_directory::SessionFile::default();
+                                                        let _ = report(PiEvent::FreshSession).await;
                                                         transcript = Transcript::default();
                                                         metrics = TurnMetrics::default();
                                                         context = ContextAfterCompaction::default();
@@ -919,12 +926,12 @@ async fn run_child(
                                             let _ = report(PiEvent::Notice(format!("Cannot change Pi model: {}", error()))).await;
                                         }
                                     }
-                                    Some(id) if turn.prompt.as_ref().is_some_and(|(wire, _)| id == wire) && turn.completed("prompt") => {
-                                        let delivery = turn.prompt.take().and_then(|(_, id)| id);
+                                    Some(id) if turn.prompt.as_ref().is_some_and(|prompt| id == prompt.wire) => {
+                                        let Some(prompt) = turn.take_prompt_response(id) else { continue; };
                                         let result = if success {
                                             match message["data"]["disposition"].as_str() {
                                                 Some("started" | "queued") => {
-                                                    if !turn.settled_before_ack {
+                                                    if !prompt.settled {
                                                         turn.running = true;
                                                         context.compacted_last = false;
                                                     }
@@ -941,12 +948,7 @@ async fn run_child(
                                             }
                                             Ok(())
                                         } else { Err(error()) };
-                                        let event = match (delivery, result) {
-                                            (Some(id), result) => PiEvent::Delivered { id, result },
-                                            (None, Ok(())) => PiEvent::Accepted,
-                                            (None, Err(error)) => PiEvent::Rejected(error),
-                                        };
-                                        let _ = report(event).await;
+                                        let _ = report(PiEvent::Delivered { id: prompt.id, result }).await;
                                     }
                                     Some(id) if turn.steer.as_ref().is_some_and(|steer| id == steer.wire) => {
                                         if let Some(steer) = turn.steer.take() {
@@ -983,9 +985,7 @@ async fn run_child(
                             }
                             Some("agent_start") => turn.running = true,
                             Some("agent_settled") => {
-                                turn.running = false;
-                                turn.abort_pending = None;
-                                turn.settled_before_ack = true;
+                                turn.settle();
                                 transcript.settled();
                                 if let Some((at, stats)) = metrics.finish(now, std::time::SystemTime::now()) {
                                     transcript.turn_stats(at, stats);
@@ -1091,7 +1091,7 @@ async fn run_child(
             && stats_pending.is_none()
             && refresh_saved
             && !saved_pending
-            && let Some(path) = session_file.clone()
+            && let Some(path) = session_file.path.clone()
         {
             refresh_saved = false;
             saved_pending = true;
@@ -1138,13 +1138,6 @@ fn keep_diagnostic(size: io::Result<usize>, scratch: &[u8], diagnostic: &mut Str
         *diagnostic = brief(line);
     }
     true
-}
-
-fn saved_session_file(value: &Value) -> Option<PathBuf> {
-    value["sessionFile"]
-        .as_str()
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
 }
 
 fn thinking(model: &Value, value: &Value) -> Option<String> {

@@ -91,19 +91,40 @@ pub(super) fn paint_question(
             );
             let text_height = body.height.saturating_sub(1);
             let last_start = rows.len().saturating_sub(usize::from(text_height));
-            let help = match (text_height, last_start, body.width) {
-                (0, _, _) => "Resize · Esc",
-                (_, 0, 24..) => "y Yes · n No · Esc Cancel",
-                (_, 0, _) => "y / n · Esc",
-                (_, _, 33..) => "y Yes · n No · Esc Cancel · j/k Scroll",
-                _ => "y/n Esc · ↑↓",
+            let start = first_row.min(last_start);
+            let question_rows = rows
+                .into_iter()
+                .skip(start)
+                .take(usize::from(text_height))
+                .collect::<Vec<_>>();
+            let body_width = usize::from(body.width);
+            let actions = if last_start == 0 {
+                ["y Yes · n No · Esc Cancel", "y / n · Esc", "y/n Esc"]
+            } else {
+                [
+                    "y Yes · n No · Esc Cancel · j/k Scroll",
+                    "y/n Esc · ↑↓",
+                    "y/n Esc",
+                ]
+            };
+            let actions = actions
+                .into_iter()
+                .find(|label| display_width(label, 0) <= body_width)
+                .filter(|_| {
+                    question_rows
+                        .iter()
+                        .any(|row| (1..=body_width).contains(&row.width()))
+                });
+            let decision = workspace.confirmation();
+            let warming_up = workspace.confirmation_warming_up();
+            let help = match (actions, warming_up) {
+                (Some(actions), false) => actions,
+                (Some(_), true) if body_width >= 10 => "Esc Cancel",
+                (None, _) if body_width >= 12 => "Resize · Esc",
+                _ => "Esc",
             };
             frame.render_widget(
-                Paragraph::new(
-                    rows.into_iter()
-                        .skip(first_row.min(last_start))
-                        .collect::<Vec<_>>(),
-                ),
+                Paragraph::new(question_rows),
                 Rect {
                     height: text_height,
                     ..body
@@ -116,6 +137,8 @@ pub(super) fn paint_question(
                 theme,
             );
             workspace.layout_pi_confirmation(last_start);
+            workspace
+                .report_confirmation_drawn(decision.filter(|_| actions.is_some() && !warming_up));
             (Some(rect), None)
         }
         PiQuestionView::Input {

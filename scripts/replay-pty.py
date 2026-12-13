@@ -1330,7 +1330,7 @@ def feedback_handoff(binary, root, output):
         session.send(b'qu', drain=False)
         session.wait_until(lambda: 'NORMAL  draft.md' in screen.display[-1]
                            and '[+]' not in screen.display[-1], 'clean status after undo')
-        session.send(b' ga', drain=False)
+        session.send(b'gA', drain=False)
         wait('Project changes staged from disk')
         session.send(b':gitdiffall --staged\r', drain=False)
         wait('Staged changes')

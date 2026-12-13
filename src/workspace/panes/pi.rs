@@ -1,11 +1,7 @@
 //! Den owns focus and drafts; the Pi subprocess owns the conversation.
 use crate::{
     document::{Document, rendered_markdown::PiBlock},
-    editing::{
-        Command, Input, Mode, Placement,
-        panes::{Axis, PiCommand},
-        registers::RegisterValue,
-    },
+    editing::{Command, Input, Mode, Placement, panes::PiCommand, registers::RegisterValue},
     workspace::{
         DocumentId, DocumentView, Effect, Routing, Workspace,
         pi::{self, PiEvent, PiRequest, PiResume, PiUpdate},
@@ -18,15 +14,13 @@ use super::{
     position_after_render,
     tabs::TabId,
 };
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 mod annotations;
 mod commands;
 mod controls;
 mod delivery;
+mod drafts;
 pub(super) mod file_reference;
 pub(in crate::workspace) mod history;
 mod navigation;
@@ -34,33 +28,16 @@ mod questions;
 mod queue;
 mod session_info;
 mod stash;
+mod windows;
+
+pub(super) use windows::PiWindow;
 
 pub(crate) use delivery::PiQueueKind;
-use delivery::{Delivery, PiQueueRow, draft_document, draft_snapshot, empty_draft};
+use delivery::{Delivery, DraftOrigin, PiQueueRow, draft_document, draft_snapshot, empty_draft};
+use drafts::DraftAttachment;
 
 pub(crate) use questions::PiQuestionView;
 pub(crate) use queue::{PiQueuePanel, PiQueueRowLabel};
-
-const MAX_HELD_DRAFTS: usize = 64;
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum DraftKey {
-    New(PathBuf),
-    File(PathBuf),
-    Id(PathBuf, String),
-}
-
-impl DraftKey {
-    fn requested(directory: &Path, session: Option<&str>) -> Self {
-        match session {
-            None => Self::New(directory.to_owned()),
-            Some(name) if name.contains('/') || name.ends_with(".jsonl") => {
-                Self::File(directory.join(name))
-            }
-            Some(id) => Self::Id(directory.to_owned(), id.to_owned()),
-        }
-    }
-}
 
 #[derive(Default)]
 pub(in crate::workspace) struct Pi {
@@ -71,6 +48,7 @@ pub(in crate::workspace) struct Pi {
     cached: Option<Box<Document>>,
     tab: Option<TabId>,
     reading_pane: Option<PaneId>,
+    draft_pane: Option<PaneId>,
     interaction: questions::Interaction,
     commands: commands::Catalog,
     annotation: Option<Box<annotations::AnnotationOverlay>>,
@@ -78,14 +56,10 @@ pub(in crate::workspace) struct Pi {
     result: Option<DocumentId>,
     draft: Option<DocumentId>,
     parked_draft: Option<RegisterValue>,
-    draft_key: Option<DraftKey>,
-    held: BTreeMap<DraftKey, RegisterValue>,
+    drafts: drafts::Drafts,
     switch_draft: Option<RegisterValue>,
     session_file: Option<PathBuf>,
     history: history::History,
-    submitted: bool,
-    submission: Option<Submission>,
-    submission_snapshot: Option<(PiQueueRow, bool)>,
     delivery: Delivery,
     queue: queue::Queue,
     quit: Option<Quit>,
@@ -112,12 +86,6 @@ struct PiViewport {
 enum Quit {
     Requested,
     Sent,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Submission {
-    Buffer(DocumentId, u64),
-    Parked,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -276,8 +244,7 @@ impl Workspace {
             self.message = "Wait for Pi to settle before switching sessions".into();
             return None;
         }
-        if self.has_pi_draft() && self.pi.held.len() >= MAX_HELD_DRAFTS {
-            self.message = "Pi draft storage full; clear or send the current draft first".into();
+        if attached && self.has_pi_draft() && !self.pi_draft_slot_available() {
             return None;
         }
         let directory = self.pi_directory()?;
@@ -303,6 +270,15 @@ impl Workspace {
         session: Option<String>,
         focus: bool,
     ) -> Option<PiRequest> {
+        let fresh = session.is_none();
+        let keep_here = fresh && self.returns_to_unsent_pi_draft(&directory);
+        // Finish any late draft edit before testing the budget or moving focus.
+        if self.pi.draft == Some(self.active_document_id()) {
+            self.leave_pi_view_editing();
+        }
+        if !keep_here && self.has_pi_draft() && !self.pi_draft_slot_available() {
+            return None;
+        }
         let document = match pi::starting() {
             Ok(document) => document,
             Err(error) => {
@@ -323,23 +299,20 @@ impl Workspace {
         self.pi.generation = self.pi.generation.wrapping_add(1);
         self.pi.selection_epoch = self.pi.selection_epoch.wrapping_add(1);
         self.pi.state = State::Starting;
+        let attachment = if keep_here {
+            DraftAttachment::ReopenUnsent
+        } else if fresh {
+            DraftAttachment::Fresh
+        } else {
+            DraftAttachment::Resume
+        };
+        let retained = self.rotate_pi_draft(attachment);
         // On resume Pi resolves IDs and uses the saved cwd, not the spawn cwd.
-        self.pi.directory = session.is_none().then(|| directory.clone());
-        if let Some(key) = self.pi.draft_key.take()
-            && self.has_pi_draft()
-        {
-            self.pi.held.insert(key, self.pi_draft_value());
-        }
-        let key = DraftKey::requested(&directory, session.as_deref());
-        let draft = self.pi.held.remove(&key).unwrap_or_else(empty_draft);
-        self.pi.draft_key = Some(key);
+        self.pi.directory = fresh.then(|| directory.clone());
         self.pi.session_file = None;
-        self.pi.submitted = false;
-        // Never allow undo to cross a conversation boundary.
-        if self.pi.draft == Some(self.active_document_id()) {
-            self.leave_pi_view_editing();
+        if retained {
+            self.message = "Previous Pi draft kept; recover via :piqueue".into();
         }
-        self.replace_pi_draft(draft);
         if focus {
             self.focus_pi_draft();
         }
@@ -379,126 +352,6 @@ impl Workspace {
         self.open_pi(Some(path.to_owned()))
     }
 
-    pub(crate) fn is_pi_tab(&self) -> bool {
-        self.pi.tab == Some(self.active_tab_id())
-    }
-
-    fn focus_pi_window(&mut self, document: DocumentId) -> bool {
-        if !self.is_pi_tab() {
-            return false;
-        }
-        let Some(pane) = self
-            .panes
-            .ids()
-            .into_iter()
-            .find(|&pane| self.pane_document_id(pane) == Some(document))
-        else {
-            return false;
-        };
-        self.leave_quickfix_window();
-        if pane != self.active_pane() {
-            self.focus_existing_pane(pane);
-        }
-        true
-    }
-
-    fn show_pi_transcript(&mut self) -> bool {
-        self.flush_pi_view();
-        let Some(id) = self
-            .pi
-            .transcript
-            .filter(|&id| self.document_by_id(id).is_some())
-        else {
-            self.message = "No Pi transcript available; open :pi".into();
-            return false;
-        };
-        if let Some(tab) = self.pi.tab
-            && self.focus_tab(tab)
-        {
-            if !self.focus_pi_window(id) && !self.restore_pi_reading_pane(id) {
-                return false;
-            }
-            self.pi.reading_pane = Some(self.active_pane());
-            return true;
-        }
-        let reuse = self.document.is_empty()
-            && !self.document.is_dirty()
-            && self.document.path().is_none()
-            && self.document.read_only_reason().is_none()
-            && !self.document.is_pi_draft()
-            && self.pane_count() == 1;
-        if reuse {
-            self.switch_window_buffer(id);
-        } else if self.can_add_tab() {
-            self.open_tab_for(id);
-        } else {
-            return false;
-        }
-        self.pi.tab = Some(self.active_tab_id());
-        self.pi.reading_pane = Some(self.active_pane());
-        true
-    }
-
-    fn restore_pi_reading_pane(&mut self, transcript: DocumentId) -> bool {
-        self.leave_quickfix_window();
-        let windows = self.panes.ids();
-        let active = self.active_pane();
-        let can_show = |&pane: &PaneId| self.pane_document_id(pane) != self.pi.draft;
-        let pane = self
-            .pi
-            .reading_pane
-            .filter(|pane| windows.contains(pane))
-            .filter(can_show)
-            .or_else(|| can_show(&active).then_some(active))
-            .or_else(|| windows.into_iter().find(can_show));
-        if let Some(pane) = pane {
-            if pane != self.active_pane() {
-                self.focus_existing_pane(pane);
-            }
-            self.switch_window_buffer(transcript);
-        } else {
-            // The reader was closed manually. Reopen it without replacing the draft.
-            let Some(tree) = self.panes.split_tree(Axis::Rows) else {
-                self.message =
-                    "Resize the Pi window to show the transcript next to the draft".into();
-                return false;
-            };
-            let position = self.panes.documents[&transcript].position;
-            self.split_pane(tree, transcript, position.into());
-        }
-        true
-    }
-
-    fn open_pi_reading_snapshot(&mut self, id: DocumentId) {
-        if self.is_pi_tab() {
-            self.pi.reading_pane = Some(self.active_pane());
-        }
-        self.switch_window_buffer(id);
-    }
-
-    fn focus_pi_draft(&mut self) -> bool {
-        if let Some(tab) = self.pi.tab
-            && self.focus_tab(tab)
-            && let Some(id) = self.pi.draft
-            && self.focus_pi_window(id)
-        {
-            return true;
-        }
-        if !self.show_pi_transcript() {
-            return false;
-        }
-        let Some(tree) = self.panes.split_tree(Axis::Rows) else {
-            self.message = "Resize the Pi window, then use :piprompt".into();
-            return false;
-        };
-        let id = self.pi_draft_buffer();
-        let position = self.panes.documents[&id].position;
-        self.split_pane(tree, id, position.into());
-        self.resize_pane(Axis::Rows, |height| height.min(6));
-        self.prepare_active_viewport();
-        true
-    }
-
     fn pi_draft_buffer(&mut self) -> DocumentId {
         if let Some(id) = self
             .pi
@@ -510,12 +363,10 @@ impl Workspace {
         let draft = draft_document(&self.pi.parked_draft.take().unwrap_or_else(empty_draft));
         let id = self.register_open_document(draft, false).0;
         self.pi.draft = Some(id);
-        if self.pi.submission == Some(Submission::Parked) {
-            self.pi.submission = Some(Submission::Buffer(
-                id,
-                self.panes.documents[&id].document.revision(),
-            ));
-        }
+        self.pi.delivery.move_draft_origin(
+            DraftOrigin::Parked,
+            DraftOrigin::Buffer(id, self.panes.documents[&id].document.revision()),
+        );
         id
     }
 
@@ -539,9 +390,7 @@ impl Workspace {
         }
     }
 
-    // Pi resolves IDs (including prefixes) to native paths. A fresh chat has
-    // no resumable file until a prompt has been accepted.
-    fn identify_pi_draft(&mut self, path: PathBuf) {
+    fn report_pi_session_file(&mut self, path: PathBuf) {
         if self
             .pi
             .session_file
@@ -550,32 +399,7 @@ impl Workspace {
         {
             self.retire_pi_session_views();
         }
-        self.pi.session_file = Some(path.clone());
-        let key = DraftKey::File(path);
-        // A fresh in-process session has no previous draft to restore.
-        if self.pi.draft_key.is_none() {
-            self.pi.draft_key = Some(key);
-            return;
-        }
-        if (!self.pi.submitted && matches!(self.pi.draft_key, Some(DraftKey::New(_))))
-            || self.pi.draft_key.as_ref() == Some(&key)
-        {
-            return;
-        }
-        if self.pi.held.contains_key(&key) && self.has_pi_draft() {
-            self.message =
-                "Pi draft already edited; resume by file path to recover the other draft".into();
-            return;
-        }
-        if let Some(text) = self.pi.held.remove(&key) {
-            self.replace_pi_draft(text);
-            self.message = "Restored Pi draft from memory".into();
-        }
-        self.pi.draft_key = Some(key);
-    }
-
-    pub(super) fn has_unsent_pi_drafts(&self) -> bool {
-        self.has_pi_draft() || !self.pi.held.is_empty() || !self.pi.delivery.recovery.is_empty()
+        self.pi.session_file = Some(path);
     }
 
     fn has_pi_draft(&self) -> bool {
@@ -613,9 +437,10 @@ impl Workspace {
 
     pub(super) fn park_pi_document(&mut self, id: DocumentId, document: Document) {
         if document.is_pi_draft() {
-            if self.pi.submission == Some(Submission::Buffer(id, document.revision())) {
-                self.pi.submission = Some(Submission::Parked);
-            }
+            self.pi.delivery.move_draft_origin(
+                DraftOrigin::Buffer(id, document.revision()),
+                DraftOrigin::Parked,
+            );
             self.pi.draft = None;
             self.pi.parked_draft = Some(draft_snapshot(&document));
         } else if self.pi.transcript == Some(id) {
@@ -682,7 +507,8 @@ impl Workspace {
             }
             PiEvent::Busy => {}
             PiEvent::Model(model) => self.pi.model = model,
-            PiEvent::SessionFile(path) => self.identify_pi_draft(path),
+            PiEvent::SessionFile(path) => self.report_pi_session_file(path),
+            PiEvent::SessionSaved(session) => self.confirm_pi_draft_home(session),
             PiEvent::SessionWorkingDirectory(path) => self.pi.directory = Some(path),
             PiEvent::HistoryLeaf { request, result } => {
                 self.finish_pi_history_leaf(request, result)
@@ -702,15 +528,17 @@ impl Workspace {
                 self.finish_pi_models_picker(self.pi.selection_epoch, result);
             }
             PiEvent::ThinkingLevels(result) => self.finish_pi_thinking(result),
-            PiEvent::FreshSession { previous_file } => {
-                self.finish_pi_fresh_session(previous_file);
+            PiEvent::FreshSession => {
+                self.finish_pi_fresh_session();
                 self.update_pi_commands_picker();
             }
             PiEvent::Queue {
                 steering,
                 follow_up,
             } => self.pi.delivery.remote(steering, follow_up),
-            PiEvent::Delivered { id, result } => self.complete_pi_submission(Some(id), result),
+            PiEvent::Delivered { id, result } => {
+                self.complete_pi_submission(id, result);
+            }
             PiEvent::FollowUpDeferred(id) => self.pi_follow_up_deferred(id),
             PiEvent::CompactChecked { id, result } => {
                 return self
@@ -724,16 +552,14 @@ impl Workspace {
                 window,
                 automatic,
             } => self.pi_context_compacted(estimated, window, automatic),
-            PiEvent::Accepted => self.complete_pi_submission(None, Ok(())),
-            PiEvent::Rejected(error) => self.complete_pi_submission(None, Err(error)),
             PiEvent::DispatchFailed(action) => {
                 match action {
                     pi::PiAction::Deliver(delivery) => {
-                        self.complete_pi_submission(
-                            Some(delivery.id),
+                        let kind = self.complete_pi_submission(
+                            delivery.id,
                             Err("Pi could not receive the request".into()),
-                        );
-                        if delivery.kind != pi::PiDeliveryKind::Steer {
+                        )?;
+                        if kind != pi::PiDeliveryKind::Steer {
                             self.pi_ready();
                         }
                         return self.next_pi_delivery();
@@ -748,14 +574,6 @@ impl Workspace {
                     pi::PiAction::Compact { id, .. } => {
                         self.pi_compact_finished(
                             id,
-                            Err("Pi could not receive the request".into()),
-                        );
-                        self.pi_ready();
-                        return self.next_pi_delivery();
-                    }
-                    pi::PiAction::Send(_) => {
-                        self.complete_pi_submission(
-                            None,
                             Err("Pi could not receive the request".into()),
                         );
                         self.pi_ready();
@@ -843,10 +661,10 @@ impl Workspace {
                 self.message = reason;
             }
             PiEvent::SwitchClosed(target) => {
-                let original = self.pi.switch_draft.take();
-                self.disconnect_pi();
                 // The user can keep editing while the old process runs shutdown hooks.
-                if original != Some(self.pi_draft_value()) {
+                let unchanged = self.pi.switch_draft.as_ref() == Some(&self.pi_draft_value());
+                self.disconnect_pi();
+                if !unchanged {
                     self.message = "Pi switch canceled: the original session closed and your new draft was kept".into();
                 } else {
                     return self.start_pi(target.directory, Some(target.session), false);
@@ -880,19 +698,17 @@ impl Workspace {
         if focused {
             self.leave_pi_view_editing();
         }
-        // If the live buffer was explicitly closed, recover its cached view only
-        // when there is a snapshot window to refill.
-        if self.pi.tab.is_some()
-            && self.pi.transcript.is_none()
-            && (focused || self.panes.tabs.parked_view_for(id).is_some())
-        {
+        // Only the owning reader returns to the live transcript. A snapshot
+        // opened in another window gets an ordinary buffer replacement.
+        let reader = self
+            .pi
+            .reading_pane
+            .filter(|&pane| self.pane_document_id(pane) == Some(id));
+        if reader.is_some() && self.pi.transcript.is_none() {
             self.flush_pi_view();
         }
-        let replacement = self.pi.tab.zip(self.pi.transcript);
-        let active = replacement
-            .filter(|&(tab, _)| tab == self.active_tab_id())
-            .map(|(_, document)| document);
-        self.unload_buffer_in_active_tab(id, active);
+        let replacement = reader.zip(self.pi.transcript);
+        self.unload_buffer_in_active_tab(id, replacement);
         self.unload_buffer_in_parked_tabs(id, replacement);
         self.drop_parked_buffer(id);
     }
@@ -905,6 +721,7 @@ impl Workspace {
     }
 
     fn disconnect_pi(&mut self) {
+        self.remember_disconnected_pi_draft();
         self.retire_pi_session_views();
         self.clear_pi_question();
         self.pi.interaction = questions::Interaction::default();

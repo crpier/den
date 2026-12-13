@@ -89,7 +89,7 @@ impl Workspace {
             notified: false,
         });
         // Never interrupt a text edit, a pending operator/prefix, a macro, or
-        // another overlay. Explicit Space pq also works from another tab.
+        // another overlay. Explicit Space Space q also works from another tab.
         if self.is_pi_tab()
             && (self.document.is_pi() || self.document.is_pi_draft())
             && self.editor_navigation_focused()
@@ -182,6 +182,10 @@ impl Workspace {
                     options,
                 ));
             }
+            if matches!(pending.presentation, Some(Presentation::Confirm { .. })) {
+                // The retry must be redrawn and armed before another answer.
+                self.renew_confirmation();
+            }
             self.message = "Pi input is busy; try answering again".into();
         }
     }
@@ -221,6 +225,12 @@ impl Workspace {
     pub fn pi_question_input_sequence(&self) -> Option<u64> {
         self.pi_presentation()?;
         Some(self.pi.interaction.pending.as_ref()?.question.sequence)
+    }
+
+    pub(in crate::workspace) fn pi_confirmation_identity(&self) -> Option<(u64, u64)> {
+        let pending = self.pi.interaction.pending.as_ref()?;
+        (!pending.sent && matches!(pending.presentation, Some(Presentation::Confirm { .. })))
+            .then_some((self.pi.generation, pending.question.sequence))
     }
 
     pub(in crate::workspace) fn pi_reply_has_focus(&self) -> bool {
@@ -329,29 +339,38 @@ impl Workspace {
                     *first_row = first_row.saturating_sub(1);
                     return None;
                 }
-                Input::Char('y' | 'Y') => PiAnswer::Confirmed(true),
-                Input::Char('n' | 'N') => PiAnswer::Confirmed(false),
+                Input::Char(key @ ('y' | 'Y' | 'n' | 'N'))
+                    if self.confirmation_choices_visible() =>
+                {
+                    PiAnswer::Confirmed(matches!(key, 'y' | 'Y'))
+                }
                 Input::Escape => PiAnswer::Cancelled,
                 _ => return None, // No implicit default on Enter.
             },
             Presentation::Input(editor) => {
+                let mut session = EditSession::new(
+                    &mut self.registers,
+                    &mut self.macro_slots,
+                    &mut self.usage.delta,
+                );
                 if editor.dismisses(&input) && editor.editor.prompt.is_none() {
                     PiAnswer::Cancelled
                 } else if input == Input::Enter
                     && editor.editor.prompt.is_none()
                     && !editor.editor.modal.rejecting_insert()
                 {
+                    editor.finish_expanding_insert(&mut session).ok()?;
                     PiAnswer::Text(editor.text().to_owned())
                 } else {
-                    let mut session = EditSession::new(
-                        &mut self.registers,
-                        &mut self.macro_slots,
-                        &mut self.usage.delta,
-                    );
                     return editor.handle(input, &mut session).0;
                 }
             }
             Presentation::Editor(editor) => {
+                let mut session = EditSession::new(
+                    &mut self.registers,
+                    &mut self.macro_slots,
+                    &mut self.usage.delta,
+                );
                 if input == Input::Escape
                     && editor.modal.mode() == Mode::Normal
                     && editor.modal.pending_keys().is_empty()
@@ -362,18 +381,19 @@ impl Workspace {
                     && editor.prompt.is_none()
                     && !editor.modal.rejecting_insert()
                 {
+                    let mut editor = editor.editor(&mut session);
+                    // Finish any text-changing tail now. Leave ordinary edits
+                    // alone so a refused reply stays ready for typing.
+                    if editor.insert_will_expand() {
+                        editor.finish_submission_edit().ok()?;
+                    }
                     if editor.document.len() > MAX_ANSWER_BYTES {
-                        editor.message =
+                        *editor.message =
                             "Pi reply exceeds 64 KiB; shorten it before sending".into();
                         return None;
                     }
                     PiAnswer::Text(editor.document.snapshot().to_string())
                 } else {
-                    let mut session = EditSession::new(
-                        &mut self.registers,
-                        &mut self.macro_slots,
-                        &mut self.usage.delta,
-                    );
                     return editor.handle_field(input, &mut session);
                 }
             }
@@ -446,7 +466,7 @@ impl Workspace {
             if pending.sent {
                 "Sending answer…"
             } else {
-                "Space pq · Answer Pi"
+                "Space Space q · Answer Pi"
             }
         });
         self.is_pi_tab()

@@ -29,7 +29,7 @@ fn open_pi(source: &str) -> Workspace {
 
 fn attach_pi(w: &mut Workspace) {
     w.layout_panes(64, 24);
-    keys(w, " p");
+    keys(w, "  ");
     let Some(Effect::Pi(PiRequest::Open { generation, .. })) = w.handle(Input::Char('p')) else {
         panic!("expected a Pi open request");
     };
@@ -40,7 +40,7 @@ fn attach_pi(w: &mut Workspace) {
 }
 
 fn annotate(w: &mut Workspace) {
-    keys(w, "gTggccunsaved\x1bggVj pa");
+    keys(w, "gTggccunsaved\x1bggVj  a");
     assert_eq!(w.document.snapshot().to_string(), "unsaved\nsecond");
     assert!(w.view.selection.is_none());
     keys(w, ":pi\n");
@@ -97,7 +97,7 @@ fn full_multibyte_annotation_can_fill_the_pi_draft_exactly() {
     );
     keys(&mut w, "i");
     assert!(w.handle(Input::Paste(prefix.clone())).is_none());
-    keys(&mut w, "\x1bgTggV pa");
+    keys(&mut w, "\x1bgTggV  a");
     assert_eq!(w.message, "Annotation added to the Pi draft; nothing sent");
     assert_eq!(w.document.snapshot().to_string(), source);
     keys(&mut w, ":pi\n");
@@ -113,9 +113,9 @@ fn oversized_utf8_file_quote_references_the_last_selected_line() {
     let path = root.path().join("doc.md");
     let line = "多".repeat(4000);
     for (source, selection, last) in [
-        (line.clone(), "ggV pa", 1),
-        (format!("first\n{line}\n"), "ggV2G pa", 2),
-        (format!("first\r\n{line}\r\n"), "ggV2G pa", 2),
+        (line.clone(), "ggV  a", 1),
+        (format!("first\n{line}\n"), "ggV2G  a", 2),
+        (format!("first\r\n{line}\r\n"), "ggV2G  a", 2),
     ] {
         fs::write(&path, &source).unwrap();
         let mut w = Workspace::open(&path).unwrap();
@@ -143,6 +143,11 @@ fn collapsed_annotation_is_one_stop_and_round_trips_as_a_characterwise_unit() {
     let span = original.spans()[0].range.clone();
     keys(&mut w, "ggjj");
     assert_eq!(w.view.cursor, span.start);
+    let line = w.cursor_line();
+    assert_eq!(w.document.lines_touched(span.clone()), line..=line);
+    let next = w.document.line_start(line + 1);
+    assert_eq!(w.document.lines_touched(span.start..next), line..=line);
+    assert_eq!(w.document.lines_touched(next..next), line + 1..=line + 1);
     keys(&mut w, "l$^g_");
     assert_eq!(w.view.cursor, span.start);
     keys(&mut w, "j");
@@ -219,8 +224,8 @@ fn peek_and_edit_quote_stays_local_until_explicit_submission() {
     assert_eq!(w.document.snapshot().to_string(), "unsaved\nsecond");
     keys(&mut w, ":pi\n");
     let outgoing = w.document.snapshot().to_string();
-    let Some(Effect::Pi(PiRequest::Send(text))) = w.handle(Input::Control('y')) else {
+    let Some(Effect::Pi(PiRequest::Deliver(submission))) = w.handle(Input::Control('y')) else {
         panic!("expected one explicit submission: {}", w.message);
     };
-    assert_eq!(text, outgoing);
+    assert_eq!(submission.message.text(), outgoing);
 }

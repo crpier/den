@@ -89,7 +89,7 @@ impl Workspace {
                     Some("Tip: Ctrl-s keeps the Pi draft without sending")
                 }
                 Pane(Pi(PiCommand::Queue)) if self.pi_queue_focused() => {
-                    Some("Tip: Space pu returns from the Pi queue to the draft")
+                    Some("Tip: Space Space u returns from the Pi queue to the draft")
                 }
                 command => ex_shortcut(command),
             }
@@ -208,7 +208,7 @@ fn ex_shortcut(command: &Command) -> Option<&'static str> {
         ClearSearchHighlight => "Tip: Esc clears search highlights",
         Quit { force: false } => "Tip: Ctrl-w q closes the window or quits",
         Quit { force: true } => "Tip: ZQ closes the window or quits without saving",
-        CloseBuffer { force: false } => "Tip: Space bd closes the buffer",
+        CloseBuffer { force: false } => "Tip: Space d closes the buffer",
         Pane(Split(Axis::Rows)) => "Tip: Ctrl-w s splits below",
         Pane(Split(Axis::Columns)) => "Tip: Ctrl-w v splits right",
         Pane(Close) => "Tip: Ctrl-w c closes the window",
@@ -221,7 +221,7 @@ fn ex_shortcut(command: &Command) -> Option<&'static str> {
             backward: true,
             count: 1,
         }) => "Tip: [b switches to the previous buffer",
-        Pane(ToggleRenderedMarkdown) => "Tip: Space m toggles rendered Markdown",
+        Pane(ToggleRenderedMarkdown) => "Tip: gm toggles rendered Markdown",
         Pane(Explorer { left: true }) => "Tip: Space e opens Explorer on the left",
         Pane(GitDiff(GitDiffOptions {
             all: true,
@@ -229,31 +229,31 @@ fn ex_shortcut(command: &Command) -> Option<&'static str> {
             here: false,
             tree: true,
             columns: DiffColumns::Auto,
-        })) => "Tip: Space gd opens repository changes",
-        Pane(Pi(PiCommand::Open(None))) => "Tip: Space pp starts Pi or focuses its prompt",
-        Pane(Pi(PiCommand::Prompt)) => "Tip: Space pi starts editing the Pi draft",
+        })) => "Tip: gD opens repository changes",
+        Pane(Pi(PiCommand::Open(None))) => "Tip: Space Space p starts Pi or focuses its prompt",
+        Pane(Pi(PiCommand::Prompt)) => "Tip: Space Space i starts editing the Pi draft",
         Pane(Pi(PiCommand::History(PiHistoryAction::Open))) => {
-            "Tip: Space pB reads saved Pi history"
+            "Tip: Space Space B reads saved Pi history"
         }
-        Pane(Pi(PiCommand::Stash)) => "Tip: Space pz stashes the Pi draft",
-        Pane(Pi(PiCommand::PasteImage)) => "Tip: Space pv attaches a clipboard image",
-        Pane(Pi(PiCommand::ChooseImage)) => "Tip: Space po opens the image attachment prompt",
-        Pane(Pi(PiCommand::Queue)) => "Tip: Space pu focuses the Pi queue",
-        Pane(Pi(PiCommand::Commands)) => "Tip: Space p/ browses Pi actions and resources",
-        Pane(Pi(PiCommand::Tools)) => "Tip: Space pt cycles Pi tool display",
-        Pane(Pi(PiCommand::ToggleThinking)) => "Tip: Space pT toggles visible Pi thinking",
-        Pane(Pi(PiCommand::Find)) => "Tip: Space pf finds an exchange in the Pi transcript",
-        Pane(Pi(PiCommand::Model)) => "Tip: Space pm chooses the Pi model",
-        Pane(Pi(PiCommand::CycleModel)) => "Tip: Space pM cycles the Pi model",
-        Pane(Pi(PiCommand::Thinking)) => "Tip: Space ph chooses the Pi thinking level",
-        Pane(Pi(PiCommand::CycleThinking)) => "Tip: Space pH cycles the Pi thinking level",
-        Pane(Pi(PiCommand::New)) => "Tip: Space pn starts a fresh Pi session",
-        Pane(Pi(PiCommand::Sessions)) => "Tip: Space ps finds saved Pi sessions",
-        Pane(Pi(PiCommand::Abort)) => "Tip: Space pa in Normal mode aborts the Pi turn",
+        Pane(Pi(PiCommand::Stash)) => "Tip: Space Space z stashes the Pi draft",
+        Pane(Pi(PiCommand::PasteImage)) => "Tip: Space Space v attaches a clipboard image",
+        Pane(Pi(PiCommand::ChooseImage)) => "Tip: Space Space o opens the image attachment prompt",
+        Pane(Pi(PiCommand::Queue)) => "Tip: Space Space u focuses the Pi queue",
+        Pane(Pi(PiCommand::Commands)) => "Tip: Space Space / browses Pi actions and resources",
+        Pane(Pi(PiCommand::Tools)) => "Tip: Space Space t cycles Pi tool display",
+        Pane(Pi(PiCommand::ToggleThinking)) => "Tip: Space Space T toggles visible Pi thinking",
+        Pane(Pi(PiCommand::Find)) => "Tip: Space Space f finds an exchange in the Pi transcript",
+        Pane(Pi(PiCommand::Model)) => "Tip: Space Space m chooses the Pi model",
+        Pane(Pi(PiCommand::CycleModel)) => "Tip: Space Space M cycles the Pi model",
+        Pane(Pi(PiCommand::Thinking)) => "Tip: Space Space h chooses the Pi thinking level",
+        Pane(Pi(PiCommand::CycleThinking)) => "Tip: Space Space H cycles the Pi thinking level",
+        Pane(Pi(PiCommand::New)) => "Tip: Space Space n starts a fresh Pi session",
+        Pane(Pi(PiCommand::Sessions)) => "Tip: Space Space s finds saved Pi sessions",
+        Pane(Pi(PiCommand::Abort)) => "Tip: Space Space a in Normal mode aborts the Pi turn",
         Pane(Pi(PiCommand::Compact(instructions))) if instructions.is_empty() => {
-            "Tip: Space pC requests compaction after pending work"
+            "Tip: Space Space C requests compaction after pending work"
         }
-        Pane(Pi(PiCommand::Close)) => "Tip: Space pc closes the Pi session",
+        Pane(Pi(PiCommand::Close)) => "Tip: Space Space c closes the Pi session",
         _ => return None,
     })
 }
@@ -287,18 +287,18 @@ mod tests {
         w.handle(Input::Escape);
         assert!(w.prefix_deadline().is_none());
 
-        for c in " p".chars() {
+        for c in "  ".chars() {
             w.handle(Input::Char(c));
         }
         let rows = w.prefix_suggestions(w.prefix_deadline().unwrap());
-        for key in ["Space pB ", "Space pC "] {
+        for key in ["Space Space B ", "Space Space C "] {
             assert!(rows.iter().any(|row| row.starts_with(key)), "{rows:?}");
         }
         assert!(w.handle(Input::Char('C')).is_none());
         assert!(w.message.contains("before requesting compaction"));
         assert!(w.take_shortcut_tip().is_none());
         w.take_feedback();
-        press(&mut w, "v pC");
+        press(&mut w, "v  C");
         assert!(matches!(w.modal.mode(), Mode::Visual(_)));
         assert!(w.message.is_empty());
         w.handle(Input::Escape);
@@ -344,7 +344,7 @@ mod tests {
     fn started_pi() -> (Workspace, u64) {
         let mut w = Workspace::new(crate::document::Document::from_text("source"));
         w.layout_panes(100, 30);
-        let Some(Effect::Pi(PiRequest::Open { generation, .. })) = press(&mut w, " pp") else {
+        let Some(Effect::Pi(PiRequest::Open { generation, .. })) = press(&mut w, "  p") else {
             panic!("expected a Pi open request: {}", w.message);
         };
         w.finish_pi(PiUpdate {
@@ -377,7 +377,7 @@ mod tests {
         assert!(press(&mut w, ":pistash\n").is_none());
         assert_eq!(
             w.take_shortcut_tip(),
-            Some("Tip: Space pz stashes the Pi draft")
+            Some("Tip: Space Space z stashes the Pi draft")
         );
         assert!(w.take_feedback().contains("Stashed Pi draft"));
         assert!(w.document.is_empty());
@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(w.prompt().unwrap().text, "piattach ");
         assert_eq!(
             w.take_shortcut_tip(),
-            Some("Tip: Space po opens the image attachment prompt")
+            Some("Tip: Space Space o opens the image attachment prompt")
         );
         press(&mut w, "\x03");
         assert!(matches!(
@@ -395,7 +395,7 @@ mod tests {
         ));
         assert_eq!(
             w.take_shortcut_tip(),
-            Some("Tip: Space pv attaches a clipboard image")
+            Some("Tip: Space Space v attaches a clipboard image")
         );
         assert!(w.take_feedback().contains("Reading image"));
         assert!(press(&mut w, ":pipaste\n").is_none());
@@ -414,9 +414,9 @@ mod tests {
             (":picompact keep context\n", None),
             (
                 ":picompact\n",
-                Some("Tip: Space pC requests compaction after pending work"),
+                Some("Tip: Space Space C requests compaction after pending work"),
             ),
-            (" pC", None),
+            ("  C", None),
         ] {
             assert!(press(&mut w, keys).is_none());
             assert_eq!(w.take_shortcut_tip(), tip);
@@ -428,13 +428,13 @@ mod tests {
         assert!(w.pi_queue_focused());
         assert_eq!(
             w.take_shortcut_tip(),
-            Some("Tip: Space pu focuses the Pi queue")
+            Some("Tip: Space Space u focuses the Pi queue")
         );
         assert!(press(&mut w, ":piqueue\n").is_none());
         assert!(!w.pi_queue_focused());
         assert_eq!(
             w.take_shortcut_tip(),
-            Some("Tip: Space pu returns from the Pi queue to the draft")
+            Some("Tip: Space Space u returns from the Pi queue to the draft")
         );
 
         assert!(press(&mut w, ":pih").is_none());
@@ -455,7 +455,7 @@ mod tests {
         ));
         assert_eq!(
             w.take_shortcut_tip(),
-            Some("Tip: Space pB reads saved Pi history")
+            Some("Tip: Space Space B reads saved Pi history")
         );
     }
 
@@ -469,38 +469,38 @@ mod tests {
             ("nohlsearch", &[Escape]),
             ("quit", &[Control('w'), Char('q')]),
             ("quit!", &[Char('Z'), Char('Q')]),
-            ("bdelete", &[Char(' '), Char('b'), Char('d')]),
+            ("bdelete", &[Char(' '), Char('d')]),
             ("sp", &[Control('w'), Char('s')]),
             ("vs", &[Control('w'), Char('v')]),
             ("close", &[Control('w'), Char('c')]),
             ("only", &[Control('w'), Char('o')]),
             ("bnext", &[Char(']'), Char('b')]),
             ("bprevious", &[Char('['), Char('b')]),
-            ("render", &[Char(' '), Char('m')]),
-            ("gitdiffall", &[Char(' '), Char('g'), Char('d')]),
-            ("pi", &[Char(' '), Char('p'), Char('p')]),
-            ("piprompt", &[Char(' '), Char('p'), Char('i')]),
-            ("piqueue", &[Char(' '), Char('p'), Char('u')]),
-            ("picommands", &[Char(' '), Char('p'), Char('/')]),
-            ("pitools", &[Char(' '), Char('p'), Char('t')]),
-            ("pithinkingview", &[Char(' '), Char('p'), Char('T')]),
-            ("pifind", &[Char(' '), Char('p'), Char('f')]),
-            ("pimodel", &[Char(' '), Char('p'), Char('m')]),
-            ("pimodelnext", &[Char(' '), Char('p'), Char('M')]),
-            ("pithinking", &[Char(' '), Char('p'), Char('h')]),
-            ("pithinkingnext", &[Char(' '), Char('p'), Char('H')]),
-            ("pinew", &[Char(' '), Char('p'), Char('n')]),
-            ("pihistory", &[Char(' '), Char('p'), Char('B')]),
-            ("pistash", &[Char(' '), Char('p'), Char('z')]),
-            ("piattach", &[Char(' '), Char('p'), Char('o')]),
-            ("pipaste", &[Char(' '), Char('p'), Char('v')]),
-            ("picompact", &[Char(' '), Char('p'), Char('C')]),
+            ("render", &[Char('g'), Char('m')]),
+            ("gitdiffall", &[Char('g'), Char('D')]),
+            ("pi", &[Char(' '), Char(' '), Char('p')]),
+            ("piprompt", &[Char(' '), Char(' '), Char('i')]),
+            ("piqueue", &[Char(' '), Char(' '), Char('u')]),
+            ("picommands", &[Char(' '), Char(' '), Char('/')]),
+            ("pitools", &[Char(' '), Char(' '), Char('t')]),
+            ("pithinkingview", &[Char(' '), Char(' '), Char('T')]),
+            ("pifind", &[Char(' '), Char(' '), Char('f')]),
+            ("pimodel", &[Char(' '), Char(' '), Char('m')]),
+            ("pimodelnext", &[Char(' '), Char(' '), Char('M')]),
+            ("pithinking", &[Char(' '), Char(' '), Char('h')]),
+            ("pithinkingnext", &[Char(' '), Char(' '), Char('H')]),
+            ("pinew", &[Char(' '), Char(' '), Char('n')]),
+            ("pihistory", &[Char(' '), Char(' '), Char('B')]),
+            ("pistash", &[Char(' '), Char(' '), Char('z')]),
+            ("piattach", &[Char(' '), Char(' '), Char('o')]),
+            ("pipaste", &[Char(' '), Char(' '), Char('v')]),
+            ("picompact", &[Char(' '), Char(' '), Char('C')]),
             ("registers", &[Char('s'), Char('"')]),
             ("reg", &[Char('s'), Char('"')]),
-            ("pisessions", &[Char(' '), Char('p'), Char('s')]),
-            ("pisession", &[Char(' '), Char('p'), Char('s')]),
-            ("piabort", &[Char(' '), Char('p'), Char('a')]),
-            ("piclose", &[Char(' '), Char('p'), Char('c')]),
+            ("pisessions", &[Char(' '), Char(' '), Char('s')]),
+            ("pisession", &[Char(' '), Char(' '), Char('s')]),
+            ("piabort", &[Char(' '), Char(' '), Char('a')]),
+            ("piclose", &[Char(' '), Char(' '), Char('c')]),
         ];
         for (text, keys) in pairs {
             let mut prompt = Modal::default();

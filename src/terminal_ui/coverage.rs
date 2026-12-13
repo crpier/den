@@ -504,7 +504,7 @@ mod tests {
     #[test]
     fn exploration_overlay_has_action_hints_and_keeps_the_status_row() {
         let mut workspace = Workspace::new(Document::from_text("source"));
-        keys(&mut workspace, " xx");
+        keys(&mut workspace, "su");
         let rows = draw(&mut workspace, 80, 18);
         assert!(rows.iter().any(|row| row.contains("Explorations")));
         assert!(rows.iter().any(|row| row.contains("Enter Start/resume")));
@@ -522,7 +522,7 @@ mod tests {
         let path = root.path().join("scope.txt");
         fs::write(&path, "zero\none").unwrap();
         let mut workspace = Workspace::open(&path).unwrap();
-        keys(&mut workspace, ":coverage\n:coverage\n xx");
+        keys(&mut workspace, ":coverage\n:coverage\nsu");
         let rows = draw(&mut workspace, 42, 11);
         let tags: Vec<_> = rows
             .iter()
@@ -562,7 +562,7 @@ mod tests {
         let path = root.path().join("scope.txt");
         fs::write(&path, "zero\none").unwrap();
         let mut workspace = Workspace::open(&path).unwrap();
-        keys(&mut workspace, ":coverage\n xv xx");
+        keys(&mut workspace, ":coverage\n xvsu");
         draw(&mut workspace, 42, 11);
         workspace.handle(Input::Control('r'));
         workspace.handle(Input::Enter); // Confirmation has not been painted at all.
@@ -695,7 +695,7 @@ mod tests {
             panic!("expected a staged diff request");
         };
         workspace.finish_git_diff(open.run().await);
-        keys(&mut workspace, " xxopen git comparison\n");
+        keys(&mut workspace, "suopen git comparison\n");
         let now = Instant::now();
         let scan = workspace.next_coverage_scan(now).0.unwrap();
         workspace.finish_coverage_scan(scan.run().await, now);
@@ -742,7 +742,7 @@ mod tests {
     #[test]
     fn short_overlay_uses_the_only_available_row_for_the_input() {
         let mut workspace = Workspace::new(Document::from_text(""));
-        for key in " xx".chars() {
+        for key in "su".chars() {
             workspace.handle(Input::Char(key));
         }
         let mut terminal = Terminal::new(TestBackend::new(5, 1)).unwrap();

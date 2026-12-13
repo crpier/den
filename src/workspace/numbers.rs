@@ -32,12 +32,7 @@ impl Editor<'_> {
                 selection.range(self.document, head)
             };
             let lines = block.as_ref().map_or_else(
-                || {
-                    self.document.line_of(range.start)
-                        ..=self
-                            .document
-                            .line_of(range.end.saturating_sub(1).max(range.start))
-                },
+                || self.document.lines_touched(range.clone()),
                 |block| block.lines.clone(),
             );
             for line in lines {

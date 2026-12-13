@@ -52,7 +52,7 @@ fn enqueue(w: &mut Workspace, value: RegisterValue) -> u64 {
 }
 
 fn select_queue(w: &mut Workspace) {
-    keys(w, " pu");
+    keys(w, "  u");
     assert!(w.pi_queue_focused(), "{}", w.message);
 }
 
@@ -142,6 +142,20 @@ fn pi_queue_search_selection_and_horizontal_motion_use_the_generated_target() {
     assert!(!w.pi_queue_focused());
     assert_eq!(w.document.snapshot().to_string(), "active draft");
     assert_eq!(w.view.cursor, 0);
+}
+
+#[test]
+fn pi_queue_chord_toggles_focus_without_draining_pending_work() {
+    let mut w = conversation();
+    let id = enqueue(&mut w, value("held message"));
+    select_queue(&mut w);
+    keys(&mut w, " pu");
+    assert!(w.pi_queue_focused());
+    keys(&mut w, "  u");
+    assert!(!w.pi_queue_focused());
+    assert_eq!(w.document.snapshot().to_string(), "active draft");
+    assert_eq!(w.pi_queue_rows().next().unwrap().id, id);
+    assert_eq!(w.take_usage_delta()["Normal <Space><Space>u"], 2);
 }
 
 #[test]
@@ -288,7 +302,7 @@ fn pi_queue_is_visible_above_the_draft_and_keeps_its_caret_through_resize() {
     w.pi.delivery.compact = Some(w.pi.delivery.row(PiQueueKind::Compact, value("")));
     let wide = draw(&mut w, 80, 24);
     let header = (0..24)
-        .find(|&y| row(&wide, y).contains("Queue 3 · Space pu"))
+        .find(|&y| row(&wide, y).contains("Queue 3 · Space Space u"))
         .unwrap();
     assert!(row(&wide, header + 1).contains("Steer · Pi"));
     assert!(row(&wide, header + 2).contains("Follow up"));

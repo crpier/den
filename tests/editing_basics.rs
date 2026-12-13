@@ -377,6 +377,22 @@ fn visual_join_rejects_a_single_row_and_an_over_limit_selection_atomically() {
 }
 
 #[test]
+fn visual_increment_handles_unicode_endings_and_excludes_the_following_line() {
+    for suffix in ["é", "e\u{301}", "👩‍💻"] {
+        for (selection, rest) in [("vl", ""), ("vl", "\n9"), ("vl", "\r\n9"), ("v$", "\r\n9")] {
+            let source = format!("1{suffix}{rest}");
+            let mut w = workspace(&source);
+            keys(&mut w, selection);
+            assert!(w.handle(Input::Control('a')).is_none());
+            assert_eq!(text(&w), format!("2{suffix}{rest}"));
+            assert!(w.view.selection.is_none());
+            keys(&mut w, "u");
+            assert_eq!(text(&w), source);
+        }
+    }
+}
+
+#[test]
 fn number_bounds_are_explicit_and_minimum_signed_value_can_be_incremented() {
     let mut w = workspace("-170141183460469231731687303715884105727");
     w.handle(Input::Control('x'));

@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(w.editor_path_base(), None);
         for event in [
             PiEvent::SessionWorkingDirectory(checkout.path().to_owned()),
-            PiEvent::SessionFile(saved.clone()),
+            PiEvent::SessionFile(saved),
             PiEvent::Ready,
         ] {
             w.finish_pi(PiUpdate { generation, event });
@@ -281,9 +281,7 @@ mod tests {
             Some(Effect::Pi(PiRequest::Control(_)))
         ));
         for event in [
-            PiEvent::FreshSession {
-                previous_file: Some(saved),
-            },
+            PiEvent::FreshSession,
             PiEvent::SessionFile(storage.path().join("prospective.jsonl")),
             PiEvent::Ready,
         ] {

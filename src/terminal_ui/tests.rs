@@ -107,7 +107,7 @@ fn pi_context_keeps_priority_over_long_status_and_stays_in_its_tab() {
 
     let mut w = Workspace::new(Document::from_text("unrelated source"));
     w.layout_panes(120, 24);
-    for key in " p".chars() {
+    for key in "  ".chars() {
         w.handle(Input::Char(key));
     }
     let Some(Effect::Pi(PiRequest::Open { generation, .. })) = w.handle(Input::Char('p')) else {
@@ -275,7 +275,7 @@ fn pi_draft_capacity_and_dirty_reference_warning_are_visible_before_choice() {
         w.handle(Input::Char(key));
     }
     w.handle(Input::Escape);
-    for key in "ggVG pa".chars() {
+    for key in "ggVG  a".chars() {
         w.handle(Input::Char(key));
     }
     terminal.backend_mut().resize(30, 15);
@@ -286,7 +286,7 @@ fn pi_draft_capacity_and_dirty_reference_warning_are_visible_before_choice() {
     assert!(choices.contains("omits unsaved edits"));
     assert!(w.handle(Input::Char('r')).is_none());
     assert!(w.document.is_dirty());
-    for key in " pp".chars() {
+    for key in "  p".chars() {
         w.handle(Input::Char(key));
     }
     assert!(
@@ -409,7 +409,7 @@ fn markdown_breadcrumbs_follow_live_source_and_reader_independently() {
         status(&terminal)
     );
 
-    workspace.handle(Input::Char(' '));
+    workspace.handle(Input::Char('g'));
     let Some(Effect::Open(request)) = workspace.handle(Input::Char('m')) else {
         panic!("expected a Markdown reader request");
     };
@@ -872,7 +872,7 @@ fn rendered_prose_wraps_at_words_but_source_and_code_keep_cell_wrapping() {
     draw(&mut terminal, &mut workspace, &mut syntax);
     // The source fills all ten text cells before wrapping.
     assert_eq!(terminal.backend().buffer()[(11, 0)].symbol(), "h");
-    workspace.handle(Input::Char(' '));
+    workspace.handle(Input::Char('g'));
     let Some(Effect::Open(request)) = workspace.handle(Input::Char('m')) else {
         panic!("expected render request")
     };
@@ -904,7 +904,7 @@ fn full_width_reader_aligns_prose_code_caret_and_selection_with_the_gutter() {
     let prose = "abcd ".repeat(25) + "end";
     fs::write(&path, format!("{prose}\n\n```\n  indented code\n```")).unwrap();
     let mut workspace = Workspace::open(&path).unwrap();
-    workspace.handle(Input::Char(' '));
+    workspace.handle(Input::Char('g'));
     let Some(Effect::Open(request)) = workspace.handle(Input::Char('m')) else {
         panic!("expected render request")
     };
@@ -981,7 +981,7 @@ fn markdown_link_inspection_keeps_then_moves_visual_focus_and_never_opens() {
     )
     .unwrap();
     let mut workspace = Workspace::open(&path).unwrap();
-    workspace.handle(Input::Char(' '));
+    workspace.handle(Input::Char('g'));
     let Some(Effect::Open(request)) = workspace.handle(Input::Char('m')) else {
         panic!("expected render request")
     };
@@ -1043,7 +1043,7 @@ fn wide_markdown_table_cells_reflow_without_changing_caret_links_or_yanks() {
     fs::write(&path, "| ID | Explanation | Outcome |\n| -- | --- | --- |\n| A | alpha bravo charlie delta echo | one two three [more](next.md) where later |\n\nAfter").unwrap();
     fs::write(dir.path().join("next.md"), "# Destination").unwrap();
     let mut workspace = Workspace::open(&path).unwrap();
-    workspace.handle(Input::Char(' '));
+    workspace.handle(Input::Char('g'));
     let Some(Effect::Open(request)) = workspace.handle(Input::Char('m')) else {
         panic!("expected render request")
     };
@@ -1121,7 +1121,7 @@ fn a_table_too_narrow_to_reflow_scrolls_all_its_rows_together() {
     fs::write(&path, "| abcdefghijklmnop | Label |\n| --- | --- |\n| ABCDEFGHIJKLMNOP | [click](next.md) |\n\nAfter").unwrap();
     fs::write(dir.path().join("next.md"), "# Destination").unwrap();
     let mut workspace = Workspace::open(&path).unwrap();
-    workspace.handle(Input::Char(' '));
+    workspace.handle(Input::Char('g'));
     let Some(Effect::Open(request)) = workspace.handle(Input::Char('m')) else {
         panic!("expected render request")
     };
@@ -1168,7 +1168,7 @@ fn picture_rows_are_reserved_but_never_cursor_stops() {
         .unwrap();
     std::fs::write(&path, "Before\n\n![A photo](photo.png)\n\nAfter").unwrap();
     let mut workspace = Workspace::open(&path).unwrap();
-    workspace.handle(Input::Char(' '));
+    workspace.handle(Input::Char('g'));
     let Some(Effect::Open(request)) = workspace.handle(Input::Char('m')) else {
         panic!("expected render request")
     };
@@ -1232,7 +1232,7 @@ fn image_jump_reveals_the_complete_picture_from_below_the_fold() {
     )
     .unwrap();
     let mut workspace = Workspace::open(&path).unwrap();
-    workspace.handle(Input::Char(' '));
+    workspace.handle(Input::Char('g'));
     let Some(Effect::Open(request)) = workspace.handle(Input::Char('m')) else {
         panic!("expected render request")
     };
@@ -1271,7 +1271,7 @@ fn photo_stacks_count_their_reserved_rows_for_viewport_motions() {
         .collect::<String>();
     fs::write(&path, source).unwrap();
     let mut workspace = Workspace::open(&path).unwrap();
-    workspace.handle(Input::Char(' '));
+    workspace.handle(Input::Char('g'));
     let Some(Effect::Open(request)) = workspace.handle(Input::Char('m')) else {
         panic!("expected render request")
     };
@@ -1307,7 +1307,7 @@ fn panorama_is_clamped_before_narrowing_and_wrap_toast_avoids_the_image() {
     )
     .unwrap();
     let mut workspace = Workspace::open(&path).unwrap();
-    workspace.handle(Input::Char(' '));
+    workspace.handle(Input::Char('g'));
     let Some(Effect::Open(request)) = workspace.handle(Input::Char('m')) else {
         panic!("expected render request")
     };

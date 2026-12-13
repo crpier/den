@@ -374,7 +374,7 @@ async fn repo_tree_matches_unstaged_scope_and_directional_focus_selects_in_place
     let mut w = Workspace::open(&root.join("src/other.txt")).unwrap();
     keys(&mut w, "iUNSAVED_\x1b");
     open_file(&mut w, &root.join("staged-only.txt"));
-    diff(&mut w, " gd").await;
+    diff(&mut w, "gD").await;
     let pane = w.active_pane();
     let screen = frame(&mut w, 139, 20);
     assert!(
@@ -457,7 +457,7 @@ async fn unstaged_exploration_edits_and_saves_the_already_open_file_buffer() {
     keys(&mut w, "ccworking price\x1b");
     let unsaved = "working price\na\nb\nc\nd\ne\noriginal_fee\n";
 
-    assert!(keys(&mut w, " xxNew · Unstaged changes\n").is_none());
+    assert!(keys(&mut w, "suNew · Unstaged changes\n").is_none());
     let now = Instant::now();
     let (scan, _) = w.next_coverage_scan(now);
     w.finish_coverage_scan(scan.unwrap().run().await, now);
@@ -1495,7 +1495,7 @@ async fn project_stage_reviews_a_narrow_scope_and_refuses_a_changed_target_set()
     fs::write(root.join("src/new.txt"), "new\n").unwrap();
     fs::write(root.join("outside[*].txt"), "outside\n").unwrap();
     let index = fs::read(root.join(".git/index")).unwrap();
-    project_stage(&mut w, " ga").await;
+    project_stage(&mut w, "gA").await;
     let screen = frame(&mut w, 122, 28);
     assert!(
         screen.contains("Stage saved") && screen.contains("Esc Cancel"),
@@ -1510,7 +1510,7 @@ async fn project_stage_reviews_a_narrow_scope_and_refuses_a_changed_target_set()
     keys(&mut w, "\n\x1b");
     assert!(!w.reviewing_git_stage());
     assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
-    project_stage(&mut w, " ga").await;
+    project_stage(&mut w, "gA").await;
     assert!(keys(&mut w, "s").is_none()); // The replacement has not been painted.
     assert!(frame(&mut w, 122, 28).contains("s Stage saved"));
     fs::write(root.join("late.txt"), "must not be staged\n").unwrap();
@@ -1533,7 +1533,7 @@ async fn a_foreign_pin_requires_review_and_cannot_stage_without_room_to_show_it(
     let screen = frame(&mut w, 43, 14);
     assert!(screen.lines().last().unwrap().contains("[pin"), "{screen}");
 
-    project_stage(&mut w, " ga").await;
+    project_stage(&mut w, "gA").await;
     assert!(w.reviewing_git_stage());
     let screen = frame(&mut w, 17, 4);
     assert!(screen.contains("Resize"), "{screen}");
@@ -2043,7 +2043,7 @@ async fn staging_and_external_return_refresh_the_list_without_moving_the_compari
     diff(&mut w, ":gitdiffall\n").await;
     let source = w.active_document_id();
     w.handle(Input::Control('h'));
-    project_stage(&mut w, " ga").await;
+    project_stage(&mut w, "gA").await;
     assert!(
         !w.reviewing_git_stage(),
         "automatic scope must not force a review"

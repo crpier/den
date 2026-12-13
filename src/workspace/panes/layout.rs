@@ -1,3 +1,4 @@
+use super::SplitSide;
 use crate::editing::panes::{Axis, Direction};
 
 pub type PaneId = usize;
@@ -174,15 +175,19 @@ impl Tree {
         }
     }
 
-    pub(super) fn split(&mut self, at: PaneId, new: PaneId, axis: Axis) -> bool {
+    pub(super) fn split(&mut self, at: PaneId, new: PaneId, axis: Axis, side: SplitSide) -> bool {
         match self {
             Self::Leaf(id) if *id == at => {
-                *self = Self::join(axis, Self::Leaf(at), Self::Leaf(new));
+                let (first, second) = match side {
+                    SplitSide::Before => (new, at),
+                    SplitSide::After => (at, new),
+                };
+                *self = Self::join(axis, Self::Leaf(first), Self::Leaf(second));
                 true
             }
             Self::Leaf(_) => false,
             Self::Split { first, second, .. } => {
-                first.split(at, new, axis) || second.split(at, new, axis)
+                first.split(at, new, axis, side) || second.split(at, new, axis, side)
             }
         }
     }

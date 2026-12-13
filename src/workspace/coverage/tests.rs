@@ -66,10 +66,7 @@ fn requires_movement_and_counts_only_the_deliberate_destination() {
 fn shading_toggle_is_not_a_visit_or_a_persistent_change() {
     let (_directory, path, mut workspace) = fixture("one\ntwo\nthree");
     keys(&mut workspace, " xs");
-    assert_eq!(
-        workspace.take_feedback(),
-        "No active exploration; use Space xx"
-    );
+    assert_eq!(workspace.take_feedback(), "No active exploration; use su");
     assert!(!workspace.show_coverage_shading());
 
     workspace.coverage_command(CoverageCommand::File);
@@ -433,7 +430,7 @@ async fn rejected_compare_reactivates_the_previous_review_without_reopening_it()
     let at = workspace.coverage_location();
     assert_eq!(counts(workspace.active_coverage().unwrap()), (2, 2, 1, 1));
 
-    keys(&mut workspace, " xxsingle");
+    keys(&mut workspace, "susingle");
     workspace.handle(Input::Enter);
     keys(&mut workspace, "no-such-ref");
     workspace.handle(Input::Enter);
@@ -731,7 +728,7 @@ async fn visiting_an_unstaged_file_with_a_deletion_keeps_its_live_buffer_editabl
             workspace.active_coverage().unwrap().files[&path].counts(),
             (visited, 1)
         );
-        keys(&mut workspace, " xf");
+        keys(&mut workspace, "sU");
         let Some(Effect::GitDiff(visit)) = workspace.handle(Input::Enter) else {
             panic!("expected a comparison file visit");
         };
@@ -772,7 +769,7 @@ async fn visiting_a_missing_unstaged_file_still_lands_on_its_removed_row() {
     };
     workspace.finish_coverage_diff_jump(open.run().await);
 
-    keys(&mut workspace, " xf");
+    keys(&mut workspace, "sU");
     let Some(Effect::GitDiff(visit)) = workspace.handle(Input::Enter) else {
         panic!("expected a comparison file visit");
     };

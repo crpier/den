@@ -16,7 +16,7 @@ fn keys(w: &mut Workspace, sequence: &str) -> Option<Effect> {
 }
 
 fn attach(w: &mut Workspace, cache: &mut Cache, name: &str, size: (u32, u32)) {
-    let Some(Effect::AttachImage(request)) = keys(w, " pv") else {
+    let Some(Effect::AttachImage(request)) = keys(w, "  v") else {
         panic!("expected clipboard image request");
     };
     let image = ImageReference {

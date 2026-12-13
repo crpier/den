@@ -120,7 +120,12 @@ pub(super) fn pi_status_label(
     let activity = workspace.pi_activity();
     // Keep room for the first (blocking) status entry before optional session metadata.
     let question_room = if activity.waiting_for_answer() {
-        budget.min(23)
+        workspace
+            .pi_status_entries()
+            .next()
+            .map_or(0, |(_, entry)| {
+                budget.min(GAP_WIDTH + display_width(entry, 0))
+            })
     } else {
         0
     };
@@ -231,7 +236,7 @@ pub(super) fn pi_status_label(
             fields.push(format!("${cost:.3}"), theme.overlay_muted);
         }
     }
-    fields.push("Space pS info", theme.overlay_muted);
+    fields.push("Space Space S info", theme.overlay_muted);
 
     let mut spans = Vec::with_capacity(fields.spans.len() + 4);
     if show_mode {

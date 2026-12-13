@@ -24,7 +24,7 @@ fn keys(w: &mut Workspace, sequence: &str) -> Option<Effect> {
 fn started() -> (Workspace, u64) {
     let mut w = Workspace::new(Document::from_text("source text\nsecond line"));
     w.layout_panes(90, 30);
-    let Some(Effect::Pi(PiRequest::Open { generation, .. })) = keys(&mut w, " pp") else {
+    let Some(Effect::Pi(PiRequest::Open { generation, .. })) = keys(&mut w, "  p") else {
         panic!("expected Pi open: {}", w.message);
     };
     update(&mut w, generation, PiEvent::Ready);
@@ -93,7 +93,7 @@ fn background_question_is_once_and_leaves_the_other_tabs_editing_context_intact(
 
     keys(&mut w, "!\x1b");
     let origin = (w.document.revision(), w.view.cursor, w.view.top_line);
-    keys(&mut w, " pq");
+    keys(&mut w, "  q");
     assert_eq!(w.pi_question_input_sequence(), Some(4));
     assert!(!w.pi_question_toast_is_current(generation, 4));
     answer(
@@ -114,7 +114,7 @@ fn background_question_is_once_and_leaves_the_other_tabs_editing_context_intact(
         w.document.snapshot().to_string(),
         "source text\nsecond line\nedited!"
     );
-    keys(&mut w, " pp");
+    keys(&mut w, "  p");
     assert_eq!(w.active_document_id(), draft);
     assert_eq!(w.document.snapshot().to_string(), "unsent");
     assert_eq!(w.tab_count(), 2);
@@ -181,6 +181,145 @@ fn all_question_modes_use_an_explicit_answer_and_keep_the_draft() {
 }
 
 #[test]
+fn extension_editor_replies_include_counted_insert_and_open_lines() {
+    for (keys_to_reply, expected) in [
+        ("\x1b3iX\x19", "XXXFixture prefill"),
+        ("\x1b3oX\x19", "Fixture prefill\nX\nX\nX"),
+        ("\x1b3O\x19", "\n\n\nFixture prefill"),
+    ] {
+        let (mut w, generation) = started();
+        ask(
+            &mut w,
+            generation,
+            1,
+            PiQuestionKind::Editor {
+                prefill: "Fixture prefill".into(),
+            },
+        );
+        answer(
+            keys(&mut w, keys_to_reply),
+            generation,
+            1,
+            PiAnswer::Text(expected.into()),
+        );
+        assert_eq!(w.pi_question_input_sequence(), None);
+        assert!(keys(&mut w, "\x19").is_none());
+    }
+}
+
+#[test]
+fn extension_editor_refuses_an_oversized_counted_reply_and_can_retry() {
+    let (mut w, generation) = started();
+    ask(
+        &mut w,
+        generation,
+        1,
+        PiQuestionKind::Editor {
+            prefill: "Fixture prefill".into(),
+        },
+    );
+    keys(&mut w, "\x1b3o");
+    let body = "X".repeat(MAX_ANSWER_BYTES / 2);
+    assert!(w.handle(Input::Paste(body.clone())).is_none());
+    assert!(keys(&mut w, "\x19").is_none());
+    assert_eq!(w.pi_question_input_sequence(), Some(1));
+    let editor = w.pi_question_focus().1.unwrap();
+    assert!(editor.message.contains("64 KiB"));
+    assert_eq!(
+        editor.document.snapshot().to_string(),
+        format!("Fixture prefill\n{body}\n{body}\n{body}")
+    );
+    answer(
+        keys(&mut w, "u3iX\x19"),
+        generation,
+        1,
+        PiAnswer::Text("XXXFixture prefill".into()),
+    );
+}
+
+#[test]
+fn extension_editor_keeps_ordinary_insert_active_when_reply_is_too_long() {
+    let (mut w, generation) = started();
+    ask(
+        &mut w,
+        generation,
+        1,
+        PiQuestionKind::Editor {
+            prefill: String::new(),
+        },
+    );
+    let valid_reply = "X".repeat(MAX_ANSWER_BYTES);
+    assert!(w.handle(Input::Paste(format!("{valid_reply}!"))).is_none());
+    assert!(keys(&mut w, "\x19").is_none());
+    let editor = w.pi_question_focus().1.unwrap();
+    assert_eq!(editor.modal.mode(), Mode::Insert);
+    assert!(editor.message.contains("64 KiB"));
+    assert!(w.handle(Input::Backspace).is_none());
+    answer(
+        keys(&mut w, "\x19"),
+        generation,
+        1,
+        PiAnswer::Text(valid_reply),
+    );
+}
+
+#[test]
+fn extension_editor_does_not_reply_when_the_editor_refuses_the_counted_tail() {
+    let (mut w, generation) = started();
+    ask(
+        &mut w,
+        generation,
+        1,
+        PiQuestionKind::Editor {
+            prefill: "Fixture prefill".into(),
+        },
+    );
+    keys(&mut w, "\x1b5002iXY");
+    assert!(w.handle(Input::Backspace).is_none());
+    assert!(keys(&mut w, "\x19").is_none());
+    assert_eq!(w.pi_question_input_sequence(), Some(1));
+    let editor = w.pi_question_focus().1.unwrap();
+    assert!(editor.message.contains("per-command limit"));
+    assert_eq!(editor.document.snapshot().to_string(), "XFixture prefill");
+    answer(
+        keys(&mut w, "u3iX\x19"),
+        generation,
+        1,
+        PiAnswer::Text("XXXFixture prefill".into()),
+    );
+}
+
+#[test]
+fn extension_input_keeps_the_visible_text_when_counted_insert_overflows() {
+    let (mut w, generation) = started();
+    ask(
+        &mut w,
+        generation,
+        1,
+        PiQuestionKind::Input {
+            placeholder: String::new(),
+        },
+    );
+    keys(&mut w, "\x1b3i");
+    assert!(
+        w.handle(Input::Paste("X".repeat(MAX_ANSWER_BYTES / 2)))
+            .is_none()
+    );
+    assert!(keys(&mut w, "\n").is_none());
+    assert_eq!(w.pi_question_input_sequence(), Some(1));
+    assert!(
+        matches!(w.pi_question_view(), Some(PiQuestionView::Input { prompt, message, .. })
+            if prompt.text == "X".repeat(MAX_ANSWER_BYTES) && message.contains("limited"))
+    );
+    answer(
+        keys(&mut w, "u3iX\n"),
+        generation,
+        1,
+        PiAnswer::Text("XXX".into()),
+    );
+}
+
+#[test]
 fn timeout_or_disconnect_discard_the_question_not_the_draft_or_another_overlay() {
     let (mut w, generation) = started();
     keys(&mut w, "idraft");
@@ -197,7 +336,7 @@ fn timeout_or_disconnect_discard_the_question_not_the_draft_or_another_overlay()
         None,
         "no interruption in Insert"
     );
-    keys(&mut w, "\x1b pqnew answer");
+    keys(&mut w, "\x1b  qnew answer");
     assert_eq!(w.pi_question_input_sequence(), Some(8));
     closed(&mut w, generation, 7, true);
     closed(&mut w, generation - 1, 8, true);
@@ -229,7 +368,7 @@ fn timeout_or_disconnect_discard_the_question_not_the_draft_or_another_overlay()
             .iter()
             .any(|entry| entry.contains("Question timed out"))
     );
-    keys(&mut w, "\x1b pq");
+    keys(&mut w, "\x1b  q");
     assert!(w.picker().is_some());
     update(
         &mut w,
@@ -320,7 +459,7 @@ fn notification_history_and_keyed_status_are_independent_and_tab_local() {
             .iter()
             .any(|text| text == "Pi error: Extension failed")
     );
-    keys(&mut w, "\x1b pp");
+    keys(&mut w, "\x1b  p");
     assert!(w.pi_status_entries().any(|(_, text)| text == "second"));
     assert!(!w.pi_status_entries().any(|(_, text)| text == "first"));
     update(

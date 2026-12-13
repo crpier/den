@@ -57,7 +57,7 @@ fn mock_image(name: &str, data: u8) -> ImageReference {
 fn attachment_order_motion_preview_and_undo_follow_the_shared_editor() {
     let mut w = started();
     assert!(keys(&mut w, "iα text\nend\x1bgg0").is_none());
-    let first = image_request(&mut w, " pv");
+    let first = image_request(&mut w, "  v");
     assert!(matches!(first.source, ImageSource::Clipboard));
     assert!(w.handle(Input::Control('y')).is_none());
     assert!(w.message.contains("Wait for the image attachment"));
@@ -107,7 +107,7 @@ fn attachment_order_motion_preview_and_undo_follow_the_shared_editor() {
 #[test]
 fn wrong_origin_failed_read_and_plain_buffers_are_not_modified() {
     let mut plain = Workspace::new(Document::from_text("plain"));
-    assert!(keys(&mut plain, " pv").is_none());
+    assert!(keys(&mut plain, "  v").is_none());
     assert!(plain.message.contains("Focus the Pi draft"));
     let mut w = started();
     keys(&mut w, "ikeep\x1b");
@@ -118,7 +118,7 @@ fn wrong_origin_failed_read_and_plain_buffers_are_not_modified() {
     assert!(w.message.contains("clipboard has no image"));
     assert_eq!(w.view.cursor, caret);
     assert_eq!(w.document.snapshot().to_string(), "keep");
-    let request = image_request(&mut w, " pv");
+    let request = image_request(&mut w, "  v");
     keys(&mut w, "hl");
     assert_eq!(w.view.cursor, caret);
     assert!(!w.finish_pi_image(request.id, Ok(mock_image("stale", 1))));
@@ -132,7 +132,7 @@ fn attachment_prompt_uses_path_completion_and_tab_does_not_read_the_image() {
     let file = temp.path().join("screen shot.png");
     std::fs::write(&file, b"fixture placeholder").unwrap();
     let mut w = started();
-    assert!(keys(&mut w, " po").is_none());
+    assert!(keys(&mut w, "  o").is_none());
     assert_eq!(w.prompt().unwrap().text, "piattach ");
     keys(&mut w, &format!("{}/scr", temp.path().display()));
     let completion = w.next_prompt_path_completion().unwrap();

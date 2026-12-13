@@ -282,7 +282,7 @@ impl Workspace {
 
     pub(super) fn open_exploration_files(&mut self, exclude: bool) -> Option<Effect> {
         let Some(coverage) = self.active_coverage() else {
-            self.message = "No active exploration; use Space xx".into();
+            self.message = "No active exploration; use su".into();
             return None;
         };
         self.show_coverage_list(

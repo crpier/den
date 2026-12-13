@@ -1,5 +1,8 @@
 //! Rectangular edits use bottom-up transactions, so all row ranges remain valid.
-use super::{Block, Effect, Selection, SelectionShape, modal_target::Editor};
+use super::{
+    Block, Effect, Selection, SelectionShape,
+    modal_target::{EditRefused, Editor},
+};
 use crate::{
     document::{Edit, RichSpan, RichText, Transaction},
     editing::{
@@ -334,17 +337,17 @@ impl Editor<'_> {
         changed
     }
 
-    pub(super) fn edit_block_insert(&mut self, input: BlockInput<'_>) {
+    pub(super) fn edit_block_insert(&mut self, input: BlockInput<'_>) -> Result<(), EditRefused> {
         let text = match input {
             BlockInput::Insert(text) => text,
             _ => "",
         };
         if text.contains(['\r', '\n']) {
             *self.message = "Block insert accepts only single-line input".into();
-            return;
+            return Err(EditRefused);
         }
         if matches!(input, BlockInput::Insert("")) {
-            return;
+            return Ok(());
         }
         let mut rows = self.state.block_insert.take().unwrap();
         let padding = if text.is_empty() {
@@ -354,7 +357,7 @@ impl Editor<'_> {
         };
         if !self.check_put_size(text.len(), rows.rows.len(), padding) {
             self.state.block_insert = Some(rows);
-            return;
+            return Err(EditRefused);
         }
         let mut edits = Vec::new();
         let mut updated = rows.rows.clone();
@@ -406,14 +409,16 @@ impl Editor<'_> {
             });
         }
         let first = &updated[0];
-        if self.apply_edits(
+        let result = self.try_apply_edits(
             Transaction { edits },
             self.document.line_start(first.line) + first.cursor,
-        ) {
+        );
+        if matches!(result, Ok(true)) {
             rows.rows = updated;
         }
         self.state.block_insert = Some(rows);
         self.align_block_cursors();
+        result.map(|_| ())
     }
 
     fn align_block_cursors(&mut self) {

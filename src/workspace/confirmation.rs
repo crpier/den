@@ -9,6 +9,7 @@ enum Target {
     TabClose(DocumentId, Option<u64>, bool),
     AgentClose,
     Annotation { excerpt: bool, reference: bool },
+    PiQuestion { attachment: u64, sequence: u64 },
     GitStage,
     Explorer(PaneId, DocumentId, u64),
     Exploration,
@@ -49,6 +50,7 @@ impl Target {
             | (Self::BufferClose(..), Char('s' | 'd'))
             | (Self::TabClose(..), Char('s' | 'd' | 'a') | Enter)
             | (Self::AgentClose, Char('k' | 'd'))
+            | (Self::PiQuestion { .. }, Char('y' | 'Y' | 'n' | 'N'))
             | (Self::Annotation { excerpt: true, .. }, Char('e'))
             | (
                 Self::Annotation {
@@ -93,10 +95,12 @@ pub enum ConfirmationInput {
 
 impl Workspace {
     pub(crate) fn confirmation(&self) -> Option<Decision> {
+        let pi_confirmation = self.pi_confirmation_identity();
         if !self.confirming_buffer_close()
             && !self.reviewing_git_stage()
             && !self.reviewing_explorer()
             && self.exploration_dialog().is_none()
+            && pi_confirmation.is_none()
         {
             return None;
         }
@@ -118,6 +122,13 @@ impl Workspace {
                     reference: reference.is_some(),
                 },
             },
+            InputOwner::PiQuestion => {
+                let (attachment, sequence) = pi_confirmation?;
+                Target::PiQuestion {
+                    attachment,
+                    sequence,
+                }
+            }
             InputOwner::GitStage => Target::GitStage,
             InputOwner::ExplorerReview => Target::Explorer(
                 self.active_pane(),

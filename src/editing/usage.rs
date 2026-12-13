@@ -147,12 +147,10 @@ pub(crate) fn key_name(input: &Input) -> Option<String> {
 impl Modal {
     pub(crate) fn handle_audited(&mut self, input: Input) -> (Option<Command>, Option<String>) {
         let mut keys = std::mem::take(&mut self.usage_prefix);
-        let reset = matches!(input, Input::Escape | Input::Control('c' | 's'));
-        if reset
-            || self.pending_leader
-                && !matches!(input, Input::Char('y' | 'p'))
-                && !(self.mode == Mode::Normal && matches!(input, Input::Char('b' | 'm')))
-        {
+        let reset = matches!(input, Input::Escape | Input::Control('c' | 's'))
+            || self.mode == Mode::Normal && matches!(input, Input::Control('/' | '_'));
+        if reset || self.pending_leader && self.leader_key(&input).is_none() {
+            // An unbound continuation still runs as ordinary modal input.
             keys.clear();
         }
         let label = match &input {
@@ -297,4 +295,58 @@ pub(crate) fn inventory() -> &'static BTreeSet<String> {
         }
         ids
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leader_inventory_contains_only_current_bindings() {
+        let mut expected = BTreeSet::new();
+        expected.extend(
+            [
+                "d", "e", "E", "lg", "xs", "xp", "xe", "xr", "xv", "xu", "nb", "nf",
+            ]
+            .map(|tail| format!("Normal <Space>{tail}")),
+        );
+        expected.extend(
+            "pi/tTfmMhHnNsSquacCzvoB"
+                .chars()
+                .map(|tail| format!("Normal <Space><Space>{tail}")),
+        );
+        expected.extend(
+            ["xv", "xu", "na", "nf", "y", "<Space>a"].map(|tail| format!("Visual <Space>{tail}")),
+        );
+        let available = inventory();
+        let leader_keys = available
+            .iter()
+            .filter(|id| {
+                (id.starts_with("Normal <Space>") || id.starts_with("Visual <Space>"))
+                    && !id.starts_with("Normal <Space>y")
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(leader_keys, expected);
+        for mapping in [
+            "su",
+            "sU",
+            "gd",
+            "gD",
+            "gA",
+            "gm",
+            "Sp",
+            "SP",
+            "Sf",
+            "SF",
+            "<Space>yiw",
+        ] {
+            assert!(
+                available.contains(&format!("Normal {mapping}")),
+                "{mapping}"
+            );
+        }
+        assert!(!available.contains("Normal S{pair}"));
+        assert!(available.contains("Visual S{pair}"));
+    }
 }

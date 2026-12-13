@@ -196,7 +196,7 @@ fn close_buffer_replaces_each_window_with_its_own_alternate() {
     keys(&mut w, "\x17h");
     open(&mut w, "e", &c);
     let layout = w.layout_panes(80, 20);
-    keys(&mut w, " bd");
+    keys(&mut w, " d");
     assert_eq!(w.active_pane(), left);
     assert_eq!(w.layout_panes(80, 20), layout);
     assert_eq!(w.pane_content(left).unwrap().0.path(), Some(a.as_path()));
@@ -402,7 +402,7 @@ fn save_and_close_keeps_newer_edits_and_refuses_external_conflicts() {
         let Some(Effect::Save {
             request,
             quit_after,
-        }) = keys(&mut w, "\x1bir\x1b bds")
+        }) = keys(&mut w, "\x1bir\x1b ds")
         else {
             panic!("expected save");
         };
@@ -438,7 +438,7 @@ fn jumplist_can_reopen_a_clean_closed_buffer() {
     keys(&mut w, "\x1b");
     open(&mut w, "e", &b);
     open(&mut w, "e", &a);
-    keys(&mut w, " bd");
+    keys(&mut w, " d");
     let Some(Effect::Open(jump)) = w.handle(Input::Control('o')) else {
         panic!("expected jump to closed file")
     };

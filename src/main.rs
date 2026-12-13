@@ -23,7 +23,7 @@ use den::{
     terminal_ui::{self, FrontendEvent, TerminalSession},
     theme::Theme,
     workspace::{
-        ConfirmationInput, Effect, NestReply, NestRequest, OpenDocument, OpenedDocument,
+        ConfirmationInput, Effect, NestReply, NestRequest, OpenDocument, OpenedDocument, PiRequest,
         SearchWorker, Workspace,
     },
 };
@@ -163,7 +163,7 @@ async fn run() -> io::Result<()> {
              Text objects: i/a + word, delimiter, quote, or paragraph (w/W, (), [], {{}}, <>, p)\n\
              Structure: Rust/Python if/af, Python ic/ac and iy/ay, Rust ia/aa; [m/]m and [M/]M jump in Rust\n\
              More objects: is/as identifier part, i_/a_ line body, operator n near end-of-line, operator r rest of paragraph\n\
-             Rust swaps: Space tsp/tsP parameter or argument; Space tsf/tsF function\n\
+             Rust swaps: Sp/SP parameter or argument; Sf/SF function\n\
              Visual: v/V/Ctrl-v, o swaps ends, gv reselects, d/c/y, p/P replace, Esc cancels\n\
              Insert: i/a/I/A/o/O; Ctrl-w deletes a word; Ctrl-a/e move to line start/end; Escape returns\n\
              Macros: qa records, q stops, @a plays, @@ repeats; prefix a count to repeat\n\
@@ -180,10 +180,13 @@ async fn run() -> io::Result<()> {
              Resume work: sr last picker; so recent files; sp visits projects; mm bookmark, ma/ms/md/mf jump, mq manage\n\
              Shells: :term and mg open shells in this window; Ctrl-/ toggles the bottom shell; Ctrl-\\ Ctrl-n inspects output\n\
              Quit from Terminal Input: Ctrl-\\ then Ctrl-q (same unsaved-file guard as :qa)\n\
-             Git: ]c/[c hunk jumps, g/ preview, g. stage saved hunk, g, reset buffer hunk, gl blame, sgc changed files\n\
+             Git: ]c/[c hunk jumps, g/ preview, g. stage saved hunk, g, reset buffer hunk, gl blame, sgc changed files, gD repository changes\n\
              More pickers: sF filesystem, sd diagnostics, sto TODOs, sk keybindings\n\
-             Review: g; diagnostic details; Space ga stages the project; :gitdiffall --staged reviews the index\n\
+             Review: g; diagnostic details; gA stages the project; :gitdiffall --staged reviews the index\n\
              Agent drafts: Ctrl-s keeps text in memory, Ctrl-y submits, Ctrl-g steers Nest\n\
+             Pi: Space Space p opens Pi, Space Space i edits its draft, Visual Space Space a adds a selection\n\
+             Exploration: su chooses an exploration; sU browses its files\n\
+             Markdown: gm or :render toggles between source and rendered view\n\
              Window options: yow toggles wrap, [ow/]ow disable/enable; yos toggles spell-check, [os/]os disable/enable\n\
              Spelling: z= suggests, zg adds a word; y! displays the working directory\n\
              Other tools: :copypath, :copylink (GitHub), [Space/]Space blank line, grn Rust rename, :renamereview save/undo, gra quick fixes\n\
@@ -198,7 +201,7 @@ async fn run() -> io::Result<()> {
              Clipboard recovery: :putcut, :retrycut; :copyfile PATH exports oversized copies\n\
              File: :e FILE, :w [PATH], :wq; Ctrl-s saves; :compare reviews disk changes; :recreate restores a deleted file\n\
              Quit: Q or :q closes, :qa exits; review unsaved work first. ZQ or :q! forces a close; :qa! forces exit\n\
-             Buffers: [b/]b cycle, Ctrl-6 switches to this window’s alternate; Space bd or :bd closes the buffer\n\
+             Buffers: [b/]b cycle, Ctrl-6 switches to this window’s alternate; Space d or :bd closes the buffer\n\
              Tabs: :tabnew [FILE], gt/gT switch layouts, :tabclose closes the tab\n\
              Explorer: Space e opens or focuses the left split; Space E opens in this window\n\n\
              Registers: prefix an operation with a double quote and a-z, 0-9, -, or _.\n\
@@ -903,7 +906,15 @@ async fn run() -> io::Result<()> {
                         if let Some(cancel) = cancel {
                             lsp.input(Instant::now());
                             spell.input();
-                            let _ = workspace.handle(cancel);
+                            let question = workspace.pi_question_input_sequence();
+                            let effect = workspace.handle(cancel);
+                            if question != workspace.pi_question_input_sequence() {
+                                draining_input = true;
+                                expected_fence = fence_picker_handoff();
+                            }
+                            if let Some(Effect::Pi(request @ PiRequest::Reply(_))) = effect {
+                                pi.request(request, &pi_tx, &mut workspace);
+                            }
                         }
                         for (document, pane, saved, quit_after) in queued_close_saves.drain(..) {
                             workspace.finish_pane_save(document, pane, saved, quit_after);

@@ -6,8 +6,8 @@ use serde_json::json;
 use super::*;
 use crate::{
     document::{ImageReference, RichText},
-    editing::Input,
-    workspace::pi::{PiEvent, PiModel, PiUpdate},
+    editing::{Input, Mode},
+    workspace::pi::{PiAction, PiEvent, PiModel, PiUpdate},
 };
 
 fn picture() -> RichText {
@@ -54,17 +54,21 @@ fn counted_insert_sends_and_acknowledges_the_expanded_draft_once() {
     let mut w = draft();
     w.pi.state = State::Idle;
     type_text(&mut w, "3iABC");
-    let Some(Effect::Pi(PiRequest::Send(text))) = w.handle(Input::Control('y')) else {
+    let Some(Effect::Pi(PiRequest::Deliver(submission))) = w.handle(Input::Control('y')) else {
         panic!("expected a prompt");
     };
-    assert_eq!(text, "ABCABCABC");
+    assert_eq!(submission.kind, PiDeliveryKind::Prompt);
+    assert_eq!(submission.message.text(), "ABCABCABC");
     assert!(w.handle(Input::Control('y')).is_none());
     assert!(w.message.contains("nothing was resent"));
     assert!(w.pi_queue_rows().next().is_none());
     assert!(
         w.finish_pi(PiUpdate {
             generation: 0,
-            event: PiEvent::Accepted
+            event: PiEvent::Delivered {
+                id: submission.id,
+                result: Ok(())
+            }
         })
         .is_none()
     );
@@ -116,7 +120,7 @@ fn counted_insert_finishes_before_routing_draft_commands() {
     w.handle(Input::Escape);
     type_text(&mut w, "2ae");
     assert!(
-        matches!(w.handle(Input::Control('y')), Some(Effect::Pi(PiRequest::Send(text))) if text == "/namee")
+        matches!(w.handle(Input::Control('y')), Some(Effect::Pi(PiRequest::Deliver(submission))) if submission.message.text() == "/namee")
     );
 }
 
@@ -132,9 +136,18 @@ fn counted_insert_refuses_delivery_when_expanding_would_overflow_the_draft() {
         assert!(w.handle(Input::Paste("x".repeat(bytes))).is_none());
         assert!(w.handle(Input::Control('y')).is_none());
         assert!(w.pi_queue_rows().next().is_none());
-        assert!(w.pi.submission.is_none());
-        assert!(w.document.len() >= bytes && w.document.len() <= MAX_DRAFT_BYTES);
-        assert!(w.message.contains("limit"), "{}", w.message);
+        assert!(!w.pi.delivery.has_in_flight());
+        let retained = if bytes * 2 > MAX_DRAFT_BYTES {
+            bytes
+        } else {
+            bytes * 2
+        };
+        assert_eq!(w.document.snapshot().to_string(), "x".repeat(retained));
+        assert!(
+            w.message.contains("limit") && w.message.ends_with("; draft kept"),
+            "{}",
+            w.message
+        );
     }
 }
 
@@ -149,7 +162,7 @@ fn empty_ordinary_insert_submit_leaves_the_draft_ready_for_typing() {
     assert_eq!(w.document.revision(), revision);
     type_text(&mut w, "text");
     assert!(
-        matches!(w.handle(Input::Control('y')), Some(Effect::Pi(PiRequest::Send(text))) if text == " text")
+        matches!(w.handle(Input::Control('y')), Some(Effect::Pi(PiRequest::Deliver(submission))) if submission.message.text() == " text")
     );
 }
 
@@ -259,6 +272,124 @@ fn unknown_or_text_only_model_refuses_image_submission_without_editing() {
     assert!(w.handle(Input::Control('y')).is_none());
     assert_eq!(w.modal.mode(), Mode::Insert);
     assert_eq!(draft_snapshot(&w.document), snapshot);
+}
+
+fn update(w: &mut Workspace, event: PiEvent) -> Option<PiRequest> {
+    w.finish_pi(PiUpdate {
+        generation: 0,
+        event,
+    })
+}
+
+fn start_prompt(w: &mut Workspace, image: bool) -> (PiDelivery, RegisterValue) {
+    w.pi.state = State::Idle;
+    w.pi.model = Some(image_model());
+    type_text(w, "iprompt");
+    w.handle(Input::Escape);
+    if image {
+        w.document.replace_rich(0..0, picture(), 0, 0).unwrap();
+    }
+    let original = draft_snapshot(&w.document);
+    let Some(Effect::Pi(PiRequest::Deliver(submission))) = w.send_pi_prompt(false) else {
+        panic!("expected a prompt");
+    };
+    assert_eq!(submission.kind, PiDeliveryKind::Prompt);
+    assert_eq!(submission.message.text(), "prompt");
+    assert_eq!(submission.message.has_images(), image);
+    (submission, original)
+}
+
+#[test]
+fn text_and_image_prompts_gate_follow_ups_until_their_matching_ack_and_ready() {
+    for image in [false, true] {
+        let mut w = draft();
+        let (submission, _) = start_prompt(&mut w, image);
+        assert!(w.send_pi_prompt(false).is_none());
+        assert!(w.message.contains("nothing was resent"));
+        type_text(&mut w, "ccfollow-up");
+        assert!(w.send_pi_prompt(false).is_none());
+        let queued = w.pi_queue_rows().next().unwrap().id;
+        assert_ne!(queued, submission.id);
+        type_text(&mut w, "inew unsent draft");
+        w.handle(Input::Escape);
+        let newer = draft_snapshot(&w.document);
+        assert!(update(&mut w, PiEvent::Ready).is_none());
+        assert!(
+            update(
+                &mut w,
+                PiEvent::Delivered {
+                    id: queued,
+                    result: Ok(())
+                }
+            )
+            .is_none()
+        );
+        assert!(update(&mut w, PiEvent::Ready).is_none());
+        assert!(
+            update(
+                &mut w,
+                PiEvent::Delivered {
+                    id: submission.id,
+                    result: Ok(())
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(draft_snapshot(&w.document), newer);
+        let Some(PiRequest::Deliver(next)) = update(&mut w, PiEvent::Ready) else {
+            panic!("expected follow-up dispatch after acknowledgement and readiness");
+        };
+        assert_eq!(next.kind, PiDeliveryKind::FollowUp);
+        assert_eq!(next.id, queued);
+        assert_eq!(next.message.text(), "follow-up");
+    }
+}
+
+#[test]
+fn text_and_image_refusals_and_disconnects_keep_the_exact_snapshot_once() {
+    enum Failure {
+        BeforeDispatch,
+        Refused,
+        Disconnected,
+    }
+    for image in [false, true] {
+        for edited in [false, true] {
+            for failure in [
+                Failure::BeforeDispatch,
+                Failure::Refused,
+                Failure::Disconnected,
+            ] {
+                let mut w = draft();
+                let (submission, original) = start_prompt(&mut w, image);
+                let id = submission.id;
+                if edited {
+                    type_text(&mut w, "A changed");
+                    w.handle(Input::Escape);
+                }
+                let retained = draft_snapshot(&w.document);
+                let event = match failure {
+                    Failure::BeforeDispatch => {
+                        PiEvent::DispatchFailed(PiAction::Deliver(submission))
+                    }
+                    Failure::Refused => PiEvent::Delivered {
+                        id,
+                        result: Err("preflight refused".into()),
+                    },
+                    Failure::Disconnected => PiEvent::Ended(Some("disconnected".into())),
+                };
+                assert!(update(&mut w, event).is_none());
+                assert!(update(&mut w, PiEvent::Delivered { id, result: Ok(()) }).is_none());
+                assert!(update(&mut w, PiEvent::Ready).is_none());
+                assert_eq!(draft_snapshot(&w.document), retained);
+                if edited {
+                    assert_eq!(w.retract_pi_queue_row(id), Ok(original));
+                } else {
+                    assert_eq!(retained, original);
+                }
+                assert!(w.pi_queue_rows().next().is_none());
+            }
+        }
+    }
 }
 
 #[test]

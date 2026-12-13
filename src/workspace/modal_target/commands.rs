@@ -1,5 +1,5 @@
 //! Shared text-command execution and caret-relative change recipes.
-use super::{Editor, begin_insert, clear_wrap_goal};
+use super::{EditRefused, Editor, append_feedback, begin_insert, clear_wrap_goal};
 use crate::{
     editing::{
         Command, MAX_COUNT, Mode, Motion, Operator, Placement, Target,
@@ -10,7 +10,74 @@ use crate::{
     workspace::{Effect, auto_indent, block::BlockInput},
 };
 
+struct InsertTail<'a> {
+    repeats: usize,
+    open: bool,
+    body: &'a [Command],
+}
+
+impl<'a> InsertTail<'a> {
+    fn from_recipe(recipe: &'a [Command]) -> Option<Self> {
+        let (count, open) = match recipe.first()? {
+            Command::CountedInsert { placement, count } => (
+                *count,
+                matches!(placement, Placement::Above | Placement::Below),
+            ),
+            Command::OpenComment { count, .. } => (*count, true),
+            _ => return None,
+        };
+        let repeats = count.clamp(1, MAX_COUNT) - 1;
+        let body = &recipe[1..];
+        let body = body.strip_suffix(&[Command::LeaveInsert]).unwrap_or(body);
+        (repeats > 0 && (open || !body.is_empty())).then_some(Self {
+            repeats,
+            open,
+            body,
+        })
+    }
+}
+
 impl Editor<'_> {
+    pub(in crate::workspace) fn insert_will_expand(&self) -> bool {
+        self.modal.mode() == Mode::Insert
+            && self
+                .state
+                .pending_recipe
+                .as_ref()
+                .is_some_and(|(_, recipe)| InsertTail::from_recipe(recipe).is_some())
+    }
+
+    pub(in crate::workspace) fn finish_submission_edit(&mut self) -> Result<(), EditRefused> {
+        self.view.search.cancel();
+        self.modal.cancel_pending();
+        let command = match self.modal.mode() {
+            Mode::Insert => Command::LeaveInsert,
+            Mode::Visual(_) => Command::CancelSelection,
+            _ => return Ok(()),
+        };
+        self.message.clear();
+        clear_wrap_goal(self.view, &command);
+        if !self.state.macros.route(&command, self.message) {
+            return Err(EditRefused);
+        }
+        let recording = self.state.macros.recording_slot().is_some();
+        self.capture_macro_command(&command);
+        let notice = (recording && self.state.macros.recording_slot().is_none())
+            .then(|| std::mem::take(self.message));
+        let cursor = self.view.cursor;
+        let result = if command == Command::LeaveInsert {
+            self.finish_insert()
+        } else {
+            self.execute_inner(command);
+            Ok(())
+        };
+        if cursor != self.view.cursor {
+            self.view.forget_search_hit();
+        }
+        append_feedback(self.message, notice);
+        result
+    }
+
     pub(in crate::workspace) fn execute_recorded(
         &mut self,
         command: Command,
@@ -145,16 +212,14 @@ impl Editor<'_> {
         if self.state.repeating {
             return self.execute_inner(command);
         }
+        if command == Command::LeaveInsert {
+            let _ = self.finish_insert();
+            return None;
+        }
         let starts_insert = command.enters_insert();
         let mirroring = self.state.block_insert.is_some();
         let cursor_before = self.view.cursor;
         let mut split_insert = false;
-        if command == Command::LeaveInsert
-            && let Some((revision, recipe)) = self.state.pending_recipe.take()
-        {
-            self.extend_insert(&recipe);
-            self.state.pending_recipe = Some((revision, recipe));
-        }
         let revision = self.document.revision();
         if starts_insert {
             self.state.pending_recipe = Some((revision, vec![command.clone()]));
@@ -188,7 +253,7 @@ impl Editor<'_> {
                 call,
             } = &command
         {
-            self.accept_completion(prefix, replacement.clone(), call.clone(), import);
+            let _ = self.accept_completion(prefix, replacement.clone(), call.clone(), import);
             None
         } else {
             self.execute_inner(command.clone())
@@ -219,9 +284,7 @@ impl Editor<'_> {
             self.finish_interrupted_insert_recipe();
             split_insert = true;
         }
-        if command == Command::LeaveInsert {
-            self.finish_recipe();
-        } else if split_insert && self.modal.mode() == Mode::Insert {
+        if split_insert && self.modal.mode() == Mode::Insert {
             self.state.pending_recipe = Some((
                 self.document.revision(),
                 vec![Command::EnterInsert(Placement::Here)],
@@ -287,7 +350,7 @@ impl Editor<'_> {
         line: usize,
         budget: &mut auto_indent::SyntaxBudget,
         leader: &str,
-    ) {
+    ) -> Result<(), EditRefused> {
         let mut text = self.document.newline().to_owned();
         text.push_str(&auto_indent::after_break(
             self.document,
@@ -297,7 +360,7 @@ impl Editor<'_> {
         ));
         text.push_str(leader);
         let after = offset + text.len();
-        self.edit(offset..offset, text, after);
+        self.try_edit(offset..offset, text, after)
     }
 
     pub(in crate::workspace) fn begin_insert(&mut self) {
@@ -315,7 +378,7 @@ impl Editor<'_> {
             text.push_str(self.document.newline());
             self.edit(offset..offset, text, after);
         } else {
-            self.insert_newline(end, line, &mut auto_indent::SyntaxBudget::new(), leader);
+            let _ = self.insert_newline(end, line, &mut auto_indent::SyntaxBudget::new(), leader);
         }
     }
 
@@ -324,27 +387,34 @@ impl Editor<'_> {
         Some(format!("{prefix} "))
     }
 
-    fn extend_insert(&mut self, recipe: &[Command]) {
-        let (count, open, leader) = match recipe.first() {
-            Some(Command::CountedInsert { placement, count }) => (
-                *count,
-                matches!(placement, Placement::Above | Placement::Below),
-                String::new(),
-            ),
-            Some(Command::OpenComment { count, .. }) if *count > 1 => {
-                let Some(leader) = self.comment_leader() else {
-                    return;
-                };
-                (*count, true, leader)
-            }
-            _ => return,
+    fn finish_insert(&mut self) -> Result<(), EditRefused> {
+        let result = self.state.pending_recipe.take().map_or(Ok(()), |pending| {
+            let result = self.extend_insert(&pending.1);
+            self.state.pending_recipe = Some(pending);
+            result
+        });
+        self.execute_inner(Command::LeaveInsert);
+        self.finish_recipe();
+        result
+    }
+
+    fn extend_insert(&mut self, recipe: &[Command]) -> Result<(), EditRefused> {
+        let Some(InsertTail {
+            repeats,
+            open,
+            body,
+        }) = InsertTail::from_recipe(recipe)
+        else {
+            return Ok(());
         };
-        let repeats = count.clamp(1, MAX_COUNT) - 1;
-        let body =
-            &recipe[1..recipe.len() - usize::from(recipe.last() == Some(&Command::LeaveInsert))];
-        if repeats == 0 || (!open && body.is_empty()) {
-            return;
-        }
+        let leader = if matches!(recipe.first(), Some(Command::OpenComment { .. })) {
+            let Some(leader) = self.comment_leader() else {
+                return Ok(());
+            };
+            leader
+        } else {
+            String::new()
+        };
         let steps = (body.len() + usize::from(open)).saturating_mul(repeats);
         let newline_bytes = self.document.newline().len() + auto_indent::MAX_AUTO_INDENT;
         let bytes = body.iter().fold(
@@ -360,7 +430,7 @@ impl Editor<'_> {
         );
         if steps > MAX_COUNT || !self.check_put_size(bytes, repeats, 0) {
             *self.message = "Counted insert expansion exceeds the per-command limit".into();
-            return;
+            return Err(EditRefused);
         }
         let mut budget = auto_indent::SyntaxBudget::new();
         for _ in 0..repeats {
@@ -370,18 +440,16 @@ impl Editor<'_> {
                 .chain(body.iter().map(|command| (command, "")))
             {
                 if !self.state.macros.route(command, self.message) {
-                    return;
+                    return Err(EditRefused);
                 }
                 if *command == Command::Newline && self.state.block_insert.is_none() {
-                    self.insert_newline(self.view.cursor, self.cursor_line(), &mut budget, leader);
+                    self.insert_newline(self.view.cursor, self.cursor_line(), &mut budget, leader)?;
                 } else {
-                    self.execute_inner(command.clone());
-                }
-                if self.replaying_macro() && !self.message.is_empty() {
-                    return;
+                    self.execute_insert_action(command.clone())?;
                 }
             }
         }
+        Ok(())
     }
 
     fn finish_recipe(&mut self) {
@@ -485,11 +553,11 @@ impl Editor<'_> {
         let revision = self.document.revision();
         self.state.repeating = true;
         for (index, command) in recipe.iter().enumerate() {
-            if *command == Command::LeaveInsert {
-                self.extend_insert(&recipe);
-                if self.replaying_macro() && !self.message.is_empty() {
-                    break;
-                }
+            if *command == Command::LeaveInsert
+                && self.extend_insert(&recipe).is_err()
+                && self.replaying_macro()
+            {
+                break;
             }
             // Recipes contain editing commands only; no asynchronous effects.
             if self.state.macros.route(command, self.message) {
@@ -510,6 +578,123 @@ impl Editor<'_> {
         self.state.repeating = false;
         if self.document.revision() != revision {
             self.state.last_recipe = recipe;
+        }
+    }
+
+    fn execute_insert_action(&mut self, command: Command) -> Result<(), EditRefused> {
+        use Command::*;
+        match command {
+            Insert(text) => {
+                if self
+                    .document
+                    .annotation_on_line(self.cursor_line())
+                    .is_some()
+                {
+                    *self.message = "A folded quote must stay on its own row".into();
+                    return Err(EditRefused);
+                }
+                // Bracketed paste is literal text, not replayed commands; normalize only new input.
+                let text = text
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .replace('\n', self.document.newline());
+                if self.state.block_insert.is_some() {
+                    return self.edit_block_insert(BlockInput::Insert(&text));
+                }
+                let at = self.view.cursor;
+                let range = self.selected_argument().unwrap_or(at..at);
+                if let Some(call) = &mut self.state.call {
+                    call.selected = false;
+                }
+                let after = range.start + text.len();
+                self.try_edit(range, text, after)
+            }
+            AcceptCompletion {
+                prefix,
+                replacement,
+                call,
+            } => {
+                if call.is_some() {
+                    self.state.call = None;
+                }
+                self.accept_completion(&prefix, replacement, call, Vec::new())
+            }
+            NextCallArgument => {
+                self.step_call();
+                Ok(())
+            }
+            Newline => {
+                if self.state.block_insert.is_some() {
+                    return self.edit_block_insert(BlockInput::Insert("\n"));
+                }
+                self.insert_newline(
+                    self.view.cursor,
+                    self.cursor_line(),
+                    &mut auto_indent::SyntaxBudget::new(),
+                    "",
+                )
+            }
+            Backspace | DeleteWordBackward | DeleteToLineStart | Delete => {
+                if self.state.block_insert.is_some() {
+                    return self.edit_block_insert(match command {
+                        Backspace => BlockInput::Backspace,
+                        DeleteWordBackward => BlockInput::DeleteWordBackward,
+                        DeleteToLineStart => BlockInput::DeleteToStart,
+                        _ => BlockInput::Delete,
+                    });
+                }
+                if let Some(range) = self.selected_argument() {
+                    let start = range.start;
+                    self.state.call.as_mut().unwrap().selected = false;
+                    return self.try_edit(range, String::new(), start);
+                }
+                let at = self.view.cursor;
+                let line_start = self.document.line_start(self.cursor_line());
+                let range = match command {
+                    Backspace => self.document.previous_grapheme(at)..at,
+                    DeleteWordBackward if at == line_start => {
+                        self.document.previous_grapheme(at)..at
+                    }
+                    DeleteWordBackward => word_backward(self.document, at, line_start, false)..at,
+                    DeleteToLineStart => line_start..at,
+                    _ => {
+                        let end = if self.modal.mode() == Mode::Insert {
+                            self.document.len()
+                        } else {
+                            self.document.line_end(self.cursor_line())
+                        };
+                        if at >= end {
+                            return Ok(());
+                        }
+                        at..self.document.next_grapheme(at)
+                    }
+                };
+                if range.is_empty() && command != Backspace {
+                    return Ok(());
+                }
+                let range = self.document.include_rich_atoms(range);
+                let start = range.start;
+                let value = if command == Delete {
+                    Some(
+                        self.capture_register(range.clone(), false)
+                            .ok_or(EditRefused)?,
+                    )
+                } else {
+                    None
+                };
+                let changed = self.try_apply_edits(
+                    crate::document::Transaction::replace(range, String::new()),
+                    start,
+                )?;
+                if self.modal.mode() != Mode::Insert
+                    && changed
+                    && let Some(value) = value
+                {
+                    self.registers.write(None, value, false);
+                }
+                Ok(())
+            }
+            _ => unreachable!("only insert body commands can be replayed"),
         }
     }
 
@@ -896,128 +1081,15 @@ impl Editor<'_> {
                 self.clamp_cursor();
                 self.document.end_group(self.view.cursor);
             }
-            Insert(text) => {
-                if self
-                    .document
-                    .annotation_on_line(self.cursor_line())
-                    .is_some()
-                {
-                    *self.message = "A folded quote must stay on its own row".into();
-                    return None;
-                }
-                // Bracketed paste is literal text, not replayed commands; normalize only new input.
-                let text = text
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .replace('\n', self.document.newline());
-                if self.state.block_insert.is_some() {
-                    self.edit_block_insert(BlockInput::Insert(&text));
-                } else {
-                    let at = self.view.cursor;
-                    let range = self.selected_argument().unwrap_or(at..at);
-                    if let Some(call) = &mut self.state.call {
-                        call.selected = false;
-                    }
-                    let after = range.start + text.len();
-                    self.edit(range, text, after);
-                }
-            }
-            AcceptCompletion {
-                prefix,
-                replacement,
-                call,
-            } => {
-                self.accept_completion(&prefix, replacement, call, Vec::new());
-            }
-            NextCallArgument => self.step_call(),
-            Newline => {
-                if self.state.block_insert.is_some() {
-                    self.edit_block_insert(BlockInput::Insert("\n"));
-                    return None;
-                }
-                self.insert_newline(
-                    self.view.cursor,
-                    self.cursor_line(),
-                    &mut auto_indent::SyntaxBudget::new(),
-                    "",
-                );
-            }
-            Backspace => {
-                if self.state.block_insert.is_some() {
-                    self.edit_block_insert(BlockInput::Backspace);
-                    return None;
-                }
-                if self.remove_selected_argument() {
-                    return None;
-                }
-                let end = self.view.cursor;
-                let start = self.document.previous_grapheme(end);
-                let range = self.document.include_rich_atoms(start..end);
-                let start = range.start;
-                self.edit(range, String::new(), start);
-            }
-            DeleteWordBackward => {
-                if self.state.block_insert.is_some() {
-                    self.edit_block_insert(BlockInput::DeleteWordBackward);
-                    return None;
-                }
-                if self.remove_selected_argument() {
-                    return None;
-                }
-                let end = self.view.cursor;
-                let line_start = self.document.line_start(self.cursor_line());
-                let start = if end == line_start {
-                    self.document.previous_grapheme(end)
-                } else {
-                    word_backward(self.document, end, line_start, false)
-                };
-                if start != end {
-                    let range = self.document.include_rich_atoms(start..end);
-                    let start = range.start;
-                    self.edit(range, String::new(), start);
-                }
-            }
-            DeleteToLineStart => {
-                if self.state.block_insert.is_some() {
-                    self.edit_block_insert(BlockInput::DeleteToStart);
-                    return None;
-                }
-                if self.remove_selected_argument() {
-                    return None;
-                }
-                let start = self.document.line_start(self.cursor_line());
-                if start < self.view.cursor {
-                    let range = self.document.include_rich_atoms(start..self.view.cursor);
-                    let start = range.start;
-                    self.edit(range, String::new(), start);
-                }
-            }
-            Delete => {
-                if self.state.block_insert.is_some() {
-                    self.edit_block_insert(BlockInput::Delete);
-                    return None;
-                }
-                if self.remove_selected_argument() {
-                    return None;
-                }
-                let at = self.view.cursor;
-                let end = if self.modal.mode() == Mode::Insert {
-                    self.document.len()
-                } else {
-                    self.document.line_end(self.cursor_line())
-                };
-                if at < end {
-                    let range = self
-                        .document
-                        .include_rich_atoms(at..self.document.next_grapheme(at));
-                    let at = range.start;
-                    let value = self.capture_register(range.clone(), false)?;
-                    let revision = self.document.revision();
-                    self.edit(range, String::new(), at);
-                    if self.modal.mode() != Mode::Insert && self.document.revision() != revision {
-                        self.registers.write(None, value, false);
-                    }
-                }
+            Insert(_)
+            | AcceptCompletion { .. }
+            | NextCallArgument
+            | Newline
+            | Backspace
+            | DeleteWordBackward
+            | DeleteToLineStart
+            | Delete => {
+                let _ = self.execute_insert_action(command);
             }
             DeleteLine => {
                 return self.execute_inner(Operate {

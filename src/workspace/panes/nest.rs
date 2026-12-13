@@ -220,10 +220,8 @@ impl Workspace {
         }
         match input {
             Input::Control(key @ ('y' | '\r' | 'g')) if self.nest.transcript => {
-                self.cancel_search();
-                self.modal.cancel_pending();
-                if self.modal.mode() != Mode::Normal {
-                    self.execute(Command::LeaveInsert);
+                if self.finish_agent_draft_edit().is_err() {
+                    return Routing::Handled;
                 }
                 let text = self.document.snapshot().to_string();
                 let mode = if *key != 'g' {
@@ -1141,6 +1139,43 @@ mod tests {
             assert!(w.handle(input).is_none(), "unexpected effect from {key:?}");
         }
         assert!(w.nest.pending.is_none());
+    }
+
+    #[test]
+    fn nest_submits_the_finished_open_lines_as_a_follow_up_or_steer() {
+        for (key, mode) in [('y', PromptMode::FollowUp), ('g', PromptMode::Steer)] {
+            let mut w = attached();
+            w.handle(Input::Enter);
+            assert_unsent_nest_keys(&mut w, "seed\x1b2oX");
+            let Some(Effect::Nest(send)) = w.handle(Input::Control(key)) else {
+                panic!("expected a Nest submission");
+            };
+            assert!(
+                matches!(send.operation, Operation::Send { id: 7, text, mode: sent, .. }
+                if text == "seed\nX\nX" && sent == mode)
+            );
+        }
+    }
+
+    #[test]
+    fn nest_does_not_send_a_partial_open_line_expansion_on_overflow() {
+        let mut w = attached();
+        w.handle(Input::Enter);
+        assert_unsent_nest_keys(&mut w, "seed\x1b3o");
+        let body = "X".repeat(crate::workspace::nest::MAX_DRAFT_BYTES / 2);
+        assert!(w.handle(Input::Paste(body.clone())).is_none());
+        assert!(w.handle(Input::Control('y')).is_none());
+        assert!(w.nest.pending.is_none());
+        assert!(w.nest.sends.is_empty());
+        assert!(w.message.contains("limit"), "{}", w.message);
+        assert_eq!(w.document.snapshot().to_string(), format!("seed\n{body}\n"));
+        assert_unsent_nest_keys(&mut w, "u");
+        assert_eq!(w.document.snapshot().to_string(), "seed");
+        assert_unsent_nest_keys(&mut w, "2oX");
+        assert!(
+            matches!(w.handle(Input::Control('y')), Some(Effect::Nest(send))
+            if matches!(send.operation, Operation::Send { ref text, .. } if text == "seed\nX\nX"))
+        );
     }
 
     #[test]

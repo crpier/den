@@ -2102,7 +2102,7 @@ impl Workspace {
         // These sequences belong to result management, not to the modal query.
         let editor = &picker.query_editor().editor;
         if actions.supports(Action::Remove)
-            && editor.modal.mode() == Mode::Normal
+            && editor.modal.is_idle_normal()
             && editor.prompt.is_none()
             && (action.is_none()
                 || matches!(

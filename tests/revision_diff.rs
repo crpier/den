@@ -67,7 +67,7 @@ fn frame(w: &mut Workspace) -> String {
 }
 
 async fn explore_commit(w: &mut Workspace, revision: &str) {
-    assert!(keys(w, " xx").is_none());
+    assert!(keys(w, "su").is_none());
     assert!(w.coverage_menu_open());
     assert!(keys(w, &format!("single commit\n{revision}\n")).is_none());
     assert!(!w.coverage_menu_open());

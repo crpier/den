@@ -1,6 +1,12 @@
-use image::{ExtendedColorType, ImageEncoder as _, codecs::png::PngEncoder};
+use std::{process::Stdio, time::Duration};
 
-use super::*;
+use image::{ExtendedColorType, ImageEncoder as _, codecs::png::PngEncoder};
+use tokio::{process::Command, sync::mpsc, time::timeout};
+
+use super::{
+    super::{PiAction, PiEvent, delivery_refused, run_child},
+    *,
+};
 
 fn png(red: u8) -> ImageReference {
     let mut bytes = Vec::new();
@@ -36,6 +42,119 @@ fn prompt_and_steer_encode_ordered_image_blocks() {
                     .as_slice(),
                 image.bytes.as_ref()
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn prompt_ack_uses_den_identity_and_settlement_cannot_open_the_wire_gate_early() {
+    // Drive the real worker with a local fixture, no Pi process or provider.
+    let child = Command::new("python3")
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            r#"
+import json, sys
+
+def emit(**record):
+    print(json.dumps(record), flush=True)
+
+prompts = 0
+preflight = False
+for line in sys.stdin:
+    request = json.loads(line)
+    wire = request['id']
+    operation = request['type']
+    data = {}
+    if operation == 'get_messages':
+        data = {'messages': []}
+    elif operation == 'get_state':
+        preflight = wire.startswith('preflight:')
+        data = dict(isStreaming=False, isCompacting=False, pendingMessageCount=0,
+                    model=dict(provider='fixture', id='visual', input=['text', 'image']))
+    elif operation == 'prompt':
+        assert preflight and wire.startswith('prompt:')
+        assert request['message'] == 'same prompt'
+        assert ('images' in request) == (prompts == 1)
+        preflight = False
+        prompts += 1
+        emit(type='agent_start')
+        emit(type='agent_settled')
+        data = {'disposition': 'started'}
+        emit(type='response', id='prompt:unknown', success=True, data=data)
+    else:
+        assert operation == 'get_session_stats'
+    emit(type='response', id=wire, success=True, data=data)
+assert prompts == 2
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (actions, inbox) = mpsc::channel(8);
+    let (updates, mut events) = mpsc::channel(32);
+    let worker = tokio::spawn(async move { run_child(child, inbox, &updates, 3).await });
+    timeout(Duration::from_secs(3), async {
+        while !matches!(events.recv().await.unwrap().event, PiEvent::Ready) {}
+        let image = png(1);
+        for (id, images) in [(42, [].as_slice()), (43, [&image].as_slice())] {
+            actions
+                .send(PiAction::Deliver(PiDelivery {
+                    id,
+                    kind: PiDeliveryKind::Prompt,
+                    message: PiMessage::new("same prompt".into(), images).unwrap(),
+                }))
+                .await
+                .unwrap();
+            let mut acknowledged = false;
+            loop {
+                match events.recv().await.unwrap().event {
+                    PiEvent::Delivered { id: actual, result } => {
+                        assert!(!acknowledged);
+                        assert_eq!(actual, id);
+                        assert_eq!(result, Ok(()));
+                        acknowledged = true;
+                    }
+                    PiEvent::Ready => {
+                        assert!(acknowledged, "settlement does not acknowledge the prompt");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        actions.send(PiAction::Shutdown).await.unwrap();
+        assert!(worker.await.unwrap().unwrap().is_none());
+    })
+    .await
+    .expect("fake Pi timed out");
+}
+
+#[test]
+fn preflight_refusal_preserves_id_and_only_defers_still_local_follow_ups() {
+    for kind in [
+        PiDeliveryKind::Prompt,
+        PiDeliveryKind::Steer,
+        PiDeliveryKind::FollowUp,
+    ] {
+        for busy in [false, true] {
+            let action = PiAction::Deliver(PiDelivery {
+                id: 42,
+                kind,
+                message: PiMessage::new("refused".into(), &[]).unwrap(),
+            });
+            let event = delivery_refused(action, "not sent".into(), busy);
+            if busy && kind == PiDeliveryKind::FollowUp {
+                assert!(matches!(event, PiEvent::FollowUpDeferred(42)));
+            } else {
+                assert!(
+                    matches!(event, PiEvent::Delivered { id: 42, result: Err(reason) } if reason == "not sent")
+                );
+            }
         }
     }
 }

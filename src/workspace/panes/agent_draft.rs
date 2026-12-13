@@ -171,7 +171,8 @@ impl Workspace {
             Destination::Nest { .. } => DraftBudget::for_nest(used),
         };
         let room = budget.append_room().unwrap_or_default();
-        let line = self.document.line_of(range.start) + 1;
+        let lines = self.document.lines_touched(range.clone());
+        let line = *lines.start() + 1;
         let source = match destination {
             Destination::Nest { id, .. } if self.document.is_nest() => {
                 format!("Nest branch #{id} · rendered transcript line {line}")
@@ -230,9 +231,7 @@ impl Workspace {
             let path = path
                 .to_str()
                 .filter(|path| !path.chars().any(char::is_control))?;
-            // The exclusive end can follow a multibyte grapheme or a line break.
-            let last_grapheme = self.document.previous_grapheme(range.end);
-            let last = self.document.line_of(last_grapheme) + 1;
+            let last = *lines.end() + 1;
             let reference = format!("File: {path}:{line}-{last}\n");
             budget.fits_append(&reference).then_some(reference)
         });

@@ -86,15 +86,16 @@ fn checked_range(
     .then_some((range, linewise))
 }
 
-fn whole_node(doc: &Document, text: &str, start: usize, end: usize) -> (Range<usize>, bool) {
-    let first = doc.line_of(start);
-    let last = doc.line_of(end - 1);
-    let line_start = doc.line_start(first);
-    if text[line_start..start].trim().is_empty() && text[end..doc.line_end(last)].trim().is_empty()
+fn whole_node(doc: &Document, text: &str, range: Range<usize>) -> (Range<usize>, bool) {
+    let lines = doc.lines_touched(range.clone());
+    let line_start = doc.line_start(*lines.start());
+    let line_end = doc.line_end(*lines.end());
+    if text[line_start..range.start].trim().is_empty()
+        && (range.end >= line_end || text[range.end..line_end].trim().is_empty())
     {
-        (line_start..doc.line_start(last + 1), true)
+        (line_start..doc.line_start(*lines.end() + 1), true)
     } else {
-        (start..end, false)
+        (range, false)
     }
 }
 

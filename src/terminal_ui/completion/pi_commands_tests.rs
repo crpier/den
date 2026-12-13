@@ -14,7 +14,7 @@ use ratatui::{
 fn attached_pi(width: u16, height: u16) -> Workspace {
     let mut workspace = Workspace::new(Document::from_text(""));
     workspace.layout_panes(width, height);
-    for ch in " pp".chars() {
+    for ch in "  p".chars() {
         if let Some(Effect::Pi(PiRequest::Open { generation, .. })) =
             workspace.handle(Input::Char(ch))
         {
@@ -160,7 +160,7 @@ fn pi_command_menu_extends_over_the_transcript_only_when_the_draft_is_too_short(
 #[test]
 fn pi_command_picker_draws_kind_badges_without_clipping_action_names() {
     let mut workspace = attached_pi(90, 24);
-    for ch in " p/".chars() {
+    for ch in "  /".chars() {
         workspace.handle(Input::Char(ch));
     }
     let mut terminal = Terminal::new(TestBackend::new(31, 16)).unwrap();

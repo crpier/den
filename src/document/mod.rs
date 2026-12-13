@@ -18,7 +18,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs,
     io::{self, Write},
-    ops::Range,
+    ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -642,9 +642,27 @@ impl Document {
             .is_some_and(|rendered| rendered.source == rendered_markdown::Source::Nest)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_pi_draft(text: &str) -> Self {
-        let mut document = Self::from_text(text);
+        Self::from_pi_draft_snapshot(&RichText::plain(text))
+    }
+
+    pub(crate) fn from_pi_draft_snapshot(content: &RichText) -> Self {
+        let mut document = Self::from_rich_snapshot(content);
         document.pi_draft = true;
+        document
+    }
+
+    /// Load validated content as the history root, not as an edit.
+    pub(crate) fn from_rich_snapshot(content: &RichText) -> Self {
+        let mut document = Self::from_text(content.text());
+        if content.is_rich() {
+            document.history[0] = Arc::new(Revision {
+                rich_spans: content.shared_spans(),
+                annotation_rows: annotation_rows::project(&document.text, content.spans()).into(),
+                ..Revision::default()
+            });
+        }
         document
     }
 
@@ -808,6 +826,7 @@ impl Document {
             self.len()
         }
     }
+    /// Logical line containing the given UTF-8 character boundary.
     pub fn line_of(&self, offset: usize) -> usize {
         let rows = self.annotation_rows();
         if rows.is_empty() {
@@ -819,6 +838,20 @@ impl Document {
                 .saturating_sub(1)
         }
     }
+    /// Inclusive logical lines touched by a half-open byte range whose endpoints
+    /// are UTF-8 character boundaries. A nonempty range ending at a line start
+    /// excludes that line. An empty range (e.g. a deletion) belongs to its offset's line.
+    pub fn lines_touched(&self, range: Range<usize>) -> RangeInclusive<usize> {
+        debug_assert!(range.start <= range.end && range.end <= self.len());
+        let first = self.line_of(range.start);
+        if range.is_empty() {
+            return first..=first;
+        }
+        let last = self.line_of(range.end);
+        // Use the exclusive boundary rather than a byte inside the last scalar.
+        first..=last - usize::from(range.end == self.line_start(last))
+    }
+
     pub fn slice(&self, range: Range<usize>) -> String {
         self.text.byte_slice(range).to_string()
     }
@@ -1040,8 +1073,8 @@ impl Document {
         Ok(())
     }
 
-    /// Lines touched by the current undo transaction, in current coordinates.
-    pub(crate) fn last_changed_lines(&self) -> Option<std::ops::RangeInclusive<usize>> {
+    /// Indentation target of the current undo transaction, in current coordinates.
+    pub(crate) fn last_changed_lines_for_indent(&self) -> Option<RangeInclusive<usize>> {
         let mut changes = self.history[self.current].changes.iter();
         let first = changes.next()?;
         let begins_with_inserted_break = |change: &Change| {
@@ -1064,23 +1097,20 @@ impl Document {
             }
             end = end.max(inserted_end);
         }
-        let mut first_line = self.line_of(start);
+        let lines = self.lines_touched(start..end);
+        let first_line = *lines.start();
+        let next_line = first_line + 1;
         // An opening break can attach a paste or `o` to an existing line
         // without changing that line's body. Shift the new lines, not it.
         if leading_break
-            && first_line + 1 < self.line_count()
+            && next_line < self.line_count()
             && self.line_start(first_line) < start
             && start == self.line_end(first_line)
-            && self.line_start(first_line + 1) <= end
+            && self.line_start(next_line) <= end
         {
-            first_line += 1;
+            return Some(next_line..=(*lines.end()).max(next_line));
         }
-        Some(
-            first_line
-                ..=self
-                    .line_of(end.saturating_sub(1).max(start))
-                    .max(first_line),
-        )
+        Some(lines)
     }
 
     pub fn undo(&mut self) -> Option<usize> {

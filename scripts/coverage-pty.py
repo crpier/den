@@ -64,7 +64,7 @@ def main():
         try:
             editor.wait_for(b"First exploration file")
             assert b"Seen " not in editor.output
-            editor.send(b" xx")
+            editor.send(b"su")
             editor.wait_for(b"Explorations")
             editor.send(b"2 selected")
             editor.wait_for(b"2/2 files")

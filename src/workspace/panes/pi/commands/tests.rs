@@ -176,17 +176,27 @@ fn pi_command_resume_completion_is_not_cleared_again_by_an_older_send_ack() {
     let (mut w, generation, _) = attached();
     draft(&mut w, "/r", 2);
     // The incomplete spelling is literal when explicitly sent with Ctrl-y.
-    assert!(matches!(
-        w.handle(Input::Control('y')),
-        Some(Effect::Pi(PiRequest::Send(text))) if text == "/r"
-    ));
+    let Some(Effect::Pi(PiRequest::Deliver(submission))) = w.handle(Input::Control('y')) else {
+        panic!("expected a prompt");
+    };
+    assert_eq!(submission.message.text(), "/r");
     w.execute(Command::Pane(PaneCommand::Pi(PiCommand::Prompt)));
     w.handle(Input::Control(' '));
     assert_eq!(w.completion_view().unwrap().items[0].label, "/resume");
     assert!(matches!(w.handle(Input::Tab), Some(Effect::Picker(_))));
     assert!(w.document.is_empty());
     let revision = w.document.revision();
-    assert!(update(&mut w, generation, PiEvent::Accepted).is_none());
+    assert!(
+        update(
+            &mut w,
+            generation,
+            PiEvent::Delivered {
+                id: submission.id,
+                result: Ok(())
+            }
+        )
+        .is_none()
+    );
     assert_eq!(w.document.revision(), revision);
     w.handle(Input::Control('c')); // Dismiss the sessions picker, not the draft.
     assert!(w.document.is_pi_draft());
@@ -307,7 +317,7 @@ fn pi_command_inline_selection_replaces_only_the_token_and_send_is_explicit() {
     let composed = "Use /skill:review\n and keep π";
     assert_eq!(w.document.snapshot().to_string(), composed);
     assert!(
-        matches!(w.handle(Input::Control('y')), Some(Effect::Pi(PiRequest::Send(text))) if text == composed)
+        matches!(w.handle(Input::Control('y')), Some(Effect::Pi(PiRequest::Deliver(submission))) if submission.message.text() == composed)
     );
 }
 
@@ -367,7 +377,7 @@ fn pi_command_picker_refresh_preserves_query_and_selected_label() {
     );
     w.handle(Input::Control('c')); // transcript
     assert!(!w.document.is_pi_draft());
-    keys(&mut w, " p/");
+    keys(&mut w, "  /");
     keys(&mut w, "check source");
     assert!(w.handle(Input::Down).is_none());
     let picker = w.picker().unwrap();
@@ -441,7 +451,7 @@ fn pi_command_picker_uses_modals_but_never_submits_or_replaces_the_draft() {
     assert_eq!(w.prompt().unwrap().text, "picompact ");
     assert_eq!(w.document.line(0), original);
     w.handle(Input::Control('c'));
-    keys(&mut w, " p/");
+    keys(&mut w, "  /");
     keys(&mut w, "repair fixtures");
     assert!(w.handle(Input::Enter).is_none());
     assert_eq!(w.document.line(0), "/check-tests keep this draft");
@@ -456,7 +466,7 @@ fn pi_command_picker_leaves_a_standalone_prefix_in_the_draft() {
     draft(&mut w, "/mo", 3);
     w.handle(Input::Escape);
     let revision = w.document.revision();
-    keys(&mut w, " p/");
+    keys(&mut w, "  /");
     keys(&mut w, "/model");
     assert!(matches!(
         w.handle(Input::Enter),

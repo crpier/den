@@ -45,6 +45,12 @@ use open_item::Placement;
 pub type DocumentId = usize;
 const MAX_PANES: usize = 32;
 
+#[derive(Clone, Copy)]
+enum SplitSide {
+    Before,
+    After,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Position {
     cursor: usize,
@@ -517,12 +523,16 @@ impl Panes {
     }
 
     fn split_tree(&self, axis: Axis) -> Option<Tree> {
+        self.split_tree_ordered(axis, SplitSide::After)
+    }
+
+    fn split_tree_ordered(&self, axis: Axis, side: SplitSide) -> Option<Tree> {
         let layout = &self.tabs.layout;
         if layout.tree.count() >= MAX_PANES {
             return None;
         }
         let mut tree = layout.tree.clone();
-        tree.split(layout.active, self.next_pane, axis);
+        tree.split(layout.active, self.next_pane, axis, side);
         (tree.fits(self.bounds)
             && (self.quickfix_layout(&layout.tree).is_none()
                 || self.quickfix_layout(&tree).is_some()))
@@ -634,7 +644,9 @@ impl Workspace {
 
     fn is_jump_landing(&self, location: &Location) -> bool {
         match *location {
-            Location::Loaded { document, .. } => self.reusable_item(document).is_ok(),
+            Location::Loaded { document, .. } => self
+                .item_placement(document)
+                .is_some_and(Placement::is_text_landing),
             Location::Saved { .. } => true,
         }
     }
@@ -1165,7 +1177,11 @@ impl Workspace {
         self.drop_parked_buffer(closed);
     }
 
-    fn unload_buffer_in_active_tab(&mut self, closed: DocumentId, replacement: Option<DocumentId>) {
+    fn unload_buffer_in_active_tab(
+        &mut self,
+        closed: DocumentId,
+        replacement: Option<(PaneId, DocumentId)>,
+    ) {
         self.unload_buffer_in_tab(self.active_tab_id(), closed, replacement);
     }
 
@@ -1173,7 +1189,7 @@ impl Workspace {
         &mut self,
         tab: tabs::TabId,
         closed: DocumentId,
-        replacement: Option<DocumentId>,
+        replacement: Option<(PaneId, DocumentId)>,
     ) {
         let Some(layout) = self
             .panes
@@ -1188,17 +1204,20 @@ impl Workspace {
         let active = self.active_pane();
         // Rebind parked windows first, while the focused view still holds its own position.
         windows.sort_by_key(|&window| window == active);
-        let mut added = None;
+        let mut scratch = None;
+        let mut added = Vec::new();
         for window in windows {
             let showing_closed = self.pane_document_id(window) == Some(closed);
             let id = showing_closed.then(|| {
                 replacement
+                    .filter(|&(pane, _)| pane == window)
+                    .map(|(_, document)| document)
                     .or_else(|| self.window_replacement(window, &recent, closed))
-                    .unwrap_or_else(|| *added.get_or_insert_with(|| self.insert_scratch_buffer()))
+                    .unwrap_or_else(|| *scratch.get_or_insert_with(|| self.insert_scratch_buffer()))
             });
             if let Some(id) = id {
-                if !recent.contains(&id) {
-                    added = Some(id);
+                if !recent.contains(&id) && !added.contains(&id) {
+                    added.push(id);
                 }
                 if window == active {
                     self.show_document(id, None);
@@ -1445,8 +1464,8 @@ impl Workspace {
                 self.panes.rejected_navigation = true;
             }
             PaneCommand::Split(axis) => {
-                if self.reusable_item(self.active_document_id()).is_err() {
-                    self.message = "Comparison is read-only".into();
+                if let Err(message) = self.reusable_item(self.active_document_id()) {
+                    self.message = message.into();
                     self.panes.rejected_navigation = true;
                 } else if let Some(tree) = self.panes.split_tree(axis) {
                     self.split_pane(tree, self.panes.document, Position::from(&self.view).into());
@@ -2072,7 +2091,7 @@ impl Workspace {
 
     fn place_selected_buffer(&mut self, id: DocumentId, split: Option<Axis>) {
         match self.item_placement(id) {
-            Some(Placement::Reusable) => {
+            Some(Placement::Reusable | Placement::Pi(_)) => {
                 self.land_document(OpenResult::Existing(id), split, OpenIntent::Existing);
             }
             Some(Placement::ExistingWindowOnly) if split.is_some() => {
@@ -2629,12 +2648,42 @@ impl Workspace {
     }
 
     fn split_for_document(&self, axis: Axis, document: &OpenResult) -> Option<Tree> {
-        let tree = self.panes.split_tree(axis)?;
+        self.split_for_document_ordered(axis, SplitSide::After, document)
+    }
+
+    fn split_for_document_ordered(
+        &self,
+        axis: Axis,
+        side: SplitSide,
+        document: &OpenResult,
+    ) -> Option<Tree> {
+        let tree = self.panes.split_tree_ordered(axis, side)?;
         let body = self.projected_open_body(std::iter::once(document));
         self.fits_open_layout(&tree, body).then_some(tree)
     }
 
     fn land_document(&mut self, document: OpenResult, split: Option<Axis>, intent: OpenIntent) {
+        if split.is_none()
+            && let OpenResult::Existing(id) = document
+            && let Some(Placement::Pi(window)) = self.item_placement(id)
+        {
+            let pane = self.active_pane();
+            let origin = self.current_location();
+            self.message.clear();
+            if self.open_pi_window(window) {
+                if let Some(offset) = intent.offset(&self.document) {
+                    self.land_at(offset);
+                }
+                if let OpenIntent::Travel(travel) = intent {
+                    self.panes.jumps.finish(pane, travel);
+                } else if pane == self.active_pane() {
+                    self.record_jump(origin);
+                }
+                self.bind_current_jumps();
+                self.prepare_active_viewport();
+            }
+            return;
+        }
         if let Err(message) = self.check_open_landing(&document) {
             self.message = message.into();
             return;
@@ -2841,16 +2890,22 @@ impl Workspace {
     }
 
     fn switch_window_buffer(&mut self, id: DocumentId) {
-        if id != self.active_document_id() {
-            if let Err(message) = self.reusable_item(id) {
-                self.message = message.into();
-                self.panes.rejected_navigation = true;
-                return;
-            }
-            let origin = self.current_location();
-            self.show_document(id, None);
-            self.record_jump(origin);
+        if id == self.active_document_id() {
+            return;
         }
+        if matches!(self.item_placement(id), Some(Placement::Pi(_))) {
+            self.land_document(OpenResult::Existing(id), None, OpenIntent::Existing);
+            self.panes.rejected_navigation = !self.message.is_empty();
+            return;
+        }
+        if let Err(message) = self.reusable_item(id) {
+            self.message = message.into();
+            self.panes.rejected_navigation = true;
+            return;
+        }
+        let origin = self.current_location();
+        self.show_document(id, None);
+        self.record_jump(origin);
     }
 
     fn show_document(&mut self, id: DocumentId, tree: Option<Tree>) {
@@ -2920,6 +2975,10 @@ impl Workspace {
         self.remember_open_buffer(id);
         let position = if id == self.panes.document {
             Position::from(&self.view)
+        } else if matches!(self.item_placement(id), Some(Placement::Pi(_))) {
+            // A live Pi buffer has one view. When it is hidden the parked
+            // document holds its position, not the new pane's alternate.
+            self.panes.documents[&id].position
         } else if tree.is_none()
             && let Some(position) = self.markdown_position(self.panes.tabs.layout.active, id)
         {

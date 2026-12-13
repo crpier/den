@@ -123,7 +123,7 @@ impl Scope {
         }
         match binding.context {
             PiTranscript if context == PiTranscript && self.saved_pi_history => {
-                !matches!(binding.mapping, "Space p/" | ":picommands")
+                !matches!(binding.mapping, "Space Space /" | ":picommands")
             }
             File if context == PiTranscript
                 && (binding.mode == "i"
@@ -133,7 +133,7 @@ impl Scope {
             }
             File if context == PiDraft
                 && (matches!(binding.mapping, "Ctrl-s" | "Ctrl-c" | ":w" | ":wq" | "ZZ")
-                    || binding.mapping == "Space pa" && binding.mode == "v") =>
+                    || binding.mapping == "Space Space a" && binding.mode == "v") =>
             {
                 false
             }
@@ -310,15 +310,15 @@ const GROUPS: &[Group] = &[
     group!([File] "nv"; ":s": "Substitute on a line; :%s for buffer, Visual :s for selected lines; g all per line, c confirm"),
     group!([File, Terminal] "v"; "//": "Find next Exact match for selection", "Space y": "Copy selection to system clipboard"),
     group!([File] "v"; "Space na": "Add selection to the current Nest draft", "Space nf": "Fork the current Nest branch with this annotation"),
-    group!([File] "v"; "Space pa": "Add selection to the Pi draft without sending"),
+    group!([File] "v"; "Space Space a": "Add selection to the Pi draft without sending"),
     group!([File, Terminal] "ov";
         "iw": "Inner word", "aw": "A word", "iW": "Inner WORD", "aW": "A WORD",
         "is": "Inner identifier part", "as": "An identifier part", "i_": "Inner line", "a_": "A line",
         "n": "Near end of line", "r": "Rest of paragraph",
     ),
     group!([PiDraft, PiTranscript] "n";
-        "Space p/": "Browse Pi actions and resources",
-        ":picommands" => "Space p/": "Browse Pi actions and resources"),
+        "Space Space /": "Browse Pi actions and resources",
+        ":picommands" => "Space Space /": "Browse Pi actions and resources"),
     group!([File, Terminal] "n";
         "Esc": "Clear search highlight or cancel pending keys", "Ctrl-c" => "Esc": "Cancel pending keys",
         ":noh": "Hide search highlights", ":nohlsearch" => ":noh": "Hide search highlights",
@@ -333,7 +333,7 @@ const GROUPS: &[Group] = &[
         "mf": "Visit bookmark 4", "mq": "Manage project bookmarks",
         "Space y": "Copy a motion to the system clipboard", "Space yy": "Copy a line to the system clipboard",
         "Space yf{char}": "Copy through the next occurrence of the character",
-        "Space bd": "Close buffer", ":bd" => "Space bd": "Close buffer", ":bdelete" => ":bd": "Close buffer",
+        "Space d": "Close buffer", ":bd" => "Space d": "Close buffer", ":bdelete" => ":bd": "Close buffer",
         "Ctrl-w h": "Focus left window", "Ctrl-h" => "Ctrl-w h": "Focus left window",
         "Ctrl-w j": "Focus lower window", "Ctrl-j" => "Ctrl-w j": "Focus lower window",
         "Ctrl-w k": "Focus upper window", "Ctrl-k" => "Ctrl-w k": "Focus upper window",
@@ -352,7 +352,7 @@ const GROUPS: &[Group] = &[
         "]b": "Switch to next buffer", "[b": "Switch to previous buffer", "Ctrl-6": "Switch to this window's alternate buffer",
         ":bn" => "]b": "Switch to next buffer", ":bp" => "[b": "Switch to previous buffer", ":only": "Close other windows",
         "gt": "Switch to next tab (count selects tab)", "gT": "Switch to previous tab",
-        "Space m": "Toggle live Markdown rendering", ":render" => "Space m": "Toggle live Markdown rendering",
+        "gm": "Toggle live Markdown rendering", ":render" => "gm": "Toggle live Markdown rendering",
         ":nest": "List Nest sessions; :nest ID attaches one",
         ":nestnew": "Start a Nest conversation in a Git checkout",
         ":nestprompt": "Open or focus the Nest prompt window",
@@ -362,45 +362,45 @@ const GROUPS: &[Group] = &[
         "Space nf" => ":nestfork": "Choose a boundary for a new Nest branch",
         ":nestforkcancel": "Cancel a pending Nest fork", ":nestforkretry": "Recover or retry a pending Nest fork",
         ":nestforkquote": "Recover an annotation from a canceled Nest fork",
-        // These first Pi chords also fit in the capped Space p prefix hint.
-        "Space pp": "Start Pi or focus its prompt",
-        "Space pi": "Start editing the Pi draft",
-        "Space pC": "Compact the Pi conversation after pending work",
-        "Space pB": "Read saved Pi history; repeat for an older page",
-        "Space pt": "Cycle collapsed calls, turn summaries, and expanded Pi tools",
-        "Space pT": "Show or hide Pi thinking independently of effort and tools",
-        "Space pf": "Find an exchange in the current Pi transcript",
-        "Space pm": "Choose the model for the attached Pi session",
-        "Space pM": "Cycle the Pi model",
-        "Space ph": "Choose a thinking level supported by the current Pi model",
-        "Space pH": "Cycle the Pi thinking level",
-        "Space pn": "Start a fresh Pi session without sending",
-        "Space pN": "Open :piname to name or rename the attached idle Pi session",
-        "Space ps": "Find and resume a native Pi conversation",
-        "Space pS": "Read a snapshot of the attached Pi session and pending work",
-        "Space pq": "Answer Pi’s pending question",
-        "Space pu": "Focus pending Pi messages and compaction",
-        "Space pa": "Abort the active Pi turn",
-        "Space pc": "Close an idle Pi session",
-        ":pihistory" => "Space pB": "Read saved Pi history; use older, newer, or live to navigate",
-        ":pi" => "Space pp": "Start Pi or focus its prompt; :pi ID or :pi FILE resumes a saved session",
-        ":piprompt" => "Space pi": "Start editing the Pi draft",
-        ":piqueue" => "Space pu": "Focus pending Pi messages and compaction",
-        ":pitools" => "Space pt": "Cycle Pi tool display (Enter toggles a fold)",
-        ":pithinkingview" => "Space pT": "Show or hide Pi thinking text",
-        ":pifind" => "Space pf": "Find an exchange in the current Pi transcript",
-        ":pimodel" => "Space pm": "Choose the model for the attached Pi session",
-        ":pimodelnext" => "Space pM": "Cycle the Pi model",
-        ":pithinking" => "Space ph": "Choose a thinking level supported by the current Pi model",
-        ":pithinkingnext" => "Space pH": "Cycle the Pi thinking level",
-        ":pinew" => "Space pn": "Start a fresh Pi session without sending",
+        // These first Pi chords also fit in the capped Space Space prefix hint.
+        "Space Space p": "Start Pi or focus its prompt",
+        "Space Space i": "Start editing the Pi draft",
+        "Space Space C": "Compact the Pi conversation after pending work",
+        "Space Space B": "Read saved Pi history; repeat for an older page",
+        "Space Space t": "Cycle collapsed calls, turn summaries, and expanded Pi tools",
+        "Space Space T": "Show or hide Pi thinking independently of effort and tools",
+        "Space Space f": "Find an exchange in the current Pi transcript",
+        "Space Space m": "Choose the model for the attached Pi session",
+        "Space Space M": "Cycle the Pi model",
+        "Space Space h": "Choose a thinking level supported by the current Pi model",
+        "Space Space H": "Cycle the Pi thinking level",
+        "Space Space n": "Start a fresh Pi session without sending",
+        "Space Space N": "Open :piname to name or rename the attached idle Pi session",
+        "Space Space s": "Find and resume a native Pi conversation",
+        "Space Space S": "Read a snapshot of the attached Pi session and pending work",
+        "Space Space q": "Answer Pi’s pending question",
+        "Space Space u": "Focus pending Pi messages and compaction",
+        "Space Space a": "Abort the active Pi turn",
+        "Space Space c": "Close an idle Pi session",
+        ":pihistory" => "Space Space B": "Read saved Pi history; use older, newer, or live to navigate",
+        ":pi" => "Space Space p": "Start Pi or focus its prompt; :pi ID or :pi FILE resumes a saved session",
+        ":piprompt" => "Space Space i": "Start editing the Pi draft",
+        ":piqueue" => "Space Space u": "Focus pending Pi messages and compaction",
+        ":pitools" => "Space Space t": "Cycle Pi tool display (Enter toggles a fold)",
+        ":pithinkingview" => "Space Space T": "Show or hide Pi thinking text",
+        ":pifind" => "Space Space f": "Find an exchange in the current Pi transcript",
+        ":pimodel" => "Space Space m": "Choose the model for the attached Pi session",
+        ":pimodelnext" => "Space Space M": "Cycle the Pi model",
+        ":pithinking" => "Space Space h": "Choose a thinking level supported by the current Pi model",
+        ":pithinkingnext" => "Space Space H": "Cycle the Pi thinking level",
+        ":pinew" => "Space Space n": "Start a fresh Pi session without sending",
         ":coverage": "Start fresh for this file; :coverage quickfix uses pinned files; :coverage status reports progress",
-        ":pisessions" => "Space ps": "Find and resume a native Pi conversation",
+        ":pisessions" => "Space Space s": "Find and resume a native Pi conversation",
         ":pisession" => ":pisessions": "Find and resume a native Pi conversation",
         ":piname": "Name or rename the attached idle Pi session: :piname NAME",
-        ":piabort" => "Space pa": "Abort the active Pi turn",
-        ":piclose" => "Space pc": "Close an idle Pi session",
-        ":picompact" => "Space pC": "Compact after pending work; optional instructions follow the command",
+        ":piabort" => "Space Space a": "Abort the active Pi turn",
+        ":piclose" => "Space Space c": "Close an idle Pi session",
+        ":picompact" => "Space Space C": "Compact after pending work; optional instructions follow the command",
         "Space e": "Open or focus explorer at the left edge of this tab", ":exploreleft" => "Space e": "Open or focus explorer on the left",
         "Space E": "Open explorer here, or beside a comparison", ":explore": "Open project explorer in this window",
         ":tabnew": "Open a new layout tab", ":tabedit" => ":tabnew": "Open a file in a new layout tab", ":tabclose": "Close the current tab",
@@ -439,8 +439,8 @@ const GROUPS: &[Group] = &[
         "[m": "Previous function start", "]m": "Next function start", "[M": "Previous function end", "]M": "Next function end",
     ),
     group!([File] "n" @ "rust";
-        "Space tsp": "Swap parameter or argument with next", "Space tsP": "Swap parameter or argument with previous",
-        "Space tsf": "Swap function with next", "Space tsF": "Swap function with previous",
+        "Sp": "Swap parameter or argument with next", "SP": "Swap parameter or argument with previous",
+        "Sf": "Swap function with next", "SF": "Swap function with previous",
         "gd": "Go to definition", "grr": "Find references", "gri": "Find implementations", "grs": "Find workspace symbols",
         "K": "Show symbol help", "grn": "Rename symbol", "gra": "Show code actions", "gq": "Format Rust buffer",
     ),
@@ -455,12 +455,12 @@ const GROUPS: &[Group] = &[
     group!([PiDraft] "n";
         ":w" => "Ctrl-s": "Keep the Pi draft in memory without sending",
         "Enter": "Start editing the Pi draft",
-        "Space pz": "Stash the whole draft in a free named register; s\" to recover",
-        ":pistash" => "Space pz": "Stash the whole draft in a free named register",
-        "Space pv": "Paste a PNG or JPEG from the system clipboard into this draft",
-        "Space po": "Open :piattach to complete a local PNG or JPEG path",
-        ":pipaste" => "Space pv": "Attach a clipboard image without sending",
-        ":piattach" => "Space po": "Attach a PNG or JPEG; use :piattach PATH or complete a local path",
+        "Space Space z": "Stash the whole draft in a free named register; s\" to recover",
+        ":pistash" => "Space Space z": "Stash the whole draft in a free named register",
+        "Space Space v": "Paste a PNG or JPEG from the system clipboard into this draft",
+        "Space Space o": "Open :piattach to complete a local PNG or JPEG path",
+        ":pipaste" => "Space Space v": "Attach a clipboard image without sending",
+        ":piattach" => "Space Space o": "Attach a PNG or JPEG; use :piattach PATH or complete a local path",
         "]i": "Next image attachment", "[i": "Previous image attachment",
         "K": "Preview the image or peek at the quotation; K again edits the quote"),
     group!([PiDraft] "niv";
@@ -513,10 +513,10 @@ const GROUPS: &[Group] = &[
         ":w": "Review pending explorer changes", "Ctrl-s" => ":w": "Review pending explorer changes",
     ),
     group!([File, GitDiff] "n";
-        "Space xx": "Create, resume, reset, or delete an exploration",
+        "su": "Create, resume, reset, or delete an exploration",
         "Space xs": "Toggle exploration shading behind line numbers",
         ":coverage show" => "Space xs": "Toggle exploration shading behind line numbers",
-        "Space xf": "Browse exploration files, least explored first",
+        "sU": "Browse exploration files, least explored first",
         "Space xp": "Pause or resume exploration",
         "Space xe": "Exclude a file or directory from the active exploration",
         "Space xr": "Refresh the active exploration",
@@ -525,7 +525,7 @@ const GROUPS: &[Group] = &[
         "Space xv": "Mark the current file visited", "Space xu": "Mark the current file unvisited"),
     group!([File] "v";
         "Space xv": "Mark the selected lines visited", "Space xu": "Mark the selected lines unvisited"),
-    group!([File, Explorer, GitDiff] "n"; "Space ga": "Stage all saved changes in the project Git worktree"),
+    group!([File, Explorer, GitDiff] "n"; "gA": "Stage all saved changes in the project Git worktree"),
     group!([File, GitDiff] "n";
         ":blame": "Show read-only file blame; press ~ for the first parent",
         ":gitblame" => ":blame": "Show read-only file blame",
@@ -533,7 +533,7 @@ const GROUPS: &[Group] = &[
     group!([File, Explorer, GitDiff] "n";
         ":gitdiff": "Show changes left to stage for the current file", ":gitdiffall": "Show the repository's changed files",
         ":gitdiffall --staged": "Review staged changes (HEAD to index, read-only)",
-        "Space gd" => ":gitdiffall": "Show the repository's changed files"),
+        "gD" => ":gitdiffall": "Show the repository's changed files"),
     group!([GitDiff] "n";
         "Space e": "Show or focus the changed-file tree", "Space E": "Switch to the project explorer",
         "Ctrl-h": "Focus the changed-file tree", "Ctrl-l": "Focus the comparison",
@@ -582,7 +582,7 @@ const GROUPS: &[Group] = &[
         "dd": "Retract or recover a Den-held message into a delete register; cancel pending compaction",
         "Esc": "Return to the draft", "Ctrl-c" => "Esc": "Return to the draft",
         "q" => "Esc": "Return to the draft", "Ctrl-j" => "Esc": "Return to the draft",
-        "Space pu" => "Esc": "Return to the draft", ":piqueue" => "Space pu": "Return to the draft",
+        "Space Space u" => "Esc": "Return to the draft", ":piqueue" => "Space Space u": "Return to the draft",
         ":": "Open command prompt", "sk": "Show Pi queue keymaps"),
     group!([PiQueue] "v"; "y": "Yank the selection"),
     group!([Search, Prompt] "niv"; "Enter": "Accept prompt", "Ctrl-c": "Cancel prompt"),
@@ -725,11 +725,60 @@ mod tests {
     }
 
     #[test]
+    fn remapped_keys_are_discoverable_only_under_their_current_spellings() {
+        let mut file = Scope::new(Context::File);
+        file.language = Some("rust");
+        let rows = bindings(Some(file));
+        for mapping in [
+            "su", "sU", "gd", "gD", "gA", "gm", "Space d", "Sp", "SP", "Sf", "SF",
+        ] {
+            assert!(
+                rows.iter()
+                    .any(|row| row.mode == "n" && row.mapping == mapping),
+                "{mapping}"
+            );
+        }
+        assert!(rows.iter().any(|row| row.mode == "v" && row.mapping == "S"));
+
+        for row in bindings(None) {
+            for key in [row.mapping, row.alias] {
+                assert!(!key.starts_with("Space p"), "{key}");
+                assert!(
+                    !matches!(
+                        key,
+                        "Space gd"
+                            | "Space ga"
+                            | "Space m"
+                            | "Space bd"
+                            | "Space xx"
+                            | "Space xf"
+                            | "Space tsp"
+                            | "Space tsP"
+                            | "Space tsf"
+                            | "Space tsF"
+                    ),
+                    "{key}"
+                );
+            }
+        }
+        let diff = Scope::new(Context::GitDiff);
+        let hints = continuations(diff, super::super::Mode::Normal, "g");
+        for mapping in ["gD", "gA"] {
+            assert!(
+                hints
+                    .iter()
+                    .any(|hint| hint.starts_with(&format!("{mapping}  "))),
+                "{hints:?}"
+            );
+        }
+    }
+
+    #[test]
     fn pi_keymaps_describe_the_focused_buffer_without_collisions() {
         let file = bindings(Some(Scope::new(Context::File)));
         assert!(!file.iter().any(|row| matches!(
             row.mapping,
-            "Space p/" | "Space po" | "Space pv" | "Space pz"
+            "Space Space /" | "Space Space o" | "Space Space v" | "Space Space z"
         )));
         let draft = bindings(Some(Scope::new(Context::PiDraft)));
         for (mode, key, description) in [
@@ -755,12 +804,12 @@ mod tests {
         assert!(
             !draft
                 .iter()
-                .any(|row| row.mapping == "Space pa" && row.mode.contains('v'))
+                .any(|row| row.mapping == "Space Space a" && row.mode.contains('v'))
         );
         for (command, key) in [
-            (":piattach", "Space po"),
-            (":pipaste", "Space pv"),
-            (":pistash", "Space pz"),
+            (":piattach", "Space Space o"),
+            (":pipaste", "Space Space v"),
+            (":pistash", "Space Space z"),
         ] {
             assert!(
                 draft
@@ -797,9 +846,9 @@ mod tests {
         assert!(
             !saved
                 .iter()
-                .any(|row| matches!(row.mapping, "Space p/" | ":picommands"))
+                .any(|row| matches!(row.mapping, "Space Space /" | ":picommands"))
         );
-        assert!(saved.iter().any(|row| row.mapping == "Space pB"));
+        assert!(saved.iter().any(|row| row.mapping == "Space Space B"));
     }
 
     #[test]

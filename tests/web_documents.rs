@@ -157,7 +157,7 @@ async fn canceled_web_reader_refresh_does_not_replace_text_or_move_the_caret() {
     ]);
     let mut w = Workspace::new(Document::from_text(&format!("{base}/example.md")));
     follow(&mut w, "gf").await;
-    let Some(Effect::Open(render)) = keys(&mut w, " m") else {
+    let Some(Effect::Open(render)) = keys(&mut w, "gm") else {
         panic!("expected web reader")
     };
     w.finish_open(render.load(None).await);
@@ -205,7 +205,7 @@ async fn rendered_markdown_follows_remote_markdown_and_resolves_links_relative_t
     let source = dir.path().join("source.md");
     std::fs::write(&source, format!("[Remote](<{base}/guide/notes.md?raw=1>)")).unwrap();
     let mut w = Workspace::open(&source).unwrap();
-    let Some(Effect::Open(render)) = keys(&mut w, " m") else {
+    let Some(Effect::Open(render)) = keys(&mut w, "gm") else {
         panic!("expected local reader")
     };
     w.finish_open(render.read(None));
@@ -225,7 +225,7 @@ async fn rendered_markdown_follows_remote_markdown_and_resolves_links_relative_t
     assert_eq!((w.cursor_line(), w.cursor_column()), (1, 0));
     w.handle(Input::Control('o'));
     assert_eq!(w.active_document_id(), reader);
-    let Some(Effect::Open(source)) = keys(&mut w, " m") else {
+    let Some(Effect::Open(source)) = keys(&mut w, "gm") else {
         panic!("expected remote source")
     };
     w.finish_open(source.load(None).await);
@@ -245,7 +245,7 @@ async fn rendered_web_fragments_and_footnotes_jump_without_refetching() {
     let path = dir.path().join("start.md");
     std::fs::write(&path, format!("[Remote]({base}/sample.md)")).unwrap();
     let mut w = Workspace::open(&path).unwrap();
-    let Some(Effect::Open(render)) = keys(&mut w, " m") else {
+    let Some(Effect::Open(render)) = keys(&mut w, "gm") else {
         panic!("expected local reader")
     };
     w.finish_open(render.read(None));

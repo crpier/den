@@ -142,7 +142,7 @@ fn launch_scope_and_resumed_pi_logical_cwd_stay_independent() {
     assert_eq!(Path::new(&requested), session);
     assert_eq!(w.editor_path_base(), None);
     for event in [
-        PiEvent::SessionFile(session.clone()),
+        PiEvent::SessionFile(session),
         PiEvent::SessionWorkingDirectory(cwd.clone()),
         PiEvent::Ready,
     ] {
@@ -160,9 +160,7 @@ fn launch_scope_and_resumed_pi_logical_cwd_stay_independent() {
     ));
     w.finish_pi(PiUpdate {
         generation,
-        event: PiEvent::FreshSession {
-            previous_file: Some(session),
-        },
+        event: PiEvent::FreshSession,
     });
     assert_eq!(w.editor_path_base(), Some(cwd.as_path()));
 }

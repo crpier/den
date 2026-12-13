@@ -85,7 +85,7 @@ fn git_files_follow_the_checkout_of_a_rendered_markdown_source() {
     fs::write(root.join("note.md"), "# Project notes\n").unwrap();
     fs::write(root.join("other.txt"), "also in this checkout\n").unwrap();
     let mut w = Workspace::open(&root.join("note.md")).unwrap();
-    keys(&mut w, " m");
+    keys(&mut w, "gm");
     assert!(
         w.document.path().is_none(),
         "the reader is not a file buffer"

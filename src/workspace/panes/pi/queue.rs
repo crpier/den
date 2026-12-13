@@ -1,5 +1,5 @@
-//! A read-only view over delivery's snapshots. The editable draft is never the
-//! source or destination of a queue command.
+//! A read-only view over delivery snapshots and retained drafts. The editable
+//! draft is never the source or destination of a queue command.
 use super::{PiQueueRow, Workspace, delivery::PiQueueKind};
 use crate::{
     document::{Document, RichText},
@@ -40,6 +40,7 @@ struct QueueItem {
     label: &'static str,
     start: usize,
     compact_text: Option<String>,
+    origin: Option<String>,
 }
 
 pub(crate) struct PiQueueRowLabel {
@@ -89,6 +90,7 @@ impl PiQueuePanel {
                 PiQueueKind::RemoteFollowUp => ("Follow·Pi", "P"),
                 PiQueueKind::FollowUp => ("Follow up", "F"),
                 PiQueueKind::Recovery => ("Recover", "R"),
+                PiQueueKind::UnsentDraft => ("Draft", "D"),
                 PiQueueKind::Compact => ("Compact", "C"),
             }
         } else {
@@ -116,10 +118,14 @@ impl PiQueuePanel {
         {
             Some(PiQueueKind::Steer | PiQueueKind::RemoteFollowUp) => "Pi-owned",
             Some(PiQueueKind::FollowUp) => "dd retract",
-            Some(PiQueueKind::Recovery) => "dd recover",
+            Some(PiQueueKind::Recovery | PiQueueKind::UnsentDraft) => "dd recover",
             Some(PiQueueKind::Compact) => "dd cancel",
             None => "No pending work",
         }
+    }
+
+    pub(crate) fn selected_origin(&self) -> Option<&str> {
+        self.item_at(self.selected_row()?)?.origin.as_deref()
     }
 
     fn sync<'a, I: Iterator<Item = &'a PiQueueRow>>(
@@ -171,21 +177,13 @@ impl PiQueuePanel {
                 start: text.len(),
                 compact_text: (row.kind == PiQueueKind::Compact)
                     .then(|| row.value.text().to_owned()),
+                origin: row.origin.clone(),
             });
             row.value.content().append_to(&mut text, &mut spans);
         }
         self.buffer.cancel_search();
-        self.buffer.document = if spans.is_empty() {
-            Document::from_text(&text)
-        } else {
-            let content =
-                RichText::new(text, spans).expect("queue projection joins valid snapshots");
-            let mut document = Document::from_pi_draft("");
-            document
-                .replace_rich(0..0, content, 0, 0)
-                .expect("queue projection fits an empty rich buffer");
-            document
-        };
+        let content = RichText::new(text, spans).expect("queue projection joins valid snapshots");
+        self.buffer.document = Document::from_rich_snapshot(&content);
         let mut old_view = std::mem::take(&mut self.buffer.view);
         self.buffer.view.keep_search_query_from(&mut old_view);
         self.buffer.window.document = self.buffer.window.document.wrapping_add(1);
@@ -254,6 +252,17 @@ impl Workspace {
         self.pi.queue.panel.as_deref()
     }
 
+    pub(crate) fn pi_queue_rows(&self) -> impl Iterator<Item = &PiQueueRow> {
+        self.pi.delivery.rows().chain(self.pi.drafts.rows())
+    }
+
+    pub(crate) fn retract_pi_queue_row(&mut self, id: u64) -> Result<RegisterValue, &'static str> {
+        self.pi
+            .drafts
+            .recover(id)
+            .map_or_else(|| self.pi.delivery.retract(id), Ok)
+    }
+
     pub(crate) fn pi_queue_count(&self) -> usize {
         self.pi_queue_rows().count()
     }
@@ -288,30 +297,16 @@ impl Workspace {
             return;
         }
         let focused = self.pi_queue_focused();
-        if !focused && self.pi.delivery.rows().next().is_none() {
+        if !focused && self.pi_queue_rows().next().is_none() {
             self.pi.queue.panel = None;
             self.pi.queue.pane = None;
             return;
         }
-        let draft_area = areas
-            .iter()
-            .find_map(|&(id, area)| (self.pane_document_id(id) == self.pi.draft).then_some(area));
+        let reader = self.pi_reader_pane();
         let host = areas
             .iter()
             .copied()
-            .filter(|&(id, area)| {
-                self.pane_document_id(id) == self.pi.transcript
-                    && area.height >= 2
-                    && area.width >= 4
-            })
-            .max_by_key(|&(_, area)| {
-                let above = draft_area.is_some_and(|draft| {
-                    area.y + area.height + 1 == draft.y
-                        && area.x < draft.x + draft.width
-                        && draft.x < area.x + area.width
-                });
-                (above, area.height)
-            });
+            .find(|&(id, area)| reader == Some(id) && area.height >= 2 && area.width >= 4);
         self.pi.queue.pane = host.map(|(id, _)| id);
         self.refresh_pi_queue(focused);
         let mut text = PaneArea {
@@ -344,7 +339,10 @@ impl Workspace {
         // A pending operator, Visual selection, or search owns the byte
         // offsets it started with. Delivery continues, but the view waits.
         if panel.can_refresh() {
-            panel.sync(|| self.pi.delivery.rows(), asynchronous);
+            panel.sync(
+                || self.pi.delivery.rows().chain(self.pi.drafts.rows()),
+                asynchronous,
+            );
         }
     }
 
@@ -361,6 +359,7 @@ impl Workspace {
             return;
         }
         self.sync_pi_queue_layout(&self.panes.areas());
+        let has_reader = self.pi_reader_pane().is_some();
         let Some(panel) = self
             .pi
             .queue
@@ -368,7 +367,12 @@ impl Workspace {
             .as_deref_mut()
             .filter(|panel| panel.text_visible())
         else {
-            self.message = "Make room above the Pi draft to focus the queue".into();
+            self.message = if has_reader {
+                "Make room above the Pi draft to focus the queue"
+            } else {
+                "Open a Pi reading pane with :pihistory live to focus the queue"
+            }
+            .into();
             return;
         };
         panel.selection_lost = false;
@@ -584,6 +588,8 @@ impl Workspace {
                     "Pending Pi compaction canceled"
                 } else if kind == PiQueueKind::Recovery {
                     "Pi message recovered into delete register"
+                } else if kind == PiQueueKind::UnsentDraft {
+                    "Unsent Pi draft recovered into delete register"
                 } else {
                     "Pi follow-up retracted into delete register"
                 }

@@ -114,6 +114,10 @@ pub(super) struct ClipboardEdit<'a> {
     pub(super) last_cut: &'a mut Option<RegisterValue>,
 }
 
+/// The editor has already supplied feedback for the refused operation.
+#[derive(Debug)]
+pub(super) struct EditRefused;
+
 pub(super) struct Editor<'a> {
     pub(super) document: &'a mut Document,
     pub(super) view: &'a mut DocumentView,
@@ -135,6 +139,23 @@ pub(super) struct Editor<'a> {
 }
 
 impl Workspace {
+    pub(super) fn finish_agent_draft_edit(&mut self) -> Result<(), EditRefused> {
+        if self.modal.mode() == Mode::Normal {
+            return self.editor().finish_submission_edit();
+        }
+        self.prepare_active_viewport();
+        self.completion = None;
+        self.preview = None;
+        self.forget_coaching_motion();
+        self.end_nearby_run();
+        let result = self.editor().finish_submission_edit();
+        self.prepare_active_viewport();
+        if result.is_err() {
+            self.message.push_str("; draft kept");
+        }
+        result
+    }
+
     pub(super) fn edit_window(&self) -> EditWindow {
         EditWindow {
             pane: self.active_pane(),
@@ -257,9 +278,8 @@ fn surround_text_range(document: &Document, range: Range<usize>, linewise: bool)
     if !linewise {
         return range;
     }
-    let first = document.line_of(range.start);
-    let last = document.line_of(document.previous_grapheme(range.end).max(range.start));
-    first_nonblank(document, first)..document.line_end(last)
+    let lines = document.lines_touched(range);
+    first_nonblank(document, *lines.start())..document.line_end(*lines.end())
 }
 
 impl Editor<'_> {
@@ -347,11 +367,29 @@ impl Editor<'_> {
             self.explorer_name_start(self.document.line_of(cursor)),
         )
     }
-    pub(super) fn edit(&mut self, range: std::ops::Range<usize>, text: String, after: usize) {
-        self.apply_edits(Transaction::replace(range, text), after);
+    pub(super) fn edit(&mut self, range: Range<usize>, text: String, after: usize) {
+        let _ = self.try_edit(range, text, after);
+    }
+
+    fn try_edit(
+        &mut self,
+        range: Range<usize>,
+        text: String,
+        after: usize,
+    ) -> Result<(), EditRefused> {
+        self.try_apply_edits(Transaction::replace(range, text), after)
+            .map(|_| ())
     }
 
     pub(super) fn apply_edits(&mut self, transaction: Transaction, after: usize) -> bool {
+        self.try_apply_edits(transaction, after).unwrap_or(false)
+    }
+
+    pub(super) fn try_apply_edits(
+        &mut self,
+        transaction: Transaction,
+        after: usize,
+    ) -> Result<bool, EditRefused> {
         self.apply_edits_with_spans(transaction, &[], after)
     }
 
@@ -368,6 +406,7 @@ impl Editor<'_> {
             })
             .unzip();
         self.apply_edits_with_spans(Transaction { edits }, &spans, after)
+            .unwrap_or(false)
     }
 
     fn apply_edits_with_spans(
@@ -375,14 +414,14 @@ impl Editor<'_> {
         transaction: Transaction,
         spans: &[Arc<[RichSpan]>],
         after: usize,
-    ) -> bool {
+    ) -> Result<bool, EditRefused> {
         if self
             .panes
             .as_deref()
             .is_some_and(|panes| !panes.explorer_accepts_edits(self.document, &transaction))
         {
             *self.message = "Edit names only (max 255 bytes); dd queues a file for Trash".into();
-            return false;
+            return Err(EditRefused);
         }
         if let Some(limit) = self
             .byte_limit
@@ -397,17 +436,17 @@ impl Editor<'_> {
             for edit in &transaction.edits {
                 if self.byte_limit.is_some() && edit.text.contains(['\r', '\n']) {
                     *self.message = "This prompt accepts a single line".into();
-                    return false;
+                    return Err(EditRefused);
                 }
                 bytes += edit.text.len() as i128 - edit.range.len() as i128;
             }
             if bytes > limit as i128 {
                 *self.message = format!("Prompt is limited to {limit} bytes");
-                return false;
+                return Err(EditRefused);
             }
         }
         if !self.state.macros.charge_edits(&transaction, self.message) {
-            return false;
+            return Err(EditRefused);
         }
         let before = if self.modal.mode() == Mode::Insert {
             self.state.insert_origin
@@ -465,14 +504,15 @@ impl Editor<'_> {
             }
             Err(error) => {
                 *self.message = error.into();
-                return false;
+                return Err(EditRefused);
             }
         }
         self.view.desired_column = None;
-        if revision != self.document.revision() && self.state.call.is_some() {
+        let changed = revision != self.document.revision();
+        if changed && self.state.call.is_some() {
             self.update_call_after_edit(revision);
         }
-        revision != self.document.revision()
+        Ok(changed)
     }
     pub(super) fn register_destination_accepts(&mut self, value: &RegisterValue) -> bool {
         if value.content().is_rich() && !self.document.accepts_rich_text() {
@@ -548,28 +588,28 @@ impl Editor<'_> {
         replacement: String,
         call: Option<CallTemplate>,
         mut import: Vec<Edit>,
-    ) {
+    ) -> Result<(), EditRefused> {
         let cursor = self.view.cursor;
         let rope = self.document.snapshot();
         if self.modal.mode() != Mode::Insert
             || self.state.block_insert.is_some()
             || self.byte_limit.is_some() && !import.is_empty()
         {
-            return;
+            return Ok(());
         }
         let Some(start) = cursor.checked_sub(prefix.len()) else {
-            return;
+            return Ok(());
         };
         if !rope.byte_slice(..).is_grapheme_boundary(start)
             || self.document.slice(start..cursor) != prefix
         {
-            return;
+            return Ok(());
         }
         let revision = self.document.revision();
         let mut relocated = start;
         let inserted = replacement.len();
         if import.is_empty() {
-            self.edit(start..cursor, replacement, start + inserted);
+            self.try_edit(start..cursor, replacement, start + inserted)?;
         } else {
             // All ranges refer to the checked snapshot. Apply them back to front
             // in one transaction; only earlier edits shift the final caret.
@@ -588,13 +628,14 @@ impl Editor<'_> {
                 text: replacement,
             });
             import.sort_unstable_by_key(|edit| std::cmp::Reverse(edit.range.start));
-            self.apply_edits(Transaction { edits: import }, relocated + inserted);
+            self.try_apply_edits(Transaction { edits: import }, relocated + inserted)?;
         }
         if revision != self.document.revision()
             && let Some(call) = call
         {
             self.accept_call(relocated, call);
         }
+        Ok(())
     }
 }
 /// Borrowed once for an input event; each recursive prompt uses these same
